@@ -3,7 +3,7 @@ name = "tsclient-rs"
 version = "0.0.0"
 description = "TeamSpeak 3/5/6 client protocol library"
 license = "MIT"
-repository = "https://github.com/dreamhax/tsclient-rs"
+repository = "https://github.com/Dr1mH4X/tsclient-rs"
 edition = "2024"
 
 [features]
