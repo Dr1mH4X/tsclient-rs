@@ -138,6 +138,10 @@ const MAX_QUEUED_CLIENT_UPDATES: usize = 256;
 /// without unbounded memory growth.
 const MAX_QUEUED_PLUGIN_COMMANDS: usize = 1024;
 
+/// Cap on channel lifecycle events queued per serial handler; each kind is
+/// delivered in dispatch order so create/move/delete cannot overtake each other.
+const MAX_QUEUED_CHANNEL_EVENTS: usize = 1024;
+
 /// Delivers state updates to one handler in dispatch order: a drain task
 /// pops a bounded FIFO, so an older record can never overtake a newer one
 /// and a slow handler cannot accumulate unbounded work.
@@ -364,6 +368,14 @@ struct EventHandlers {
     directory_snapshot: Vec<OrderedDirectoryHandler>,
     server_info_updated: Vec<SerialEventHandler>,
     server_edited: Vec<EventHandler>,
+    channel_created: Vec<SerialEventHandler>,
+    channel_edited: Vec<SerialEventHandler>,
+    channel_moved: Vec<SerialEventHandler>,
+    channel_deleted: Vec<SerialEventHandler>,
+    channel_description_changed: Vec<SerialEventHandler>,
+    channel_password_changed: Vec<SerialEventHandler>,
+    channel_subscribed: Vec<SerialEventHandler>,
+    channel_unsubscribed: Vec<SerialEventHandler>,
     poked: Vec<EventHandler>,
     own_permissions_changed: Vec<EventHandler>,
     voice_data: Vec<SerialEventHandler>,
@@ -385,6 +397,14 @@ impl EventHandlers {
             directory_snapshot: Vec::new(),
             server_info_updated: Vec::new(),
             server_edited: Vec::new(),
+            channel_created: Vec::new(),
+            channel_edited: Vec::new(),
+            channel_moved: Vec::new(),
+            channel_deleted: Vec::new(),
+            channel_description_changed: Vec::new(),
+            channel_password_changed: Vec::new(),
+            channel_subscribed: Vec::new(),
+            channel_unsubscribed: Vec::new(),
             poked: Vec::new(),
             own_permissions_changed: Vec::new(),
             voice_data: Vec::new(),
@@ -432,6 +452,9 @@ pub(crate) struct ClientInner {
     /// Set when error 3329 is received — signals the bg task to perform
     /// a deferred disconnect, matching JS `setImmediate(() => this.disconnect())`.
     pub(crate) pending_disconnect: bool,
+    /// The server error behind a deferred disconnect (3329), delivered as the
+    /// `Disconnected` cause (JS beta.32).
+    pending_disconnect_error: Option<Error>,
     self_weak: Weak<Mutex<ClientInner>>,
     throttle: Arc<tokio::sync::Mutex<CommandThrottle>>,
     final_cmd_handler: Arc<Mutex<CommandHandler>>,
@@ -485,6 +508,7 @@ impl ClientInner {
             close_rx,
             close_tx,
             pending_disconnect: false,
+            pending_disconnect_error: None,
             self_weak,
             throttle,
             final_cmd_handler,
@@ -604,6 +628,17 @@ impl ClientInner {
                     }
                     self.dispatch_event(Event::OwnPermissionsChanged);
                 }
+                // The deleted channel's record goes with its event, so it is
+                // read before the directory drops it (JS `channelBeforeDeletion`).
+                let mut deleted_channel =
+                    if cmd.name == "notifychanneldeleted" && self.directory_ready {
+                        cmd.params
+                            .get("cid")
+                            .and_then(|id| id.parse::<u64>().ok())
+                            .and_then(|id| self.directory.channel(id).cloned())
+                    } else {
+                        None
+                    };
                 let was_truncated = self.directory.truncated();
                 let channel_changed = server_directory::apply_channel_notification(
                     &cmd.name,
@@ -628,6 +663,13 @@ impl ClientInner {
                             .get_or_insert_with(|| (name, Vec::new()))
                             .1
                             .extend(items);
+                    }
+                    NotificationResult::ChannelDeleted { mut event } => {
+                        event.previous = deleted_channel.take();
+                        self.process_notification_result(
+                            NotificationResult::ChannelDeleted { event },
+                            sender,
+                        );
                     }
                     other => {
                         self.process_notification_result(other, sender);
@@ -753,6 +795,8 @@ impl ClientInner {
 
     fn handle_error(&mut self, params: &HashMap<String, String>) {
         let (err, rc) = commands::parse_server_error(params);
+        let id = params.get("id").map(|s| s.as_str()).unwrap_or("0");
+        let banned_error = (id == "3329").then(|| err.clone()).flatten();
         match rc {
             Some(rc) => self.cmd_track.resolve(rc, err),
             // Reply to a command sent without `return_code`: it contributed no
@@ -760,8 +804,8 @@ impl ClientInner {
             None => self.cmd_track.on_untracked_reply(),
         }
 
-        let id = params.get("id").map(|s| s.as_str()).unwrap_or("0");
         if id == "3329" {
+            self.pending_disconnect_error = banned_error;
             // JS: `setImmediate(() => this.disconnect().catch(() => {}))`
             // Defer the disconnect to after process_packet returns and the
             // inner lock is released. The bg task checks this flag.
@@ -868,6 +912,37 @@ impl ClientInner {
             }
             NotificationResult::ServerUpdated { params } => {
                 self.merge_server_info(&params, false);
+            }
+            NotificationResult::ChannelCreated { event } => {
+                self.dispatch_event(Event::ChannelCreated(event));
+            }
+            NotificationResult::ChannelEdited { event } => {
+                self.dispatch_event(Event::ChannelEdited(event));
+            }
+            NotificationResult::ChannelMoved { event } => {
+                self.dispatch_event(Event::ChannelMoved(event));
+            }
+            NotificationResult::ChannelDeleted { event } => {
+                self.dispatch_event(Event::ChannelDeleted(event));
+            }
+            NotificationResult::ChannelDescriptionChanged { event } => {
+                self.dispatch_event(Event::ChannelDescriptionChanged(event));
+            }
+            NotificationResult::ChannelPasswordChanged { event } => {
+                self.dispatch_event(Event::ChannelPasswordChanged(event));
+            }
+            NotificationResult::ChannelSubscribed { event } => {
+                self.dispatch_event(Event::ChannelSubscribed(event));
+            }
+            NotificationResult::ChannelUnsubscribed { event } => {
+                // The server does not say the clients of the channel left.
+                if self
+                    .directory
+                    .drop_channel_clients(event.channel_id, self.clid)
+                {
+                    self.mark_directory_changed();
+                }
+                self.dispatch_event(Event::ChannelUnsubscribed(event));
             }
             NotificationResult::RawNotification { name, items } => {
                 self.dispatch_event(Event::RawNotification { name, items });
@@ -1028,6 +1103,46 @@ impl ClientInner {
                     tokio::spawn(async move {
                         h(Event::ServerEdited(e));
                     });
+                }
+            }
+            Event::ChannelCreated(evt) => {
+                for handler in &mut self.event_handlers.channel_created {
+                    handler.enqueue(Event::ChannelCreated(evt.clone()));
+                }
+            }
+            Event::ChannelEdited(evt) => {
+                for handler in &mut self.event_handlers.channel_edited {
+                    handler.enqueue(Event::ChannelEdited(evt.clone()));
+                }
+            }
+            Event::ChannelMoved(evt) => {
+                for handler in &mut self.event_handlers.channel_moved {
+                    handler.enqueue(Event::ChannelMoved(evt.clone()));
+                }
+            }
+            Event::ChannelDeleted(evt) => {
+                for handler in &mut self.event_handlers.channel_deleted {
+                    handler.enqueue(Event::ChannelDeleted(evt.clone()));
+                }
+            }
+            Event::ChannelDescriptionChanged(evt) => {
+                for handler in &mut self.event_handlers.channel_description_changed {
+                    handler.enqueue(Event::ChannelDescriptionChanged(evt.clone()));
+                }
+            }
+            Event::ChannelPasswordChanged(evt) => {
+                for handler in &mut self.event_handlers.channel_password_changed {
+                    handler.enqueue(Event::ChannelPasswordChanged(evt.clone()));
+                }
+            }
+            Event::ChannelSubscribed(evt) => {
+                for handler in &mut self.event_handlers.channel_subscribed {
+                    handler.enqueue(Event::ChannelSubscribed(evt.clone()));
+                }
+            }
+            Event::ChannelUnsubscribed(evt) => {
+                for handler in &mut self.event_handlers.channel_unsubscribed {
+                    handler.enqueue(Event::ChannelUnsubscribed(evt.clone()));
                 }
             }
             Event::OwnPermissionsChanged => {
@@ -1414,19 +1529,19 @@ impl Client {
                             i.process_packet(&sender, packet);
                             if i.pending_disconnect {
                                 i.pending_disconnect = false;
-                                true
+                                Some(i.pending_disconnect_error.take())
                             } else {
-                                false
+                                None
                             }
                         };
                         Self::flush_deferred_events(&inner, &final_event_handler);
-                        if pending {
+                        if let Some(cause) = pending {
                             // Deferred disconnect — mirrors JS `disconnect()`:
                             // 1. Check if already disconnected → skip
                             // 2. Set status to Disconnected
                             // 3. If was Connected, send `clientdisconnect` (best-effort)
                             // 4. Close handler
-                            // 5. Call disconnected handlers with None
+                            // 5. Call disconnected handlers with the server error
                             let was_connected = {
                                 let mut i = inner.lock().unwrap();
                                 if i.status == ClientStatus::Disconnected {
@@ -1449,7 +1564,7 @@ impl Client {
                                 cmd_sender(b"clientdisconnect reasonmsg=Shutdown".to_vec());
                             }
                             sender.close();
-                            inner.lock().unwrap().emit_disconnected(None);
+                            inner.lock().unwrap().emit_disconnected(cause);
                             break;
                         }
                     }
@@ -1731,6 +1846,60 @@ impl Client {
             .event_handlers
             .server_edited
             .push(handler);
+        self
+    }
+
+    /// 串行订阅 `notifychannelcreated`（`Event::ChannelCreated`）。
+    pub fn on_channel_created(&self, handler: EventHandler) -> &Self {
+        self.push_channel_handler(handler, |h| &mut h.channel_created)
+    }
+
+    /// 串行订阅 `notifychanneledited`（`Event::ChannelEdited`）；`channelgetdescription`
+    /// 的应答不算编辑，不会触发。
+    pub fn on_channel_edited(&self, handler: EventHandler) -> &Self {
+        self.push_channel_handler(handler, |h| &mut h.channel_edited)
+    }
+
+    /// 串行订阅 `notifychannelmoved`（`Event::ChannelMoved`）。
+    pub fn on_channel_moved(&self, handler: EventHandler) -> &Self {
+        self.push_channel_handler(handler, |h| &mut h.channel_moved)
+    }
+
+    /// 串行订阅 `notifychanneldeleted`（`Event::ChannelDeleted`）。
+    pub fn on_channel_deleted(&self, handler: EventHandler) -> &Self {
+        self.push_channel_handler(handler, |h| &mut h.channel_deleted)
+    }
+
+    /// 串行订阅 `notifychanneldescriptionchanged`（`Event::ChannelDescriptionChanged`）。
+    pub fn on_channel_description_changed(&self, handler: EventHandler) -> &Self {
+        self.push_channel_handler(handler, |h| &mut h.channel_description_changed)
+    }
+
+    /// 串行订阅 `notifychannelpasswordchanged`（`Event::ChannelPasswordChanged`）。
+    pub fn on_channel_password_changed(&self, handler: EventHandler) -> &Self {
+        self.push_channel_handler(handler, |h| &mut h.channel_password_changed)
+    }
+
+    /// 串行订阅 `notifychannelsubscribed`（`Event::ChannelSubscribed`）。
+    pub fn on_channel_subscribed(&self, handler: EventHandler) -> &Self {
+        self.push_channel_handler(handler, |h| &mut h.channel_subscribed)
+    }
+
+    /// 串行订阅 `notifychannelunsubscribed`（`Event::ChannelUnsubscribed`）；派发前目录已移除该频道内除自身外的客户端。
+    pub fn on_channel_unsubscribed(&self, handler: EventHandler) -> &Self {
+        self.push_channel_handler(handler, |h| &mut h.channel_unsubscribed)
+    }
+
+    fn push_channel_handler(
+        &self,
+        handler: EventHandler,
+        slot: impl FnOnce(&mut EventHandlers) -> &mut Vec<SerialEventHandler>,
+    ) -> &Self {
+        let mut inner = self.inner.lock().unwrap();
+        slot(&mut inner.event_handlers).push(SerialEventHandler::with_capacity(
+            handler,
+            MAX_QUEUED_CHANNEL_EVENTS,
+        ));
         self
     }
 
@@ -3452,6 +3621,7 @@ mod tests {
                 codec: None,
                 icon_id: None,
             });
+            inner.directory.finish_welcome();
             inner.directory_publication.dirty = false;
         }
 
@@ -3535,6 +3705,204 @@ mod tests {
         assert_eq!(received.invoker_id, 42);
         assert_eq!(received.invoker_name, "Alice");
         assert_eq!(received.invoker_uid, "abc123=");
+    }
+
+    #[tokio::test]
+    async fn channel_unsubscribe_drops_its_clients_before_the_event() {
+        let client = Arc::new(Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        ));
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connected;
+            inner.clid = 1;
+            for (id, cid) in [(1, 5), (2, 5), (3, 6)] {
+                inner.handle_command_str(
+                    &format!(
+                        "channelclientlist clid={id} cid={cid} client_nickname=n{id} \
+                         client_unique_identifier=u{id} client_type=0"
+                    ),
+                    &sender,
+                );
+            }
+            inner.directory.finish_welcome();
+            inner.directory_ready = true;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let probe = Arc::clone(&client);
+        client.on_channel_unsubscribed(Arc::new(move |event| {
+            let ids: Vec<i32> = probe
+                .directory_snapshot()
+                .unwrap()
+                .clients
+                .iter()
+                .map(|c| c.id)
+                .collect();
+            let _ = tx.send((event, ids));
+        }));
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .handle_command_str("notifychannelunsubscribed cid=5", &sender);
+        let (event, ids) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("timeout waiting for unsubscribe event")
+            .expect("event received");
+        assert!(matches!(event, Event::ChannelUnsubscribed(ev) if ev.channel_id == 5));
+        assert_eq!(ids, [1, 3]);
+    }
+
+    #[tokio::test]
+    async fn banned_error_is_kept_as_disconnect_cause() {
+        let client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        );
+        let mut inner = client.inner.lock().unwrap();
+        inner.handle_error(&HashMap::from([
+            ("id".to_string(), "3329".to_string()),
+            (
+                "msg".to_string(),
+                "connection failed, you are banned".to_string(),
+            ),
+        ]));
+        assert!(inner.pending_disconnect);
+        match inner.pending_disconnect_error.take() {
+            Some(Error::ServerError { id, .. }) => assert_eq!(id, "3329"),
+            other => panic!("expected ServerError cause, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_notifications_dispatch_typed_events() {
+        let client = Arc::new(Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        ));
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connected;
+            inner.directory.finish_welcome();
+            inner.directory_ready = true;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        for register in [
+            Client::on_channel_created,
+            Client::on_channel_edited,
+            Client::on_channel_moved,
+            Client::on_channel_deleted,
+            Client::on_channel_description_changed,
+            Client::on_channel_password_changed,
+        ] {
+            let tx = tx.clone();
+            register(
+                &client,
+                Arc::new(move |event| {
+                    let _ = tx.send(event);
+                }),
+            );
+        }
+        client.on_raw_notification(Arc::new(move |event| {
+            if let Event::RawNotification { name, .. } = event {
+                let _ = raw_tx.send(name);
+            }
+        }));
+
+        let lines = [
+            "notifychannelcreated cid=5 cpid=0 channel_order=0 channel_name=Room\\sA channel_flag_password=1 invokerid=3 invokername=Alice invokeruid=u1=",
+            "notifychanneledited cid=5 reasonid=10 invokerid=3 invokername=Alice invokeruid=u1= channel_name=Room\\sB",
+            "notifychanneledited cid=5 reasonid=9 channel_description=answer",
+            "notifychannelmoved cid=5 cpid=0 order=0 reasonid=1 invokerid=3 invokername=Alice invokeruid=u1=",
+            "notifychanneldescriptionchanged cid=5",
+            "notifychannelpasswordchanged cid=5",
+            "notifychanneldeleted cid=5 invokerid=0 invokername=Server invokeruid",
+        ];
+        let mut events = Vec::new();
+        for line in lines {
+            client
+                .inner
+                .lock()
+                .unwrap()
+                .handle_command_str(line, &sender);
+            // Each kind has its own serial queue; wait per line to keep the order.
+            if !line.contains("reasonid=9") {
+                let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .expect("timeout waiting for channel event")
+                    .expect("event received");
+                events.push(event);
+            }
+        }
+
+        match &events[0] {
+            Event::ChannelCreated(ev) => {
+                assert_eq!(ev.channel_id, 5);
+                assert_eq!(ev.parent_id, 0);
+                assert_eq!(ev.channel.name, "Room A");
+                assert_eq!(ev.channel.password_protected, Some(true));
+                assert_eq!(ev.changes.get("channel_name").unwrap(), "Room A");
+                assert!(!ev.changes.contains_key("invokerid"));
+                assert_eq!(ev.invoker_id, 3);
+                assert_eq!(ev.invoker_name, "Alice");
+                assert_eq!(ev.invoker_uid, "u1=");
+            }
+            other => panic!("expected ChannelCreated, got {other:?}"),
+        }
+        match &events[1] {
+            Event::ChannelEdited(ev) => {
+                assert_eq!(ev.channel_id, 5);
+                assert_eq!(ev.reason_id, 10);
+                assert_eq!(ev.changes.len(), 1);
+                assert_eq!(ev.changes.get("channel_name").unwrap(), "Room B");
+            }
+            other => panic!("expected ChannelEdited, got {other:?}"),
+        }
+        match &events[2] {
+            Event::ChannelMoved(ev) => {
+                assert_eq!((ev.channel_id, ev.parent_id, ev.order), (5, 0, 0));
+                assert_eq!(ev.reason_id, 1);
+            }
+            other => panic!("expected ChannelMoved, got {other:?}"),
+        }
+        assert!(matches!(
+            &events[3],
+            Event::ChannelDescriptionChanged(ev) if ev.channel_id == 5
+        ));
+        assert!(matches!(
+            &events[4],
+            Event::ChannelPasswordChanged(ev) if ev.channel_id == 5
+        ));
+        match &events[5] {
+            Event::ChannelDeleted(ev) => {
+                assert_eq!(ev.channel_id, 5);
+                assert_eq!(ev.invoker_id, 0);
+                assert_eq!(ev.invoker_name, "Server");
+                let previous = ev.previous.as_ref().expect("record before deletion");
+                assert_eq!(previous.name, "Room B");
+            }
+            other => panic!("expected ChannelDeleted, got {other:?}"),
+        }
+        assert!(client.directory_snapshot().unwrap().channels.is_empty());
+
+        // Only the channelgetdescription answer stays on the raw catch-all.
+        let raw = tokio::time::timeout(Duration::from_secs(1), raw_rx.recv())
+            .await
+            .expect("timeout waiting for raw notification")
+            .expect("raw received");
+        assert_eq!(raw, "notifychanneledited");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(raw_rx.try_recv().is_err());
     }
 
     #[tokio::test]

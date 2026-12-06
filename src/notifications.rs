@@ -44,6 +44,30 @@ pub enum NotificationResult {
     ServerUpdated {
         params: HashMap<String, String>,
     },
+    ChannelCreated {
+        event: ChannelCreatedEvent,
+    },
+    ChannelEdited {
+        event: ChannelEditedEvent,
+    },
+    ChannelMoved {
+        event: ChannelMovedEvent,
+    },
+    ChannelDeleted {
+        event: ChannelDeletedEvent,
+    },
+    ChannelDescriptionChanged {
+        event: ChannelDescriptionChangedEvent,
+    },
+    ChannelPasswordChanged {
+        event: ChannelPasswordChangedEvent,
+    },
+    ChannelSubscribed {
+        event: ChannelSubscribedEvent,
+    },
+    ChannelUnsubscribed {
+        event: ChannelUnsubscribedEvent,
+    },
     RawNotification {
         name: String,
         items: Vec<HashMap<String, String>>,
@@ -70,6 +94,45 @@ pub fn handle_notification(
             params: params.clone(),
         },
         "notifyplugincmd" | "notifyplugincommand" => handle_plugin_command(params, clients),
+        "notifychannelcreated" => handle_channel_created(cmd_name, params),
+        "notifychanneledited" => handle_channel_edited(cmd_name, params),
+        "notifychannelmoved" => handle_channel_moved(cmd_name, params),
+        "notifychanneldeleted" => match channel_id_of(params, "cid") {
+            0 => raw_notification(cmd_name, params),
+            channel_id => NotificationResult::ChannelDeleted {
+                event: ChannelDeletedEvent {
+                    channel_id,
+                    previous: None,
+                    invoker_id: invoker_id_of(params),
+                    invoker_name: invoker_name_of(params),
+                    invoker_uid: invoker_uid_of(params),
+                },
+            },
+        },
+        "notifychanneldescriptionchanged" => match channel_id_of(params, "cid") {
+            0 => raw_notification(cmd_name, params),
+            channel_id => NotificationResult::ChannelDescriptionChanged {
+                event: ChannelDescriptionChangedEvent { channel_id },
+            },
+        },
+        "notifychannelpasswordchanged" => match channel_id_of(params, "cid") {
+            0 => raw_notification(cmd_name, params),
+            channel_id => NotificationResult::ChannelPasswordChanged {
+                event: ChannelPasswordChangedEvent { channel_id },
+            },
+        },
+        "notifychannelsubscribed" => match channel_id_of(params, "cid") {
+            0 => raw_notification(cmd_name, params),
+            channel_id => NotificationResult::ChannelSubscribed {
+                event: ChannelSubscribedEvent { channel_id },
+            },
+        },
+        "notifychannelunsubscribed" => match channel_id_of(params, "cid") {
+            0 => raw_notification(cmd_name, params),
+            channel_id => NotificationResult::ChannelUnsubscribed {
+                event: ChannelUnsubscribedEvent { channel_id },
+            },
+        },
         "notifystartupload" => {
             let info = handle_start_upload(params);
             NotificationResult::StartUpload { info }
@@ -82,9 +145,102 @@ pub fn handle_notification(
             let info = handle_file_transfer_status(params);
             NotificationResult::FileTransferStatus { info }
         }
-        _ => NotificationResult::RawNotification {
-            name: cmd_name.to_string(),
-            items: vec![params.clone()],
+        _ => raw_notification(cmd_name, params),
+    }
+}
+
+fn raw_notification(cmd_name: &str, params: &HashMap<String, String>) -> NotificationResult {
+    NotificationResult::RawNotification {
+        name: cmd_name.to_string(),
+        items: vec![params.clone()],
+    }
+}
+
+/// A channel id from a notification; 0 for a row that has none, which no
+/// channel has (JS `channelIDOf`).
+fn channel_id_of(params: &HashMap<String, String>, key: &str) -> u64 {
+    parse_u64(params.get(key).map(|s| s.as_str()).unwrap_or(""))
+}
+
+fn invoker_id_of(params: &HashMap<String, String>) -> i32 {
+    parse_u16(params.get("invokerid").map(|s| s.as_str()).unwrap_or(""))
+}
+
+fn invoker_name_of(params: &HashMap<String, String>) -> String {
+    params.get("invokername").cloned().unwrap_or_default()
+}
+
+fn invoker_uid_of(params: &HashMap<String, String>) -> String {
+    params.get("invokeruid").cloned().unwrap_or_default()
+}
+
+fn channel_changes(params: &HashMap<String, String>) -> HashMap<String, String> {
+    params
+        .iter()
+        .filter(|(k, _)| k.starts_with("channel_"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn handle_channel_created(cmd_name: &str, params: &HashMap<String, String>) -> NotificationResult {
+    let channel_id = channel_id_of(params, "cid");
+    if channel_id == 0 {
+        return raw_notification(cmd_name, params);
+    }
+    let Some(channel) = crate::directory::parse_created_channel(params) else {
+        return raw_notification(cmd_name, params);
+    };
+    NotificationResult::ChannelCreated {
+        event: ChannelCreatedEvent {
+            channel_id,
+            parent_id: channel_id_of(params, "cpid"),
+            channel,
+            changes: channel_changes(params),
+            invoker_id: invoker_id_of(params),
+            invoker_name: invoker_name_of(params),
+            invoker_uid: invoker_uid_of(params),
+        },
+    }
+}
+
+fn handle_channel_edited(cmd_name: &str, params: &HashMap<String, String>) -> NotificationResult {
+    let channel_id = channel_id_of(params, "cid");
+    if channel_id == 0 {
+        return raw_notification(cmd_name, params);
+    }
+    let reason_id = parse_i10(params.get("reasonid").map(|s| s.as_str()).unwrap_or(""));
+    // The server answers `channelgetdescription` with an edit of reason 9
+    // (ChannelUpdate) that names no invoker: the description it was asked
+    // for, not a change. It still reaches the raw catch-all.
+    if reason_id == 9 && !params.contains_key("invokerid") {
+        return raw_notification(cmd_name, params);
+    }
+    NotificationResult::ChannelEdited {
+        event: ChannelEditedEvent {
+            channel_id,
+            reason_id,
+            changes: channel_changes(params),
+            invoker_id: invoker_id_of(params),
+            invoker_name: invoker_name_of(params),
+            invoker_uid: invoker_uid_of(params),
+        },
+    }
+}
+
+fn handle_channel_moved(cmd_name: &str, params: &HashMap<String, String>) -> NotificationResult {
+    let channel_id = channel_id_of(params, "cid");
+    if channel_id == 0 {
+        return raw_notification(cmd_name, params);
+    }
+    NotificationResult::ChannelMoved {
+        event: ChannelMovedEvent {
+            channel_id,
+            parent_id: channel_id_of(params, "cpid"),
+            order: channel_id_of(params, "order"),
+            reason_id: parse_i10(params.get("reasonid").map(|s| s.as_str()).unwrap_or("")),
+            invoker_id: invoker_id_of(params),
+            invoker_name: invoker_name_of(params),
+            invoker_uid: invoker_uid_of(params),
         },
     }
 }

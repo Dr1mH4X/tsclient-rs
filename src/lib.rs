@@ -66,12 +66,14 @@ pub use types::ClientState;
 pub use types::Event as EventMap;
 
 pub use types::{
-    AbortSignal, AddrResolver, ChannelInfo, ClientInfo, ClientLeftViewEvent, ClientMovedEvent,
-    ClientOptions, CommandMiddleware, ConsoleLogger as consoleLogger, DirectorySnapshot,
-    EscapedString, Event, EventMiddleware, FileDownloadInfo, FileTransferStatusInfo,
-    FileUploadInfo, KickReason, Logger, NoopLogger as noopLogger, PluginCommandEvent,
-    PluginCommandTarget, PokeEvent, ResolvedAddr, ServerEditedEvent, ServerInfo, TextMessage,
-    VoiceData,
+    AbortSignal, AddrResolver, ChannelCreatedEvent, ChannelDeletedEvent,
+    ChannelDescriptionChangedEvent, ChannelEditedEvent, ChannelInfo, ChannelMovedEvent,
+    ChannelPasswordChangedEvent, ChannelSubscribedEvent, ChannelUnsubscribedEvent, ClientInfo,
+    ClientLeftViewEvent, ClientMovedEvent, ClientOptions, CommandMiddleware,
+    ConsoleLogger as consoleLogger, DirectorySnapshot, EscapedString, Event, EventMiddleware,
+    FileDownloadInfo, FileTransferStatusInfo, FileUploadInfo, KickReason, Logger,
+    NoopLogger as noopLogger, PluginCommandEvent, PluginCommandTarget, PokeEvent, ResolvedAddr,
+    ServerEditedEvent, ServerInfo, TextMessage, VoiceData,
 };
 
 // ---- Errors ---------------------------------------------------------------------

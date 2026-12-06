@@ -32,6 +32,14 @@
 | `client.on_directory_snapshot(handler)`   | Fires with the live channel/client directory |
 | `client.on_server_info_updated(handler)`  | Fires serially when cached `ServerInfo` changes (`Event::ServerInfoUpdated`) |
 | `client.on_server_edited(handler)`        | Fires on `notifyserveredited` (`Event::ServerEdited`) |
+| `client.on_channel_created(handler)`      | Fires serially on `notifychannelcreated` (`Event::ChannelCreated`) |
+| `client.on_channel_edited(handler)`       | Fires serially on `notifychanneledited` (`Event::ChannelEdited`) |
+| `client.on_channel_moved(handler)`        | Fires serially on `notifychannelmoved` (`Event::ChannelMoved`) |
+| `client.on_channel_deleted(handler)`      | Fires serially on `notifychanneldeleted` (`Event::ChannelDeleted`) |
+| `client.on_channel_description_changed(handler)` | Fires serially on `notifychanneldescriptionchanged` (`Event::ChannelDescriptionChanged`) |
+| `client.on_channel_password_changed(handler)` | Fires serially on `notifychannelpasswordchanged` (`Event::ChannelPasswordChanged`) |
+| `client.on_channel_subscribed(handler)`   | Fires serially on `notifychannelsubscribed` (`Event::ChannelSubscribed`) |
+| `client.on_channel_unsubscribed(handler)` | Fires serially on `notifychannelunsubscribed` (`Event::ChannelUnsubscribed`); the channel's clients are dropped first |
 | `client.on_kicked(handler)`               | Fires when the bot is kicked       |
 | `client.on_poked(handler)`                | Fires when poked by a client       |
 | `client.on_voice_data(handler)`           | Fires serially with `Event::VoiceData(VoiceData)` (incl. `seq`, `whisper`, `received_at`, and 0-byte end-of-speech tail frames) |
@@ -62,6 +70,49 @@ stateful signaling like WebRTC SDP and ICE candidates. Each handler has
 a bounded backlog of 256 items; if a slow handler exceeds capacity, the
 queue resets to prevent memory bloat and emits `Event::NotificationOverflow`
 so consumers can safely teardown and reconnect.
+
+Channel lifecycle notifications are typed events (mirroring JS `channelCreated`,
+`channelEdited`, `channelMoved`, `channelDeleted`, `channelDescriptionChanged`,
+`channelPasswordChanged`, `channelSubscribed`, `channelUnsubscribed`) and no
+longer fall into `Event::RawNotification`.
+They are dispatched after the live directory applied the change, so
+`directory_snapshot()` read from a handler already reflects it; each kind is
+delivered serially per handler (bounded at 1024 queued events, oldest dropped).
+`ChannelCreatedEvent.channel` is the record parsed from the notification and
+`changes` holds the raw `channel_*` properties; `ChannelEditedEvent.changes`
+carries only the properties the edit sent. The server's answer to
+`channelgetdescription` (`notifychanneledited` with reason 9 and no invoker) is
+not an edit: it stays on the raw catch-all. `ChannelDeletedEvent.previous` is
+the channel as the directory held it just before deletion, `None` before the
+directory is ready or when it did not hold the channel.
+
+The channel tree follows the JS `ChannelTree` rules exactly:
+
+- Welcome `channellist` rows are only collected; when `channellistfinished`
+  arrives the tree is built from them in arrival order. Siblings are chained by
+  the predecessor each names (`channel_order`); a missing or repeated
+  predecessor follows in arrival order, an unknown or self parent goes to the
+  top level, and channels that are their own ancestors are hung at the top.
+- Channel events are applied only once the directory is ready; ones that
+  arrive during the welcome are dispatched but not applied.
+- A created channel starts from the server's defaults for a new channel
+  (`channel_flag_password=0`, `channel_codec=4`, `channel_icon_id=0`, …) with
+  the notification over them, goes after the sibling `channel_order` names (0
+  for first, absent or unknown for last), and replaces a channel with the same
+  id. An unknown parent is the top level.
+- An edit keeps parent and position, except that an edit carrying
+  `channel_order` is a move within the parent.
+- A move goes after the sibling `order` names (absent is first), with its
+  subchannels; an unknown parent is the top level, a parent below the channel
+  itself keeps the old parent.
+- A delete removes the channel and anything still below it.
+- `order` is always derived from position: the id of the previous sibling.
+- `notifychannelunsubscribed` drops every client in that channel except this
+  client from the directory (the server does not announce they left).
+
+When the server ends an established session with error 3329 (banned), the
+`Disconnected` event carries that `Error::ServerError` as its cause instead of
+`None`.
 
 ## Commands
 

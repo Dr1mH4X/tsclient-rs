@@ -34,11 +34,22 @@ pub(crate) struct DirectoryCache {
     /// Clients a live event removed, welcome or live: a left view cannot be
     /// undone by a late `channelclientlist` row still in flight.
     departed_clients: HashSet<i32>,
+    /// Welcome `channellist` ids in arrival order (JS `ViewStore.collect`):
+    /// the tree is built from them once the welcome finishes.
+    welcome_rows: Vec<u64>,
+    /// JS `ChannelTree.consistent` negated: the rows were not a tree, or an
+    /// event named a channel or sibling the tree does not hold. Once set it
+    /// stays set until the directory is cleared.
+    inconsistent: bool,
 }
 
 impl DirectoryCache {
     pub(crate) fn client(&self, id: i32) -> Option<&ClientInfo> {
         self.clients.get(&id)
+    }
+
+    pub(crate) fn channel(&self, id: u64) -> Option<&ChannelInfo> {
+        self.channels.get(&id)
     }
 
     pub(crate) fn truncated(&self) -> bool {
@@ -133,6 +144,15 @@ impl DirectoryCache {
             self.truncated = true;
             return false;
         }
+        if !self.welcome_complete {
+            // JS `ChannelTree.from`: a channel listed twice keeps its first
+            // position and takes the later row.
+            if previous.is_some() {
+                self.inconsistent = true;
+            } else {
+                self.welcome_rows.push(channel.id);
+            }
+        }
         if previous == Some(&channel) {
             return false;
         }
@@ -141,6 +161,11 @@ impl DirectoryCache {
         let predecessor = channel.order;
         let channel_id = channel.id;
         self.channel_bytes = next_bytes;
+        if !self.welcome_complete {
+            // Welcome rows are only collected; `finish_welcome` builds the tree.
+            self.channels.insert(channel_id, channel);
+            return true;
+        }
         if let Some(parent_id) = previous_parent {
             self.unindex_channel(parent_id, channel_id);
         }
@@ -194,41 +219,145 @@ impl DirectoryCache {
         true
     }
 
-    fn update_channel(&mut self, id: u64, update: impl FnOnce(&mut ChannelInfo) -> bool) -> bool {
+    /// JS `ChannelTree` `create`: a channel created twice replaces the
+    /// earlier one; an unknown parent puts it at the top level; it goes after
+    /// the sibling `after` names (0 for first, `None` or unknown for last).
+    fn create_channel(&mut self, mut channel: ChannelInfo, after: Option<u64>) -> bool {
+        let id = channel.id;
+        let mut changed = false;
+        if self.channels.contains_key(&id) {
+            self.inconsistent = true;
+            changed = self.remove_channel(id);
+        }
+        if self.channels.len() >= MAX_DIRECTORY_ENTRIES {
+            self.truncated = true;
+            return changed;
+        }
+        let next_bytes = self.channel_bytes + channel_size(&channel);
+        if next_bytes > MAX_DIRECTORY_BYTES {
+            self.truncated = true;
+            return changed;
+        }
+        let parent_id = self.parent_of(channel.parent_id);
+        channel.parent_id = parent_id;
+        self.channel_bytes = next_bytes;
+        self.channels.insert(id, channel);
+        self.attach(parent_id, id, after);
+        true
+    }
+
+    /// JS `ChannelTree` `edit`: the parent and the order are the tree's to
+    /// keep, except that an edit carrying `order` is a move within the parent.
+    fn edit_channel(
+        &mut self,
+        id: u64,
+        after: Option<u64>,
+        update: impl FnOnce(&mut ChannelInfo) -> bool,
+    ) -> bool {
         let Some(current) = self.channels.get(&id) else {
+            self.inconsistent = true;
             return false;
         };
         let current_bytes = channel_size(current);
+        let parent_id = current.parent_id;
+        let mut next = current.clone();
+        let mut changed = update(&mut next);
+        if changed {
+            let next_bytes = self.channel_bytes - current_bytes + channel_size(&next);
+            if next_bytes > MAX_DIRECTORY_BYTES {
+                self.truncated = true;
+                changed = false;
+            } else {
+                next.parent_id = parent_id;
+                self.channel_bytes = next_bytes;
+                self.channels.insert(id, next);
+            }
+        }
+        if let Some(after) = after {
+            let before = self.children.get(&parent_id).cloned();
+            self.detach(id);
+            self.attach(parent_id, id, Some(after));
+            changed |= self.children.get(&parent_id) != before.as_ref();
+        }
+        changed
+    }
+
+    /// JS `ChannelTree` `move`: the channel leaves its parent and goes, with
+    /// its subchannels, after `after` under `parent_id`. An unknown parent is
+    /// the top level; a parent below the channel itself keeps the old parent.
+    fn move_channel(&mut self, id: u64, parent_id: u64, after: u64) -> bool {
+        let Some(current) = self.channels.get(&id) else {
+            self.inconsistent = true;
+            return false;
+        };
         let current_parent = current.parent_id;
         let current_order = current.order;
-        let mut next = current.clone();
-        if !update(&mut next) {
-            return false;
-        }
-        let next_bytes = self.channel_bytes - current_bytes + channel_size(&next);
-        if next_bytes > MAX_DIRECTORY_BYTES {
-            self.truncated = true;
-            return false;
-        }
-        let mut parent_id = next.parent_id;
-        if self.welcome_complete && parent_id != 0 && !self.channels.contains_key(&parent_id) {
-            parent_id = 0;
-        }
-        if self.welcome_complete && parent_id != 0 && self.is_within(id, parent_id) {
+        let mut parent_id = self.parent_of(parent_id);
+        if self.is_within(id, parent_id) {
+            // Under itself: the server never sends it.
+            self.inconsistent = true;
             parent_id = current_parent;
         }
-        next.parent_id = parent_id;
-        let predecessor = next.order;
-        let reorder = current_parent != parent_id || current_order != predecessor;
-        if reorder {
-            self.unindex_channel(current_parent, id);
+        self.detach(id);
+        if let Some(channel) = self.channels.get_mut(&id) {
+            channel.parent_id = parent_id;
         }
-        self.channel_bytes = next_bytes;
-        self.channels.insert(id, next);
-        if reorder {
-            self.index_channel(parent_id, id, predecessor);
+        self.attach(parent_id, id, Some(after));
+        let moved = &self.channels[&id];
+        moved.parent_id != current_parent || moved.order != current_order
+    }
+
+    /// JS `parentOf`: the parent an event names, or the top level when the
+    /// tree has no such channel.
+    fn parent_of(&mut self, parent_id: u64) -> u64 {
+        if parent_id == 0 || self.channels.contains_key(&parent_id) {
+            parent_id
+        } else {
+            self.inconsistent = true;
+            0
         }
-        true
+    }
+
+    /// JS `insert`: put `id` under `parent_id` after `after` (0 for first);
+    /// a predecessor that is not there, or none, puts it at the end.
+    fn attach(&mut self, parent_id: u64, id: u64, after: Option<u64>) {
+        let siblings = self.children.entry(parent_id).or_default();
+        let at = match after {
+            Some(0) => 0,
+            Some(after) => match siblings.iter().position(|sibling| *sibling == after) {
+                Some(index) => index + 1,
+                None => {
+                    self.inconsistent = true;
+                    siblings.len()
+                }
+            },
+            None => {
+                self.inconsistent = true;
+                siblings.len()
+            }
+        };
+        siblings.insert(at, id);
+        self.settle_channel_orders(parent_id);
+    }
+
+    /// JS `detach`: take `id` out of its parent's list and settle the
+    /// siblings behind it.
+    fn detach(&mut self, id: u64) {
+        let Some(parent_id) = self.channels.get(&id).map(|channel| channel.parent_id) else {
+            return;
+        };
+        let empty = match self.children.get_mut(&parent_id) {
+            Some(siblings) => {
+                siblings.retain(|sibling| *sibling != id);
+                siblings.is_empty()
+            }
+            None => return,
+        };
+        if empty {
+            self.children.remove(&parent_id);
+        } else {
+            self.settle_channel_orders(parent_id);
+        }
     }
 
     fn update_client(&mut self, id: i32, update: impl FnOnce(&mut ClientInfo) -> bool) -> bool {
@@ -249,31 +378,48 @@ impl DirectoryCache {
         true
     }
 
-    pub(crate) fn remove_channel_tree(&mut self, id: u64) -> bool {
-        let Some(root_parent) = self.channels.get(&id).map(|channel| channel.parent_id) else {
+    /// JS `ChannelTree` `remove`: the server deletes subchannels first, so
+    /// any still left would have no parent and go with it.
+    fn remove_channel(&mut self, id: u64) -> bool {
+        if !self.channels.contains_key(&id) {
+            self.inconsistent = true;
             return false;
-        };
-        self.unindex_channel(root_parent, id);
-
+        }
+        self.detach(id);
         let mut stack = vec![id];
         let mut removed = HashSet::new();
         while let Some(channel_id) = stack.pop() {
             if !removed.insert(channel_id) {
                 continue;
             }
-            if let Some(descendants) = self.children.remove(&channel_id) {
-                stack.extend(descendants);
+            if let Some(below) = self.children.remove(&channel_id) {
+                self.inconsistent = true;
+                stack.extend(below);
+            }
+            if let Some(channel) = self.channels.remove(&channel_id) {
+                self.channel_bytes -= channel_size(&channel);
             }
         }
-
-        let mut removed_bytes = 0;
-        for channel_id in &removed {
-            if let Some(channel) = self.channels.remove(channel_id) {
-                removed_bytes += channel_size(&channel);
-            }
-        }
-        self.channel_bytes -= removed_bytes;
         true
+    }
+
+    /// JS `ViewStore.dropChannel`: the server stopped telling this client
+    /// about a channel's clients and did not say they left, so forget them.
+    /// This client's own record stays.
+    pub(crate) fn drop_channel_clients(&mut self, channel_id: u64, self_id: i32) -> bool {
+        let ids: Vec<i32> = self
+            .clients
+            .values()
+            .filter(|client| client.channel_id == channel_id && client.id != self_id)
+            .map(|client| client.id)
+            .collect();
+        for id in &ids {
+            self.discard_pending_welcome_state(*id);
+            if let Some(client) = self.clients.remove(id) {
+                self.client_bytes -= client_size(&client);
+            }
+        }
+        !ids.is_empty()
     }
 
     pub(crate) fn snapshot(&self) -> DirectorySnapshot {
@@ -297,48 +443,150 @@ impl DirectoryCache {
         self.pending_client_updates.clear();
         self.pending_group_ops.clear();
         self.departed_clients.clear();
+        self.welcome_rows.clear();
+        self.inconsistent = false;
     }
 
+    /// The welcome's last row has arrived: build the tree as JS
+    /// `ChannelTree.from` does, from the rows in arrival order.
     pub(crate) fn finish_welcome(&mut self) {
-        let channel_ids: Vec<u64> = self.channels.keys().copied().collect();
-        for channel_id in channel_ids {
-            let Some(parent_id) = self
-                .channels
-                .get(&channel_id)
-                .map(|channel| channel.parent_id)
-            else {
-                continue;
-            };
-            if parent_id != 0
-                && (parent_id == channel_id || !self.channels.contains_key(&parent_id))
-            {
-                if let Some(channel) = self.channels.get_mut(&channel_id) {
+        let mut rows: Vec<u64> = std::mem::take(&mut self.welcome_rows)
+            .into_iter()
+            .filter(|id| self.channels.contains_key(id))
+            .collect();
+        // Channels seeded outside the welcome path follow, by id.
+        let listed: HashSet<u64> = rows.iter().copied().collect();
+        let mut rest: Vec<u64> = self
+            .channels
+            .keys()
+            .copied()
+            .filter(|id| !listed.contains(id))
+            .collect();
+        rest.sort_unstable();
+        rows.extend(rest);
+
+        // A parent that is not in the set, or is the channel itself, puts the
+        // channel at the top level.
+        let mut by_parent: HashMap<u64, Vec<u64>> = HashMap::new();
+        for &id in &rows {
+            let mut parent_id = self.channels[&id].parent_id;
+            if parent_id != 0 && (parent_id == id || !self.channels.contains_key(&parent_id)) {
+                self.inconsistent = true;
+                parent_id = 0;
+                if let Some(channel) = self.channels.get_mut(&id) {
                     channel.parent_id = 0;
                 }
             }
+            by_parent.entry(parent_id).or_default().push(id);
         }
-        self.children = self
-            .channels
-            .values()
-            .fold(HashMap::new(), |mut children, channel| {
-                children
-                    .entry(channel.parent_id)
-                    .or_insert_with(Vec::new)
-                    .push(channel.id);
-                children
-            });
+        self.children = HashMap::new();
+        for (parent_id, siblings) in by_parent {
+            let sorted = self.sort_siblings(&siblings);
+            self.children.insert(parent_id, sorted);
+        }
+
+        // Channels that are their own ancestors are reachable from no
+        // top-level channel: hang each at the top, in arrival order.
+        let mut reachable = HashSet::new();
+        self.mark_reachable(0, &mut reachable);
+        for &id in &rows {
+            if reachable.contains(&id) {
+                continue;
+            }
+            self.inconsistent = true;
+            let parent_id = self.channels[&id].parent_id;
+            if let Some(siblings) = self.children.get_mut(&parent_id) {
+                siblings.retain(|sibling| *sibling != id);
+            }
+            self.children.entry(0).or_default().push(id);
+            if let Some(channel) = self.channels.get_mut(&id) {
+                channel.parent_id = 0;
+            }
+            reachable.insert(id);
+            self.mark_reachable(id, &mut reachable);
+        }
+
+        self.children.retain(|_, siblings| !siblings.is_empty());
         let parents: Vec<u64> = self.children.keys().copied().collect();
         for parent_id in parents {
-            let Some(ids) = self.children.remove(&parent_id) else {
-                continue;
-            };
-            self.children
-                .insert(parent_id, ordered_sibling_ids(ids, &self.channels));
             self.settle_channel_orders(parent_id);
         }
         self.welcome_complete = true;
         self.pending_client_updates.clear();
         self.pending_group_ops.clear();
+    }
+
+    fn mark_reachable(&self, from: u64, reachable: &mut HashSet<u64>) {
+        let mut stack = vec![from];
+        while let Some(parent_id) = stack.pop() {
+            for &id in self.children.get(&parent_id).into_iter().flatten() {
+                if reachable.insert(id) {
+                    stack.push(id);
+                }
+            }
+        }
+    }
+
+    /// JS `sortSiblings`: order siblings by the predecessor each names. Any
+    /// that cannot be reached from a first one (a missing, repeated or
+    /// looping predecessor) follow, in arrival order.
+    fn sort_siblings(&mut self, siblings: &[u64]) -> Vec<u64> {
+        let ids: HashSet<u64> = siblings.iter().copied().collect();
+        let mut after: HashMap<u64, Vec<u64>> = HashMap::new();
+        for &id in siblings {
+            let order = self.channels[&id].order;
+            let named = order != 0 && ids.contains(&order);
+            if order != 0 && !named {
+                self.inconsistent = true;
+            }
+            after
+                .entry(if named { order } else { 0 })
+                .or_default()
+                .push(id);
+        }
+        let mut out = Vec::with_capacity(siblings.len());
+        let mut seen = HashSet::new();
+        let follow = |start: u64, out: &mut Vec<u64>, seen: &mut HashSet<u64>| -> bool {
+            let mut inconsistent = false;
+            let mut stack: Vec<(u64, usize)> = Vec::new();
+            let mut enter = |from: u64, stack: &mut Vec<(u64, usize)>| {
+                if after.get(&from).is_some_and(|list| list.len() > 1) {
+                    inconsistent = true;
+                }
+                stack.push((from, 0));
+            };
+            enter(start, &mut stack);
+            while let Some((from, at)) = stack.last_mut() {
+                let next = after.get(from).and_then(|list| list.get(*at)).copied();
+                *at += 1;
+                match next {
+                    None => {
+                        stack.pop();
+                    }
+                    Some(id) => {
+                        if seen.insert(id) {
+                            out.push(id);
+                            enter(id, &mut stack);
+                        }
+                    }
+                }
+            }
+            inconsistent
+        };
+        let mut inconsistent = follow(0, &mut out, &mut seen);
+        for &id in siblings {
+            if seen.contains(&id) {
+                continue;
+            }
+            inconsistent = true;
+            seen.insert(id);
+            out.push(id);
+            inconsistent |= follow(id, &mut out, &mut seen);
+        }
+        if inconsistent {
+            self.inconsistent = true;
+        }
+        out
     }
 
     fn index_channel(&mut self, parent_id: u64, channel_id: u64, predecessor: u64) {
@@ -406,7 +654,7 @@ impl DirectoryCache {
 
 /// Parse one `channellist` row. Command values have already been unescaped.
 pub fn parse_channel(params: &HashMap<String, String>) -> Option<ChannelInfo> {
-    parse_channel_row(params, false)
+    parse_channel_row(params)
 }
 
 /// Parse one `channelinfo` row, using the requested `id` (`channelinfo` omits `cid`).
@@ -419,22 +667,61 @@ pub fn parse_channel_info(id: u64, params: &HashMap<String, String>) -> ChannelI
     parse_channel_fields(id, parent_id, params)
 }
 
-fn parse_channel_notification(params: &HashMap<String, String>) -> Option<ChannelInfo> {
-    parse_channel_row(params, true)
+/// What a channel holds when nothing was said of a property: the server's
+/// defaults, as the welcome's `channellist` would present a channel made with
+/// only a name (JS `CREATED_CHANNEL_DEFAULTS`). A `notifychannelcreated`
+/// carries just what the creator gave, so a created channel starts from these.
+const CREATED_CHANNEL_DEFAULTS: &[(&str, &str)] = &[
+    ("channel_name", ""),
+    ("channel_topic", ""),
+    ("channel_codec", "4"),
+    ("channel_codec_quality", "5"),
+    ("channel_maxclients", "-1"),
+    ("channel_maxfamilyclients", "-1"),
+    ("channel_order", "0"),
+    ("channel_flag_permanent", "0"),
+    ("channel_flag_semi_permanent", "0"),
+    ("channel_flag_default", "0"),
+    ("channel_flag_password", "0"),
+    ("channel_codec_latency_factor", "1"),
+    ("channel_delete_delay", "0"),
+    ("channel_flag_maxclients_unlimited", "1"),
+    ("channel_flag_maxfamilyclients_unlimited", "1"),
+    ("channel_flag_maxfamilyclients_inherited", "0"),
+    ("channel_needed_talk_power", "0"),
+    ("channel_forced_silence", "0"),
+    ("channel_name_phonetic", ""),
+    ("channel_icon_id", "0"),
+    ("channel_banner_gfx_url", ""),
+    ("channel_banner_mode", "0"),
+];
+
+/// The record a `notifychannelcreated` describes: the server's defaults with
+/// the notification over them. `None` for a row without a channel id.
+pub(crate) fn parse_created_channel(params: &HashMap<String, String>) -> Option<ChannelInfo> {
+    let id = parse_u64(params.get("cid")?);
+    if id == 0 {
+        return None;
+    }
+    let mut row: HashMap<String, String> = CREATED_CHANNEL_DEFAULTS
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect();
+    row.extend(params.iter().map(|(k, v)| (k.clone(), v.clone())));
+    // JS `parentID`: `pid`, or else `cpid`; 0 at the top level.
+    let parent_id = match row.get("pid").map(|value| parse_u64(value)) {
+        Some(pid) if pid != 0 => pid,
+        _ => row.get("cpid").map(|value| parse_u64(value)).unwrap_or(0),
+    };
+    Some(parse_channel_fields(id, parent_id, &row))
 }
 
-fn parse_channel_row(
-    params: &HashMap<String, String>,
-    require_parent: bool,
-) -> Option<ChannelInfo> {
+fn parse_channel_row(params: &HashMap<String, String>) -> Option<ChannelInfo> {
     let id = parse_u64(params.get("cid")?);
     if id == 0 {
         return None;
     }
     let parent = params.get("pid").or_else(|| params.get("cpid"));
-    if require_parent && parent.is_none() {
-        return None;
-    }
     let parent_id = parent.map(|value| parse_u64(value)).unwrap_or(0);
     Some(parse_channel_fields(id, parent_id, params))
 }
@@ -469,31 +756,41 @@ fn parse_channel_fields(id: u64, parent_id: u64, params: &HashMap<String, String
     }
 }
 
-/// Apply a channel notification to the live directory.
+/// Apply a channel notification to the live directory, as the JS view store
+/// applies the four channel events to its `ChannelTree`. Nothing is applied
+/// before the welcome finished: the tree is built from its rows then.
 pub fn apply_channel_notification(
     name: &str,
     params: &HashMap<String, String>,
     directory: &mut DirectoryCache,
 ) -> bool {
+    if !directory.welcome_complete {
+        return false;
+    }
     let Some(id) = params.get("cid").map(|value| parse_u64(value)) else {
         return false;
     };
     if id == 0 {
+        // JS `ChannelTree.#change`: an event without a channel.
+        if matches!(
+            name,
+            "notifychannelcreated"
+                | "notifychanneledited"
+                | "notifychannelmoved"
+                | "notifychanneldeleted"
+        ) {
+            directory.inconsistent = true;
+        }
         return false;
     }
 
     match name {
         "notifychannelcreated" => {
-            let Some(mut channel) = parse_channel_notification(params) else {
+            let Some(channel) = parse_created_channel(params) else {
                 return false;
             };
-            if channel.icon_id.is_none() {
-                channel.icon_id = directory
-                    .channels
-                    .get(&id)
-                    .and_then(|current| current.icon_id);
-            }
-            directory.insert_channel(channel)
+            let after = params.get("channel_order").map(|value| parse_u64(value));
+            directory.create_channel(channel, after)
         }
         "notifychanneledited" => {
             if params.get("reasonid").map(String::as_str) == Some("9")
@@ -501,7 +798,9 @@ pub fn apply_channel_notification(
             {
                 return false;
             }
-            directory.update_channel(id, |current| {
+            // An edit that carries `channel_order` is a move within the parent.
+            let after = params.get("channel_order").map(|value| parse_u64(value));
+            directory.edit_channel(id, after, |current| {
                 let mut changed = false;
                 if let Some(value) = params.get("channel_name") {
                     if current.name.as_str() != value {
@@ -515,13 +814,6 @@ pub fn apply_channel_notification(
                 {
                     if current.description.as_str() != value {
                         current.description = value.clone();
-                        changed = true;
-                    }
-                }
-                if let Some(value) = params.get("channel_order").or_else(|| params.get("order")) {
-                    let order = parse_u64(value);
-                    if current.order != order {
-                        current.order = order;
                         changed = true;
                     }
                 }
@@ -568,25 +860,18 @@ pub fn apply_channel_notification(
                 changed
             })
         }
-        "notifychannelmoved" => directory.update_channel(id, |current| {
-            let mut changed = false;
-            if let Some(value) = params.get("cpid").or_else(|| params.get("pid")) {
-                let parent_id = parse_u64(value);
-                if current.parent_id != parent_id {
-                    current.parent_id = parent_id;
-                    changed = true;
-                }
-            }
-            if let Some(value) = params.get("channel_order").or_else(|| params.get("order")) {
-                let order = parse_u64(value);
-                if current.order != order {
-                    current.order = order;
-                    changed = true;
-                }
-            }
-            changed
-        }),
-        "notifychanneldeleted" => directory.remove_channel_tree(id),
+        "notifychannelmoved" => {
+            let parent_id = params
+                .get("cpid")
+                .map(|value| parse_u64(value))
+                .unwrap_or(0);
+            let after = params
+                .get("order")
+                .map(|value| parse_u64(value))
+                .unwrap_or(0);
+            directory.move_channel(id, parent_id, after)
+        }
+        "notifychanneldeleted" => directory.remove_channel(id),
         _ => false,
     }
 }
@@ -881,44 +1166,6 @@ fn ordered_channels_from_index(
     ordered
 }
 
-fn ordered_sibling_ids(mut ids: Vec<u64>, channels: &HashMap<u64, ChannelInfo>) -> Vec<u64> {
-    ids.sort_unstable();
-    let mut by_predecessor: HashMap<u64, Vec<u64>> = HashMap::new();
-    for channel_id in ids {
-        let predecessor = channels
-            .get(&channel_id)
-            .map(|channel| channel.order)
-            .unwrap_or(0);
-        by_predecessor
-            .entry(predecessor)
-            .or_default()
-            .push(channel_id);
-    }
-
-    let mut ordered = Vec::new();
-    let mut predecessor = 0;
-    while let Some(mut following) = by_predecessor.remove(&predecessor) {
-        following.sort_unstable();
-        for channel_id in following {
-            predecessor = channel_id;
-            ordered.push(channel_id);
-        }
-    }
-
-    let mut remaining: Vec<_> = by_predecessor.into_values().flatten().collect();
-    remaining.sort_by_key(|channel_id| {
-        (
-            channels
-                .get(channel_id)
-                .map(|channel| channel.order)
-                .unwrap_or(0),
-            *channel_id,
-        )
-    });
-    ordered.extend(remaining);
-    ordered
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1131,10 +1378,11 @@ mod tests {
     }
 
     #[test]
-    fn channellist_row_defaults_a_missing_parent_but_notifications_do_not() {
+    fn channel_events_wait_for_the_welcome_and_default_a_missing_parent() {
         let row = row(&[("cid", "42"), ("channel_name", "Lobby")]);
         assert_eq!(parse_channel(&row).expect("channel").parent_id, 0);
 
+        // JS applies channel events to the view only once it is live.
         let mut directory = DirectoryCache::default();
         assert!(!apply_channel_notification(
             "notifychannelcreated",
@@ -1142,6 +1390,24 @@ mod tests {
             &mut directory,
         ));
         assert!(directory.snapshot().channels.is_empty());
+
+        // Live, a created channel without `cpid` sits at the top level and,
+        // without `channel_order`, at the end of it.
+        directory.finish_welcome();
+        assert!(apply_channel_notification(
+            "notifychannelcreated",
+            &row,
+            &mut directory,
+        ));
+        let channels = directory.snapshot().channels;
+        assert_eq!(channels.len(), 1);
+        assert_eq!((channels[0].id, channels[0].parent_id), (42, 0));
+        // Server defaults fill what the notification left out.
+        assert_eq!(channels[0].password_protected, Some(false));
+        assert_eq!(channels[0].max_clients_limited, Some(false));
+        assert_eq!(channels[0].codec, Some(4));
+        assert_eq!(channels[0].icon_id, Some(0));
+        assert!(directory.inconsistent);
     }
 
     #[test]
@@ -1157,6 +1423,7 @@ mod tests {
                 .expect("channel"),
             )
         );
+        directory.finish_welcome();
 
         assert!(apply_channel_notification(
             "notifychanneledited",
@@ -1173,8 +1440,11 @@ mod tests {
         let channel = directory.channels.get(&1).expect("updated channel");
         assert_eq!(channel.name, "New Lobby");
         assert_eq!(channel.description, "new");
-        assert_eq!(channel.order, 9);
+        // An unknown predecessor puts it last; `order` is derived from the
+        // position, and the edit's `cpid` is ignored.
+        assert_eq!(channel.order, 0);
         assert_eq!(channel.parent_id, 0);
+        assert!(directory.inconsistent);
         assert_eq!(channel.password_protected, Some(true));
 
         assert!(!apply_channel_notification(
@@ -1188,13 +1458,15 @@ mod tests {
         ));
         assert_eq!(directory.channels[&1].description, "new");
 
-        assert!(apply_channel_notification(
+        // A move to an unknown parent goes to the top level; the move's
+        // predecessor is `order` (absent is first).
+        assert!(!apply_channel_notification(
             "notifychannelmoved",
             &row(&[("cid", "1"), ("cpid", "2"), ("channel_order", "4")]),
             &mut directory,
         ));
-        assert_eq!(directory.channels[&1].parent_id, 2);
-        assert_eq!(directory.channels[&1].order, 4);
+        assert_eq!(directory.channels[&1].parent_id, 0);
+        assert_eq!(directory.channels[&1].order, 0);
 
         assert!(apply_channel_notification(
             "notifychanneldeleted",
@@ -1202,6 +1474,295 @@ mod tests {
             &mut directory,
         ));
         assert!(directory.snapshot().channels.is_empty());
+    }
+
+    // ---- Ported from teamspeak-js `channel-tree.test.ts` -------------------
+
+    fn tree_row(channel: u64, parent: u64, order: u64) -> HashMap<String, String> {
+        row(&[
+            ("cid", &channel.to_string()),
+            ("cpid", &parent.to_string()),
+            ("channel_order", &order.to_string()),
+            ("channel_name", &format!("c{channel}")),
+        ])
+    }
+
+    fn tree_from(rows: &[(u64, u64, u64)]) -> DirectoryCache {
+        let mut directory = DirectoryCache::default();
+        for &(channel, parent, order) in rows {
+            directory.insert_channel(parse_channel(&tree_row(channel, parent, order)).unwrap());
+        }
+        directory.finish_welcome();
+        directory
+    }
+
+    /// Alpha(2) holds 5, 6, 7; the top level is 1, 2, 3, 4. The welcome sends
+    /// 2 first, then the rest.
+    fn start_tree() -> DirectoryCache {
+        tree_from(&[
+            (2, 0, 1),
+            (1, 0, 0),
+            (5, 2, 0),
+            (6, 2, 5),
+            (7, 2, 6),
+            (3, 0, 2),
+            (4, 0, 3),
+        ])
+    }
+
+    fn shape(directory: &DirectoryCache) -> Vec<String> {
+        directory
+            .snapshot()
+            .channels
+            .iter()
+            .map(|c| format!("{}<{}:{}", c.id, c.parent_id, c.order))
+            .collect()
+    }
+
+    fn created(channel: u64, parent: u64, order: Option<u64>) -> HashMap<String, String> {
+        let mut params = row(&[
+            ("cid", &channel.to_string()),
+            ("cpid", &parent.to_string()),
+            ("channel_name", &format!("c{channel}")),
+            ("invokerid", "1"),
+        ]);
+        if let Some(order) = order {
+            params.insert("channel_order".into(), order.to_string());
+        }
+        params
+    }
+
+    fn moved(channel: u64, parent: u64, order: u64) -> HashMap<String, String> {
+        row(&[
+            ("cid", &channel.to_string()),
+            ("cpid", &parent.to_string()),
+            ("order", &order.to_string()),
+            ("reasonid", "1"),
+            ("invokerid", "1"),
+        ])
+    }
+
+    fn apply(directory: &mut DirectoryCache, name: &str, params: HashMap<String, String>) {
+        apply_channel_notification(name, &params, directory);
+    }
+
+    #[test]
+    fn tree_from_orders_siblings_by_predecessor_whatever_order_the_rows_come_in() {
+        let tree = start_tree();
+        assert_eq!(
+            shape(&tree),
+            [
+                "1<0:0", "2<0:1", "5<2:0", "6<2:5", "7<2:6", "3<0:2", "4<0:3"
+            ]
+        );
+        assert!(!tree.inconsistent);
+    }
+
+    #[test]
+    fn tree_from_orders_a_long_chain_of_siblings_without_recursing() {
+        let rows: Vec<(u64, u64, u64)> = (0..50_000u64).rev().map(|i| (i + 1, 0, i)).collect();
+        let tree = tree_from(&rows);
+        assert!(!tree.inconsistent);
+        let ids: Vec<u64> = tree.snapshot().channels.iter().map(|c| c.id).collect();
+        assert_eq!(ids, (1..=50_000u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn tree_from_keeps_what_cannot_be_a_tree_and_says_so() {
+        // A predecessor that is not a sibling, a missing parent, and a loop.
+        let bad = tree_from(&[(1, 0, 9), (2, 8, 0), (3, 4, 0), (4, 3, 0)]);
+        assert!(bad.inconsistent);
+        let channels = bad.snapshot().channels;
+        assert_eq!(channels.len(), 4);
+        for channel in &channels {
+            assert!(channel.parent_id == 0 || bad.channels.contains_key(&channel.parent_id));
+        }
+        // The loop is hung at the top in arrival order: 3 first, 4 under it.
+        assert_eq!(bad.channels[&3].parent_id, 0);
+        assert_eq!(bad.channels[&4].parent_id, 3);
+        assert!(tree_from(&[(1, 0, 0), (1, 0, 0)]).inconsistent);
+        assert!(tree_from(&[(1, 0, 0), (2, 0, 0)]).inconsistent);
+    }
+
+    #[test]
+    fn tree_applies_each_server_operation_like_js() {
+        let edited_order = |channel: u64, order: u64| {
+            row(&[
+                ("cid", &channel.to_string()),
+                ("reasonid", "10"),
+                ("invokerid", "1"),
+                ("channel_order", &order.to_string()),
+            ])
+        };
+        /// (case, notification, params, expected shape)
+        type Case = (
+            &'static str,
+            &'static str,
+            HashMap<String, String>,
+            Vec<&'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "create after the last sibling",
+                "notifychannelcreated",
+                created(8, 0, Some(4)),
+                vec![
+                    "1<0:0", "2<0:1", "5<2:0", "6<2:5", "7<2:6", "3<0:2", "4<0:3", "8<0:4",
+                ],
+            ),
+            (
+                "create after channel 1",
+                "notifychannelcreated",
+                created(9, 0, Some(1)),
+                vec![
+                    "1<0:0", "9<0:1", "2<0:9", "5<2:0", "6<2:5", "7<2:6", "3<0:2", "4<0:3",
+                ],
+            ),
+            (
+                "create first",
+                "notifychannelcreated",
+                created(10, 0, Some(0)),
+                vec![
+                    "10<0:0", "1<0:10", "2<0:1", "5<2:0", "6<2:5", "7<2:6", "3<0:2", "4<0:3",
+                ],
+            ),
+            (
+                "create under a parent",
+                "notifychannelcreated",
+                created(11, 4, Some(0)),
+                vec![
+                    "1<0:0", "2<0:1", "5<2:0", "6<2:5", "7<2:6", "3<0:2", "4<0:3", "11<4:0",
+                ],
+            ),
+            (
+                "move to another parent",
+                "notifychannelmoved",
+                moved(5, 0, 3),
+                vec![
+                    "1<0:0", "2<0:1", "6<2:0", "7<2:6", "3<0:2", "5<0:3", "4<0:5",
+                ],
+            ),
+            (
+                "move a channel with children",
+                "notifychannelmoved",
+                moved(2, 4, 0),
+                vec![
+                    "1<0:0", "3<0:1", "4<0:3", "2<4:0", "5<2:0", "6<2:5", "7<2:6",
+                ],
+            ),
+            (
+                "edit the order: a move within the parent",
+                "notifychanneledited",
+                edited_order(1, 3),
+                vec![
+                    "2<0:0", "5<2:0", "6<2:5", "7<2:6", "3<0:2", "1<0:3", "4<0:1",
+                ],
+            ),
+            (
+                "edit the order to first",
+                "notifychanneledited",
+                edited_order(4, 0),
+                vec![
+                    "4<0:0", "1<0:4", "2<0:1", "5<2:0", "6<2:5", "7<2:6", "3<0:2",
+                ],
+            ),
+            (
+                "delete a middle sibling",
+                "notifychanneldeleted",
+                row(&[("cid", "6")]),
+                vec!["1<0:0", "2<0:1", "5<2:0", "7<2:5", "3<0:2", "4<0:3"],
+            ),
+            (
+                "delete the first sibling",
+                "notifychanneldeleted",
+                row(&[("cid", "1")]),
+                vec!["2<0:0", "5<2:0", "6<2:5", "7<2:6", "3<0:2", "4<0:3"],
+            ),
+        ];
+        for (case, name, params, expected) in cases {
+            let mut tree = start_tree();
+            apply(&mut tree, name, params);
+            assert_eq!(shape(&tree), expected, "{case}");
+            assert!(!tree.inconsistent, "{case}");
+        }
+
+        let mut tree = start_tree();
+        for id in ["5", "6", "7", "2"] {
+            apply(&mut tree, "notifychanneldeleted", row(&[("cid", id)]));
+        }
+        assert_eq!(shape(&tree), ["1<0:0", "3<0:1", "4<0:3"]);
+        assert!(!tree.inconsistent);
+    }
+
+    #[test]
+    fn tree_keeps_what_it_cannot_place_and_turns_inconsistent() {
+        let mut bad_order = start_tree();
+        apply(&mut bad_order, "notifychannelmoved", moved(5, 4, 99));
+        assert_eq!(
+            shape(&bad_order),
+            [
+                "1<0:0", "2<0:1", "6<2:0", "7<2:6", "3<0:2", "4<0:3", "5<4:0"
+            ]
+        );
+        assert!(bad_order.inconsistent);
+
+        let mut unknown_parent = start_tree();
+        apply(
+            &mut unknown_parent,
+            "notifychannelcreated",
+            created(9, 77, Some(0)),
+        );
+        assert_eq!(unknown_parent.channels[&9].parent_id, 0);
+        assert!(unknown_parent.inconsistent);
+
+        let mut no_order = start_tree();
+        apply(&mut no_order, "notifychannelcreated", created(9, 0, None));
+        assert_eq!(shape(&no_order).last().unwrap(), "9<0:4");
+        assert!(no_order.inconsistent);
+
+        let mut unknown = start_tree();
+        apply(&mut unknown, "notifychanneldeleted", row(&[("cid", "99")]));
+        assert_eq!(shape(&unknown), shape(&start_tree()));
+        assert!(unknown.inconsistent);
+    }
+
+    #[test]
+    fn tree_does_not_move_a_channel_under_itself_and_removes_orphans() {
+        let mut looped = start_tree();
+        apply(&mut looped, "notifychannelmoved", moved(2, 6, 0));
+        assert!(looped.inconsistent);
+        assert_eq!(looped.channels[&2].parent_id, 0);
+
+        let mut orphans = start_tree();
+        apply(&mut orphans, "notifychanneldeleted", row(&[("cid", "2")]));
+        assert!(orphans.inconsistent);
+        assert!(!orphans.channels.contains_key(&5));
+        assert_eq!(orphans.channels.len(), 3);
+
+        let mut twice = start_tree();
+        apply(&mut twice, "notifychannelcreated", created(2, 0, Some(4)));
+        assert!(twice.inconsistent);
+    }
+
+    #[test]
+    fn unsubscribing_drops_the_channels_clients_but_not_self() {
+        let mut directory = DirectoryCache::default();
+        for (id, channel) in [(1, 5), (2, 5), (3, 6)] {
+            directory.insert_client(
+                parse_client(&row(&[
+                    ("clid", &id.to_string()),
+                    ("cid", &channel.to_string()),
+                    ("client_nickname", &format!("n{id}")),
+                    ("client_unique_identifier", &format!("u{id}")),
+                ]))
+                .unwrap(),
+            );
+        }
+        assert!(directory.drop_channel_clients(5, 1));
+        let ids: Vec<i32> = directory.snapshot().clients.iter().map(|c| c.id).collect();
+        assert_eq!(ids, [1, 3]);
+        assert!(!directory.drop_channel_clients(5, 1));
+        assert!(!directory.client_departed(2));
     }
 
     #[test]
@@ -1218,6 +1779,7 @@ mod tests {
                 )
             );
         }
+        directory.finish_welcome();
         assert!(apply_channel_notification(
             "notifychannelmoved",
             &row(&[("cid", "4"), ("cpid", "1")]),
@@ -1546,8 +2108,9 @@ mod tests {
     }
 
     #[test]
-    fn repeated_channel_creation_keeps_an_omitted_icon_and_accepts_explicit_zero() {
+    fn repeated_channel_creation_replaces_the_earlier_record() {
         let mut directory = DirectoryCache::default();
+        directory.finish_welcome();
         let mut params = HashMap::from([
             ("cid".to_string(), "1".to_string()),
             ("cpid".to_string(), "0".to_string()),
@@ -1566,21 +2129,19 @@ mod tests {
             &params,
             &mut directory
         ));
-        let channel = directory.snapshot().channels.remove(0);
-        assert_eq!(channel.name, "after");
-        assert_eq!(channel.icon_id, Some(u32::MAX));
-        params.insert("channel_icon_id".to_string(), "0".to_string());
-        assert!(apply_channel_notification(
-            "notifychannelcreated",
-            &params,
-            &mut directory
-        ));
-        assert_eq!(directory.snapshot().channels[0].icon_id, Some(0));
+        // JS: created twice, the later one replaces the earlier, starting
+        // again from the server defaults.
+        let channels = directory.snapshot().channels;
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].name, "after");
+        assert_eq!(channels[0].icon_id, Some(0));
+        assert!(directory.inconsistent);
     }
 
     #[test]
     fn channel_icon_updates_preserve_omitted_values_and_clear_with_zero() {
         let mut directory = DirectoryCache::default();
+        directory.finish_welcome();
         let mut params = HashMap::from([
             ("cid".to_string(), "1".to_string()),
             ("cpid".to_string(), "0".to_string()),

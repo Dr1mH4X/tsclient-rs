@@ -204,6 +204,25 @@ client.on_plugin_command(Arc::new(|event| {
 }));
 ```
 
+## Channel Events
+
+```rust
+use std::sync::Arc;
+use tsclient_rs::*;
+
+client.on_channel_created(Arc::new(|event| {
+    if let Event::ChannelCreated(ref ev) = event {
+        println!("channel {} '{}' created under {} by {}", ev.channel_id, ev.channel.name, ev.parent_id, ev.invoker_name);
+    }
+}));
+client.on_channel_deleted(Arc::new(|event| {
+    if let Event::ChannelDeleted(ref ev) = event {
+        let name = ev.previous.as_ref().map(|c| c.name.as_str()).unwrap_or("?");
+        println!("channel {} '{}' deleted by {}", ev.channel_id, name, ev.invoker_name);
+    }
+}));
+```
+
 ## OpenProtocol（`open-protocol` feature）
 
 运行完整示例：`cargo run --example open_protocol_bot --features open-protocol`

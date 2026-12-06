@@ -152,6 +152,105 @@ pub struct ServerEditedEvent {
     pub changes: HashMap<String, String>,
 }
 
+/// A channel being created (`notifychannelcreated`) — mirrors JS `ChannelCreatedEvent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelCreatedEvent {
+    /// The new channel.
+    pub channel_id: u64,
+    /// The channel it sits under, or 0 at the top level.
+    pub parent_id: u64,
+    /// The new channel: the server's defaults for a new channel with the
+    /// notification over them, since the server sends only the properties
+    /// that differ from those defaults (JS `CREATED_CHANNEL_DEFAULTS`). The
+    /// description is never sent; `ChannelDescriptionChanged` follows when
+    /// there is one. `parent_id`/`order` are as the server sent them; the
+    /// directory may place it differently when it cannot follow them.
+    pub channel: ChannelInfo,
+    /// The `channel_*` properties the server sent, by wire name.
+    pub changes: HashMap<String, String>,
+    pub invoker_id: i32,
+    pub invoker_name: String,
+    pub invoker_uid: String,
+}
+
+/// A channel's properties being edited (`notifychanneledited`) — mirrors JS
+/// `ChannelEditedEvent`. The server's answer to `channelgetdescription`
+/// (reason 9 without an invoker) is not an edit and is not delivered here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelEditedEvent {
+    /// The channel that changed.
+    pub channel_id: u64,
+    /// Why it changed (`reasonid`); 10 for an edit.
+    pub reason_id: i32,
+    /// Only the `channel_*` properties the notification carried, by wire name.
+    /// A description change is reported by `ChannelDescriptionChanged` instead.
+    pub changes: HashMap<String, String>,
+    pub invoker_id: i32,
+    pub invoker_name: String,
+    pub invoker_uid: String,
+}
+
+/// A channel being moved under another channel or reordered
+/// (`notifychannelmoved`) — mirrors JS `ChannelMovedEvent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelMovedEvent {
+    /// The channel that moved.
+    pub channel_id: u64,
+    /// The channel it now sits under, or 0 at the top level.
+    pub parent_id: u64,
+    /// The sibling it now sorts after, or 0 for first.
+    pub order: u64,
+    /// Why it moved (`reasonid`).
+    pub reason_id: i32,
+    pub invoker_id: i32,
+    pub invoker_name: String,
+    pub invoker_uid: String,
+}
+
+/// A channel being deleted (`notifychanneldeleted`) — mirrors JS
+/// `ChannelDeletedEvent`. An expired temporary channel names the server as
+/// invoker (id 0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelDeletedEvent {
+    /// The channel that was deleted.
+    pub channel_id: u64,
+    /// The channel as the live directory held it just before the deletion;
+    /// `None` when the directory did not hold it or was not ready yet.
+    pub previous: Option<ChannelInfo>,
+    pub invoker_id: i32,
+    pub invoker_name: String,
+    pub invoker_uid: String,
+}
+
+/// A channel's description changing (`notifychanneldescriptionchanged`). The
+/// new text is not carried; fetch it with `get_channel_description`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelDescriptionChangedEvent {
+    pub channel_id: u64,
+}
+
+/// A channel's password being set, changed or removed
+/// (`notifychannelpasswordchanged`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelPasswordChangedEvent {
+    pub channel_id: u64,
+}
+
+/// This client being subscribed to a channel (`notifychannelsubscribed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelSubscribedEvent {
+    pub channel_id: u64,
+}
+
+/// This client no longer being subscribed to a channel
+/// (`notifychannelunsubscribed`). The server does not announce that the
+/// clients in the channel left view, so the directory drops them (all but
+/// this client) before the event is delivered, as the JS client does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelUnsubscribedEvent {
+    pub channel_id: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectorySnapshot {
     pub channels: Vec<ChannelInfo>,
@@ -224,6 +323,14 @@ pub enum Event {
     DirectorySnapshot(DirectorySnapshot),
     ServerInfoUpdated(ServerInfo),
     ServerEdited(ServerEditedEvent),
+    ChannelCreated(ChannelCreatedEvent),
+    ChannelEdited(ChannelEditedEvent),
+    ChannelMoved(ChannelMovedEvent),
+    ChannelDeleted(ChannelDeletedEvent),
+    ChannelDescriptionChanged(ChannelDescriptionChangedEvent),
+    ChannelPasswordChanged(ChannelPasswordChangedEvent),
+    ChannelSubscribed(ChannelSubscribedEvent),
+    ChannelUnsubscribed(ChannelUnsubscribedEvent),
     Poked(PokeEvent),
     OwnPermissionsChanged,
     VoiceData(VoiceData),
