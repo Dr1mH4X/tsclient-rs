@@ -10,6 +10,7 @@ edition = "2024"
 default = []
 open-protocol = ["dep:serde", "dep:serde_json"]
 stream = ["dep:serde", "dep:serde_json"]
+s3 = ["dep:serde", "dep:serde_json"]
 # Media stack used only by the runnable stream examples.
 stream-example = ["stream", "dep:webrtc", "dep:rtc"]
 

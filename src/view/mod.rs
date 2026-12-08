@@ -1420,7 +1420,7 @@ fn parse_i64_num(value: &str) -> i64 {
     }
 }
 
-fn parse_duration_secs_ms(value: &str) -> u64 {
+pub(crate) fn parse_duration_secs_ms(value: &str) -> u64 {
     let secs = parse_i64_num(value);
     if secs <= 0 {
         0
@@ -1478,7 +1478,7 @@ fn parse_server_groups(value: &str) -> Vec<u64> {
 }
 
 /// 解析多单位 Unix 时间戳（秒 / 毫秒 / 微秒 / 纳秒）为 epoch 毫秒，对齐 JS `date()`。
-fn parse_timestamp_ms(raw: &str) -> Option<i64> {
+pub(crate) fn parse_timestamp_ms(raw: &str) -> Option<i64> {
     const MAX_UNIX_SECONDS: i128 = 100_000_000_000;
     const MAX_UNIX_MILLIS: i128 = 100_000_000_000_000;
     const MAX_UNIX_MICROS: i128 = 100_000_000_000_000_000;

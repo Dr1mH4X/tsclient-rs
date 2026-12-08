@@ -5193,3 +5193,1332 @@ async fn client_inbound_syncs_own_clid_and_correlates_channelcreate_description_
         other => panic!("expected ServerError, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correlated_conn_info() {
+    use crate::ErrorCode;
+    use crate::types::{
+        BanAddOptions, BanClientOptions, BanClientsOptions, BanCriteria, BanListOptions,
+        BatchOptions, ChannelCreateProperties, ChannelGroupClientListOptions, ClientsKickOptions,
+        ClientsMoveOptions, GroupType,
+    };
+
+    let client = Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "test".into(),
+        ClientOptions::default(),
+    );
+    let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_ref = Arc::clone(&sent);
+    let inner_ref = Arc::clone(&client.inner);
+    let handler_ref = Arc::clone(&client.handler);
+
+    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+        sent_ref.lock().unwrap().push(cmd.clone());
+        let rc = crate::command::parse_command(&cmd)
+            .and_then(|c| c.params.get("return_code").cloned())
+            .unwrap_or_default();
+        let inner_ref = Arc::clone(&inner_ref);
+        let handler_ref = Arc::clone(&handler_ref);
+        tokio::spawn(async move {
+            let sender = handler_ref.lock().unwrap().create_packet_sender();
+            let mut inner = inner_ref.lock().unwrap();
+            if cmd.starts_with("verifyserverpassword ") {
+                if cmd.contains("5en6G6MezRroT3XKqkdPOmY") {
+                    inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+                } else if cmd.contains("badperm") {
+                    inner.handle_command_lines(
+                        &format!("error id=2568 msg=denied return_code={rc}"),
+                        &sender,
+                    );
+                } else {
+                    inner.handle_command_lines(
+                        &format!("error id=1028 msg=invalid\\sserver\\spassword return_code={rc}"),
+                        &sender,
+                    );
+                }
+            } else if cmd.starts_with("verifychannelpassword ") {
+                if cmd.contains("cid=9 ") {
+                    inner.handle_command_lines(
+                        &format!("error id=768 msg=invalid\\schannelID return_code={rc}"),
+                        &sender,
+                    );
+                } else if cmd.contains("5en6G6MezRroT3XKqkdPOmY") {
+                    inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+                } else {
+                    inner.handle_command_lines(
+                        &format!("error id=781 msg=invalid\\schannel\\spassword return_code={rc}"),
+                        &sender,
+                    );
+                }
+            } else if cmd.starts_with("serverrequestconnectioninfo ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyserverconnectioninfo connection_connected_time=120 connection_ping=15.5 connection_packetloss_total=0.01 connection_packets_sent_total=99\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("channelfind ") {
+                if cmd.contains("pattern=none768 ") {
+                    inner.handle_command_lines(
+                        &format!("error id=768 msg=invalid\\schannelID return_code={rc}"),
+                        &sender,
+                    );
+                } else if cmd.contains("pattern=empty1281 ") {
+                    inner.handle_command_lines(
+                        &format!("error id=1281 msg=database\\sempty return_code={rc}"),
+                        &sender,
+                    );
+                } else if cmd.contains("pattern=denied ") {
+                    inner.handle_command_lines(
+                        &format!("error id=2568 msg=denied return_code={rc}"),
+                        &sender,
+                    );
+                } else {
+                    inner.handle_command_lines(
+                        &format!(
+                            "cid=12 channel_name=Music\\sRoom|cid=15 channel_name=Music\\s2\n\
+                             error id=0 msg=ok return_code={rc}"
+                        ),
+                        &sender,
+                    );
+                }
+            } else if cmd.starts_with("channelcreate ") {
+                if cmd.contains("channel_name=Direct ") {
+                    inner.handle_command_lines(
+                        &format!(
+                            "notifychannelcreated cid=41 cpid=0 channel_name=Other invokerid=99\n\
+                             notifychannelcreated cid=42 cpid=0 channel_name=Direct invokerid=1\n\
+                             error id=0 msg=ok return_code={rc}"
+                        ),
+                        &sender,
+                    );
+                } else {
+                    // Omit notifychannelcreated to exercise list_channels fallback recovery.
+                    inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+                }
+            } else if cmd.starts_with("channellist ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "cid=55 pid=0 channel_order=0 channel_name=Recovered\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("getconnectioninfo ") {
+                // Deliver error BEFORE notifyconnectioninfo (TS6 concurrent ordering).
+                inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+                inner.handle_command_lines(
+                    "notifyconnectioninfo clid=99 connection_ping=99.0\n\
+                     notifyconnectioninfo clid=7 connection_ping=22.5 connection_connected_time=5000 connection_idle_time=300 connection_client_ip=127.0.0.1 connection_client_port=40000",
+                    &sender,
+                );
+            } else if cmd.starts_with("clientgetdbidfromuid ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyclientdbidfromuid cluid=other= cldbid=999\n\
+                         notifyclientdbidfromuid cluid=u7= cldbid=77\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("clientgetnamefromdbid ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyclientnamefromdbid cldbid=77 cluid=u7= name=Alice\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("clientgetnamefromuid ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyclientnamefromuid cldbid=77 cluid=u7= name=Alice\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("servergroupadd ") {
+                if cmd.contains("name=VoiceList ") {
+                    // Full voice list: both CommandTracker AND ViewStore must receive all rows.
+                    inner.handle_command_lines(
+                        &format!(
+                            "notifyservergrouplist sgid=6 name=Admin type=1 iconid=0 savedb=1 sortid=0 namemode=0 n_modifyp=75 n_member_addp=75 n_member_removep=75|sgid=14 name=VoiceList type=1 iconid=0 savedb=1 sortid=0 namemode=0 n_modifyp=75 n_member_addp=75 n_member_removep=75\n\
+                             error id=0 msg=ok return_code={rc}"
+                        ),
+                        &sender,
+                    );
+                } else {
+                    // Empty answer -> triggers list_server_groups fallback recovery.
+                    inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+                }
+            } else if cmd.starts_with("servergrouplist ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyservergrouplist sgid=1 name=Fallback type=0 savedb=1|sgid=19 name=Fallback type=1 savedb=1|sgid=20 name=Fallback type=2 savedb=1\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("servergroupcopy ") {
+                inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+            } else if cmd.starts_with("channelgroupadd ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifychannelgrouplist cgid=5 name=Channel\\sAdmin type=1 savedb=1|cgid=21 name=Mods type=1 savedb=1\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("servergroupclientlist ")
+                || cmd.starts_with("servergroupsbyclientid ")
+                || cmd.starts_with("channelgroupclientlist ")
+                || cmd.starts_with("banlist ")
+                || cmd.starts_with("banfind ")
+            {
+                inner.handle_command_lines(
+                    &format!("error id=1281 msg=database\\sempty return_code={rc}"),
+                    &sender,
+                );
+            } else if cmd.starts_with("banadd ") {
+                if cmd.contains("uid=withid ") {
+                    inner.handle_command_lines(
+                        &format!("banid=88\nerror id=0 msg=ok return_code={rc}"),
+                        &sender,
+                    );
+                } else {
+                    // Voice protocol: no banid row on success.
+                    inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+                }
+            } else if cmd.starts_with("banclient ") {
+                inner.handle_command_lines(
+                    &format!("banid=31|banid=32\nerror id=0 msg=ok return_code={rc}"),
+                    &sender,
+                );
+            } else {
+                inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+            }
+        });
+        Box::pin(async { Ok(()) })
+    });
+
+    // Complete handshake + welcome so cmd_track buffers inline responses and view is Live.
+    let sender = client.handler.lock().unwrap().create_packet_sender();
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.view.write().unwrap().reset();
+        inner.status = ClientStatus::Connecting;
+        inner.crypt.crypto_init_complete = true;
+        inner.handle_command_lines(
+            "initserver aclid=1\nchannellist cid=1 pid=0 channel_order=0 channel_name=Lobby\nchannellistfinished",
+            &sender,
+        );
+    }
+    assert_eq!(client.view_status(), ViewStatus::Live);
+
+    // 1. Password verifications (1028 / 781 -> false, other errors propagated).
+    assert!(client.verify_server_password("secret").await.unwrap());
+    assert!(!client.verify_server_password("wrong").await.unwrap());
+    assert!(client.verify_channel_password(3, "secret").await.unwrap());
+    assert!(!client.verify_channel_password(3, "wrong").await.unwrap());
+    assert!(
+        client
+            .verify_channel_password(9, "wrong")
+            .await
+            .unwrap_err()
+            .is_server_error_code(ErrorCode::ChannelInvalidID)
+    );
+
+    // 2. Server connection info (seconds -> ms).
+    let srv_conn = client.get_server_connection_info().await.unwrap();
+    assert_eq!(srv_conn.connected_time_ms, 120_000);
+    assert_eq!(srv_conn.packets_sent, 99);
+    assert!((srv_conn.ping_ms - 15.5).abs() < 1e-9);
+
+    // 3. Channel find (768 & 1281 -> empty, 2568 -> Err) & create_channel (direct + fallback).
+    assert_eq!(client.find_channels("Music").await.unwrap().len(), 2);
+    assert!(client.find_channels("none768").await.unwrap().is_empty());
+    assert!(client.find_channels("empty1281").await.unwrap().is_empty());
+    assert!(
+        client
+            .find_channels("denied")
+            .await
+            .unwrap_err()
+            .is_server_error_code(ErrorCode::PermissionsClientInsufficient)
+    );
+    assert_eq!(
+        client
+            .create_channel(&ChannelCreateProperties::new("Direct"))
+            .await
+            .unwrap(),
+        42
+    );
+    assert_eq!(
+        client
+            .create_channel(&ChannelCreateProperties::new("Recovered"))
+            .await
+            .unwrap(),
+        55
+    );
+
+    // 4. Correlated get_client_connection_info (error arrived before notifyconnectioninfo) + lookups.
+    let cli_conn = client.get_client_connection_info(7).await.unwrap();
+    assert_eq!(cli_conn.id, 7);
+    assert!((cli_conn.ping_ms - 22.5).abs() < 1e-9);
+    assert_eq!(cli_conn.connected_time_ms, 5000);
+    assert_eq!(cli_conn.port, Some(40000));
+    assert_eq!(client.get_client_dbid_by_uid("u7=").await.unwrap(), 77);
+    assert_eq!(client.get_client_name_by_dbid(77).await.unwrap().name, "Alice");
+    assert_eq!(client.get_client_name_by_uid("u7=").await.unwrap().database_id, 77);
+
+    // 5. Server/channel group creation: full notifyservergrouplist feeds BOTH command caller AND ViewStore!
+    let created_sg = client
+        .create_server_group("VoiceList", GroupType::Regular)
+        .await
+        .unwrap();
+    assert_eq!(created_sg, 14);
+    assert!(client.server_group(14).is_some());
+    assert!(client.server_group(6).is_some());
+
+    // Empty reply recovery picks exact type (Regular -> 19, not Template 1 or Query 20).
+    let recovered_sg = client
+        .create_server_group("Fallback", GroupType::Regular)
+        .await
+        .unwrap();
+    assert_eq!(recovered_sg, 19);
+
+    // copy_server_group onto existing target != 0 returns target directly without list fallback.
+    let sent_before_copy = sent.lock().unwrap().len();
+    assert_eq!(
+        client
+            .copy_server_group(6, 7, "Existing", GroupType::Regular)
+            .await
+            .unwrap(),
+        7
+    );
+    assert_eq!(sent.lock().unwrap().len(), sent_before_copy + 1);
+
+    let created_cg = client
+        .create_channel_group("Mods", GroupType::Regular)
+        .await
+        .unwrap();
+    assert_eq!(created_cg, 21);
+    assert!(client.channel_group(21).is_some());
+
+    // 6. 1281 empty fallbacks on group memberships and bans.
+    assert!(client.list_server_group_clients(6, true).await.unwrap().is_empty());
+    assert!(client.get_server_groups_by_client(77).await.unwrap().is_empty());
+    assert!(
+        client
+            .list_channel_group_clients(ChannelGroupClientListOptions::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(client.list_bans(BanListOptions::default()).await.unwrap().is_empty());
+    assert!(
+        client
+            .find_bans(&BanCriteria {
+                ip: Some("1.2.3.4".into()),
+                ..BanCriteria::default()
+            })
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 7. Bans: add_ban returns None on voice & Some(id) when reported; ban_client / ban_clients parse multiple ids.
+    assert_eq!(
+        client
+            .add_ban(&BanAddOptions {
+                uid: Some("voice".into()),
+                ..BanAddOptions::default()
+            })
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        client
+            .add_ban(&BanAddOptions {
+                uid: Some("withid".into()),
+                ..BanAddOptions::default()
+            })
+            .await
+            .unwrap(),
+        Some(88)
+    );
+    assert_eq!(
+        client
+            .ban_client(5, &BanClientOptions::default())
+            .await
+            .unwrap(),
+        vec![31, 32]
+    );
+    assert_eq!(
+        client
+            .ban_clients(&[5, 6], &BanClientsOptions::default())
+            .await
+            .unwrap(),
+        vec![31, 32]
+    );
+
+    // 8. Empty batch slices send zero commands.
+    let count_before_empty = sent.lock().unwrap().len();
+    client
+        .move_clients(&[], 1, &ClientsMoveOptions::default())
+        .await
+        .unwrap();
+    client
+        .kick_clients(&[], KickReason::Channel, &ClientsKickOptions::default())
+        .await
+        .unwrap();
+    client.mute_clients(&[]).await.unwrap();
+    client.unmute_clients(&[]).await.unwrap();
+    client
+        .add_clients_to_server_group(6, &[], BatchOptions::default())
+        .await
+        .unwrap();
+    client
+        .remove_clients_from_server_group(6, &[], BatchOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        client
+            .ban_clients(&[], &BanClientsOptions::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(sent.lock().unwrap().len(), count_before_empty);
+}
+
+#[tokio::test]
+async fn batch3_file_browser_and_control_commands_end_to_end() {
+    let client = Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "files-bot".into(),
+        ClientOptions::default(),
+    );
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.crypt.crypto_init_complete = true;
+        inner.status = ClientStatus::Connected;
+        inner.cmd_track.signal_welcome_complete();
+    }
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent_ref = Arc::clone(&sent);
+    let inner_ref = Arc::clone(&client.inner);
+    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+        let sent_ref = Arc::clone(&sent_ref);
+        let inner_ref = Arc::clone(&inner_ref);
+        let sender = Arc::clone(&sender);
+        Box::pin(async move {
+            sent_ref.lock().unwrap().push(cmd.clone());
+            let parsed = crate::command::parse_command(&cmd).unwrap();
+            let rc = parsed.params.get("return_code").cloned().unwrap_or_default();
+            let mut inner = inner_ref.lock().unwrap();
+            if cmd.starts_with("ftgetfilelist ") {
+                let cid = parsed.params.get("cid").map(String::as_str).unwrap_or("");
+                let path = parsed.params.get("path").map(String::as_str).unwrap_or("");
+                if cid == "99" {
+                    inner.handle_command_lines(
+                        &format!("error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"),
+                        &sender,
+                    );
+                } else if path == "/" {
+                    inner.handle_command_lines(
+                        &format!(
+                            "notifyfilelist cid=999 path=\\/ name=wrong.txt size=1 datetime=1 type=1\n\
+                             notifyfilelist cid=5 path=\\/ name=docs size=0 datetime=1700000000 type=0|name=root.txt size=12 datetime=1700000000123 type=1\n\
+                             error id=0 msg=ok return_code={rc}"
+                        ),
+                        &sender,
+                    );
+                } else if path == "/docs" {
+                    inner.handle_command_lines(
+                        &format!(
+                            "notifyfilelist cid=5 path=\\/docs name=sub size=0 datetime=0 type=0|name=a.md size=20 datetime=1700000001 type=1\n\
+                             error id=0 msg=ok return_code={rc}"
+                        ),
+                        &sender,
+                    );
+                } else if path == "/docs/sub" {
+                    inner.handle_command_lines(
+                        &format!(
+                            "notifyfilelist cid=5 path=\\/docs\\/sub name=deep.bin size=99 datetime=1700000002000 type=1\n\
+                             error id=0 msg=ok return_code={rc}"
+                        ),
+                        &sender,
+                    );
+                } else {
+                    inner.handle_command_lines(
+                        &format!("error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"),
+                        &sender,
+                    );
+                }
+            } else if cmd.starts_with("ftgetfileinfo ") {
+                if cmd.contains("|") {
+                    inner.handle_command_lines(
+                        &format!(
+                            "notifyfileinfo cid=5 name=\\/a.txt size=10 datetime=1700000000000000000|name=\\/b.txt size=20 datetime=1700000005\n\
+                             error id=0 msg=ok return_code={rc}"
+                        ),
+                        &sender,
+                    );
+                } else {
+                    inner.handle_command_lines(
+                        &format!(
+                            "notifyfileinfo cid=5 name=\\/root.txt size=12 datetime=1700000000123000000\n\
+                             error id=0 msg=ok return_code={rc}"
+                        ),
+                        &sender,
+                    );
+                }
+            } else if cmd.starts_with("ftlist ") {
+                if sent_ref.lock().unwrap().iter().filter(|c| c.starts_with("ftlist ")).count() == 1 {
+                    inner.handle_command_lines(
+                        &format!(
+                            "notifyfiletransferlist clid=3 path=\\/ name=up.bin size=100 sizedone=40 clientftfid=1 serverftfid=8 sender=1 status=1 current_speed=50 average_speed=40 runtime=3\n\
+                             error id=0 msg=ok return_code={rc}"
+                        ),
+                        &sender,
+                    );
+                } else {
+                    inner.handle_command_lines(
+                        &format!("error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"),
+                        &sender,
+                    );
+                }
+            } else {
+                inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+            }
+            Ok(())
+        })
+    });
+
+    // 1. list_files filters mismatched cid and falls back to [] on 1281.
+    let entries = client
+        .list_files(5, "/", &FileOptions { password: Some("pw".into()), timeout_ms: None })
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0].is_directory);
+    assert_eq!(entries[0].name, "docs");
+    assert!(!entries[1].is_directory);
+    assert_eq!(entries[1].size, 12);
+    assert_eq!(entries[1].modified_at_ms, Some(1_700_000_000_123));
+    assert!(
+        client
+            .list_files(99, "/", &FileOptions::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. list_files_recursive respects DFS order, path joining, max_depth=2, and rejects 0.
+    let shallow = client
+        .list_files_recursive(
+            5,
+            "/",
+            &FileTreeOptions {
+                max_depth: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let shallow_paths: Vec<&str> = shallow.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(shallow_paths, vec!["/docs", "/docs/sub", "/docs/a.md", "/root.txt"]);
+
+    let deep = client
+        .list_files_recursive(5, "/", &FileTreeOptions::default())
+        .await
+        .unwrap();
+    let deep_paths: Vec<&str> = deep.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        deep_paths,
+        vec!["/docs", "/docs/sub", "/docs/sub/deep.bin", "/docs/a.md", "/root.txt"]
+    );
+    assert!(
+        client
+            .list_files_recursive(
+                5,
+                "/",
+                &FileTreeOptions {
+                    max_depth: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+    );
+
+    // 3. get_file_info & batch get_file_infos.
+    let single = client
+        .get_file_info(5, "root.txt", &FileOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(single.size, 12);
+    assert_eq!(single.modified_at_ms, Some(1_700_000_000_123));
+
+    let batch = client
+        .get_file_infos(5, &["a.txt".into(), "/b.txt".into()], &FileOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].size, 10);
+    assert_eq!(batch[1].size, 20);
+    assert!(
+        client
+            .get_file_infos(5, &[], &FileOptions::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. create_directory, rename_file (cross-channel), delete_file, stop_file_transfer, list_active_transfers.
+    client
+        .create_directory(5, "dir", &FileOptions { password: Some("pw".into()), timeout_ms: None })
+        .await
+        .unwrap();
+    client
+        .rename_file(
+            5,
+            "a.txt",
+            "b.txt",
+            &FileRenameOptions {
+                password: Some("srcpw".into()),
+                target_channel_id: Some(7),
+                target_channel_password: Some("dstpw".into()),
+                timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .delete_file(
+            5,
+            &["a.txt".into(), "/b.txt".into()],
+            &FileOptions { password: Some("pw".into()), timeout_ms: None },
+        )
+        .await
+        .unwrap();
+    client
+        .stop_file_transfer(
+            8,
+            &FileTransferStopOptions {
+                remove_partial_file: true,
+                timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    let active = client.list_active_transfers().await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].server_file_transfer_id, 8);
+    assert_eq!(active[0].runtime_ms, 3000);
+    assert!(client.list_active_transfers().await.unwrap().is_empty());
+
+    let log = sent.lock().unwrap();
+    assert!(log.iter().any(|c| c.starts_with("ftrenamefile ") && c.contains("tcid=7") && c.contains("tcpw=")));
+    assert!(log.iter().any(|c| c.starts_with("ftstop serverftfid=8 delete=1")));
+}
+
+#[tokio::test]
+async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let client = Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "ft-bot".into(),
+        ClientOptions::default(),
+    );
+    assert_eq!(client.host(), "127.0.0.1");
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.crypt.crypto_init_complete = true;
+        inner.status = ClientStatus::Connected;
+        inner.cmd_track.signal_welcome_complete();
+    }
+
+    // Spawn a local TCP mock transfer server accepting upload (resume seekpos=5) and download (seekpos=4).
+    let up_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let up_port = up_listener.local_addr().unwrap().port();
+    let up_server = tokio::spawn(async move {
+        let (mut sock, _) = up_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8 + 6]; // "up-key00" (8) + " world" (6)
+        sock.read_exact(&mut buf).await.unwrap();
+        buf
+    });
+
+    let dn_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let dn_port = dn_listener.local_addr().unwrap().port();
+    let dn_server = tokio::spawn(async move {
+        let (mut sock, _) = dn_listener.accept().await.unwrap();
+        let mut key = [0u8; 8];
+        sock.read_exact(&mut key).await.unwrap();
+        assert_eq!(&key, b"dn-key00");
+        sock.write_all(b"o world").await.unwrap();
+    });
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent_ref = Arc::clone(&sent);
+    let inner_ref = Arc::clone(&client.inner);
+    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+        let sent_ref = Arc::clone(&sent_ref);
+        let inner_ref = Arc::clone(&inner_ref);
+        let sender = Arc::clone(&sender);
+        Box::pin(async move {
+            sent_ref.lock().unwrap().push(cmd.clone());
+            let parsed = crate::command::parse_command(&cmd).unwrap();
+            let rc = parsed.params.get("return_code").cloned().unwrap_or_default();
+            let mut inner = inner_ref.lock().unwrap();
+            if cmd.starts_with("ftinitupload ") {
+                let cftid = parsed.params.get("clientftfid").cloned().unwrap_or_default();
+                let name = parsed.params.get("name").cloned().unwrap_or_default();
+                let port = if name == "/unreachable.bin" { 1 } else { up_port };
+                // Server reports wildcard ip=0.0.0.0 -> client must auto-fill client.host() ("127.0.0.1").
+                inner.handle_command_lines(
+                    &format!(
+                        "error id=0 msg=ok return_code={rc}\n\
+                         notifystartupload clientftfid={cftid} serverftfid=15 ftkey=up-key00 port={port} seekpos=5 ip=0.0.0.0"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("ftgetfileinfo ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyfileinfo cid=2 name=\\/resume.txt size=11 datetime=1700000000\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("ftinitdownload ") {
+                let cftid = parsed.params.get("clientftfid").cloned().unwrap_or_default();
+                let name = parsed.params.get("name").cloned().unwrap_or_default();
+                let size = if name == "/huge.bin" { 10_000 } else { 11 };
+                // Server reports wildcard ip=:: -> client must auto-fill client.host() ("127.0.0.1").
+                inner.handle_command_lines(
+                    &format!(
+                        "error id=0 msg=ok return_code={rc}\n\
+                         notifystartdownload clientftfid={cftid} serverftfid=22 ftkey=dn-key00 port={dn_port} size={size} ip=::"
+                    ),
+                    &sender,
+                );
+            } else {
+                inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+            }
+            Ok(())
+        })
+    });
+
+    // 1. One-stop resumed upload with auto-filled host & size verification.
+    client
+        .upload_file(
+            2,
+            "resume.txt",
+            b"hello world",
+            &crate::UploadFileOptions {
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_server.await.unwrap(), b"up-key00 world");
+
+    // 2. One-stop resumed download with auto-filled host.
+    let downloaded = client
+        .download_file(
+            2,
+            "resume.txt",
+            &crate::DownloadFileOptions {
+                seek_position: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(downloaded, b"o world");
+    dn_server.await.unwrap();
+
+    // 3. Oversized download is rejected before dialing and sends ftstop cleanup.
+    let err = client
+        .download_file(
+            2,
+            "huge.bin",
+            &crate::DownloadFileOptions {
+                max_size: Some(64),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("oversized download must fail");
+    assert!(matches!(err, Error::FileTransfer(_)));
+
+    // 4. Dial failure triggers best-effort ftstop cleanup.
+    let dial_err = client
+        .upload_file(
+            2,
+            "unreachable.bin",
+            b"hello world",
+            &crate::UploadFileOptions::default(),
+        )
+        .await
+        .expect_err("closed port must fail");
+    assert!(matches!(dial_err, Error::FileTransfer(_)));
+
+    let cmds = sent.lock().unwrap();
+    assert!(cmds.iter().any(|c| c.starts_with("ftstop serverftfid=22 delete=0")));
+    assert!(cmds.iter().any(|c| c.starts_with("ftstop serverftfid=15 delete=0")));
+}
+
+#[tokio::test]
+async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let client = Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "media-bot".into(),
+        ClientOptions::default(),
+    );
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.crypt.crypto_init_complete = true;
+        inner.status = ClientStatus::Connected;
+        inner.cmd_track.signal_welcome_complete();
+    }
+
+    let icon_bytes = b"\x89PNG-icon-payload";
+    let expected_icon_id = crate::icon_id_of(icon_bytes);
+    let expected_icon_name = crate::icon_file_name(expected_icon_id);
+
+    let avatar_bytes = b"avatar-img-bytes";
+    let expected_avatar_stored = crate::avatar_file_name(&client.uid()).unwrap();
+
+    let up_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let up_port = up_listener.local_addr().unwrap().port();
+    let up_task = tokio::spawn(async move {
+        // Accept two uploads: icon then avatar.
+        let mut received = Vec::new();
+        for expected_len in [8 + icon_bytes.len(), 8 + avatar_bytes.len()] {
+            let (mut sock, _) = up_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; expected_len];
+            sock.read_exact(&mut buf).await.unwrap();
+            received.push(buf);
+        }
+        received
+    });
+
+    let dn_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let dn_port = dn_listener.local_addr().unwrap().port();
+    let dn_task = tokio::spawn(async move {
+        let (mut sock, _) = dn_listener.accept().await.unwrap();
+        let mut key = [0u8; 8];
+        sock.read_exact(&mut key).await.unwrap();
+        sock.write_all(icon_bytes).await.unwrap();
+    });
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent_ref = Arc::clone(&sent);
+    let inner_ref = Arc::clone(&client.inner);
+    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+    let icon_name_for_mock = expected_icon_name.clone();
+    let avatar_name_for_mock = expected_avatar_stored.clone();
+    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+        let sent_ref = Arc::clone(&sent_ref);
+        let inner_ref = Arc::clone(&inner_ref);
+        let sender = Arc::clone(&sender);
+        let icon_name_for_mock = icon_name_for_mock.clone();
+        let avatar_name_for_mock = avatar_name_for_mock.clone();
+        Box::pin(async move {
+            sent_ref.lock().unwrap().push(cmd.clone());
+            let parsed = crate::command::parse_command(&cmd).unwrap();
+            let rc = parsed.params.get("return_code").cloned().unwrap_or_default();
+            let mut inner = inner_ref.lock().unwrap();
+            if cmd.starts_with("ftinitupload ") {
+                let cftid = parsed.params.get("clientftfid").cloned().unwrap_or_default();
+                inner.handle_command_lines(
+                    &format!(
+                        "error id=0 msg=ok return_code={rc}\n\
+                         notifystartupload clientftfid={cftid} serverftfid=31 ftkey=medkey01 port={up_port} seekpos=0"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("ftgetfileinfo ") {
+                let name = parsed.params.get("name").cloned().unwrap_or_default();
+                let size = if name == icon_name_for_mock {
+                    icon_bytes.len()
+                } else {
+                    assert_eq!(name, avatar_name_for_mock);
+                    avatar_bytes.len()
+                };
+                let esc_name = crate::command::escape(&name).0;
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyfileinfo cid=0 name={esc_name} size={size} datetime=1700000000\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("ftinitdownload ") {
+                let cftid = parsed.params.get("clientftfid").cloned().unwrap_or_default();
+                let name = parsed.params.get("name").cloned().unwrap_or_default();
+                if name == "/icon_777" {
+                    inner.handle_command_lines(
+                        &format!(
+                            "error id=0 msg=ok return_code={rc}\n\
+                             notifystatusfiletransfer clientftfid={cftid} status=2051 msg=file\\snot\\sfound"
+                        ),
+                        &sender,
+                    );
+                } else {
+                    inner.handle_command_lines(
+                        &format!(
+                            "error id=0 msg=ok return_code={rc}\n\
+                             notifystartdownload clientftfid={cftid} serverftfid=32 ftkey=medkey02 port={dn_port} size={}",
+                            icon_bytes.len()
+                        ),
+                        &sender,
+                    );
+                }
+            } else if cmd.starts_with("ftdeletefile ") && cmd.contains("name=\\/avatar_") {
+                inner.handle_command_lines(
+                    &format!("error id=2054 msg=invalid\\sfile\\spath return_code={rc}"),
+                    &sender,
+                );
+            } else {
+                inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+            }
+            Ok(())
+        })
+    });
+
+    // 1. upload_icon (auto-host) + size cap refusal + download_icon (found & missing 2051 -> None) + remove_icon.
+    let too_big = client
+        .upload_icon(
+            icon_bytes,
+            &crate::AvatarTransferOptions {
+                max_size: Some(4),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("over max_size icon must be refused locally");
+    assert!(matches!(too_big, Error::FileTransfer(_)));
+
+    let uploaded_id = client
+        .upload_icon(icon_bytes, &crate::AvatarTransferOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(uploaded_id, expected_icon_id);
+
+    let fetched_icon = client
+        .download_icon(expected_icon_id, &crate::AvatarTransferOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(fetched_icon.as_deref(), Some(icon_bytes.as_slice()));
+    dn_task.await.unwrap();
+
+    assert_eq!(
+        client
+            .download_icon(777, &crate::AvatarTransferOptions::default())
+            .await
+            .unwrap(),
+        None
+    );
+    client.remove_icon(expected_icon_id).await.unwrap();
+
+    // 2. All 5 icon binding commands (set + clear).
+    client.set_server_icon(Some(3_009_859_579)).await.unwrap();
+    client.set_channel_icon(2, Some(3_009_859_579)).await.unwrap();
+    client.set_channel_icon(2, None).await.unwrap();
+    client.set_server_group_icon(6, Some(3_009_859_579)).await.unwrap();
+    client.set_channel_group_icon(8, Some(42)).await.unwrap();
+    client.set_client_icon(19, Some(3_009_859_579)).await.unwrap();
+    client.set_client_icon(19, Some(0)).await.unwrap();
+
+    // 3. upload_avatar (auto-host + auto-uid) & remove_avatar (2054 -> false).
+    let md5 = client
+        .upload_avatar(avatar_bytes, &crate::AvatarTransferOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(md5.len(), 32);
+    assert!(!client.remove_avatar().await.unwrap());
+
+    let uploaded_payloads = up_task.await.unwrap();
+    assert_eq!(&uploaded_payloads[0][8..], icon_bytes);
+    assert_eq!(&uploaded_payloads[1][8..], avatar_bytes);
+
+    let cmds = sent.lock().unwrap();
+    assert!(cmds.iter().any(|c| c.starts_with("serveredit virtualserver_icon_id=3009859579")));
+    assert!(cmds.iter().any(|c| c.starts_with("channeladdperm cid=2 permsid=i_icon_id permvalue=-1285107717")));
+    assert!(cmds.iter().any(|c| c.starts_with("channeldelperm cid=2 permsid=i_icon_id")));
+    assert!(cmds.iter().any(|c| c.starts_with("servergroupaddperm sgid=6 permsid=i_icon_id permvalue=-1285107717 permnegated=0 permskip=0")));
+    assert!(cmds.iter().any(|c| c.starts_with("channelgroupaddperm cgid=8 permsid=i_icon_id permvalue=42")));
+    assert!(cmds.iter().any(|c| c.starts_with("clientaddperm cldbid=19 permsid=i_icon_id permvalue=-1285107717 permskip=0")));
+    assert!(cmds.iter().any(|c| c.starts_with("clientdelperm cldbid=19 permsid=i_icon_id")));
+    assert!(cmds.iter().any(|c| c.starts_with(&format!("clientupdate client_flag_avatar={md5}"))));
+}
+
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Server without "s3" capability rejects every S3 call before sending any command.
+    let no_s3 = Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "no-s3".into(),
+        ClientOptions::default(),
+    );
+    let sent_no_s3 = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent_no_s3_ref = Arc::clone(&sent_no_s3);
+    *no_s3.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+        sent_no_s3_ref.lock().unwrap().push(cmd);
+        Box::pin(async { Ok(()) })
+    });
+    assert!(matches!(
+        no_s3.list_s3_files(1, &S3FileOptions::default()).await,
+        Err(Error::S3Unsupported(_))
+    ));
+    assert!(matches!(
+        no_s3.init_s3_file_upload(1, "/a", 1, &S3FileOptions::default()).await,
+        Err(Error::S3Unsupported(_))
+    ));
+    assert!(matches!(
+        no_s3.init_s3_file_download(1, "/a", &S3FileOptions::default()).await,
+        Err(Error::S3Unsupported(_))
+    ));
+    assert!(matches!(
+        no_s3.delete_s3_file(1, &["/a".into()], &S3FileOptions::default()).await,
+        Err(Error::S3Unsupported(_))
+    ));
+    assert!(matches!(
+        no_s3.rename_s3_file(1, "/a", "/b", &S3FileOptions::default()).await,
+        Err(Error::S3Unsupported(_))
+    ));
+    assert!(matches!(
+        no_s3.upload_s3_avatar(b"img", &crate::S3AvatarOptions::default()).await,
+        Err(Error::S3Unsupported(_))
+    ));
+    assert!(matches!(
+        no_s3.download_s3_icon(1, &crate::S3AvatarOptions::default()).await,
+        Err(Error::S3Unsupported(_))
+    ));
+    assert!(sent_no_s3.lock().unwrap().is_empty());
+
+    // 2. Full TS6 S3 mock + loopback HTTP storage server.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let http_port = listener.local_addr().unwrap().port();
+    let storage_map = Arc::new(Mutex::new(HashMap::<String, Vec<u8>>::new()));
+    let storage_for_http = Arc::clone(&storage_map);
+    let http_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let store = Arc::clone(&storage_for_http);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut header_end = None;
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && req_buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let Some(end) = header_end else { return };
+                let head = String::from_utf8_lossy(&req_buf[..end]);
+                let first_line = head.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let raw_target = parts.next().unwrap_or("/");
+                let path_only = raw_target.split('?').next().unwrap_or(raw_target).to_string();
+                let body = req_buf[end..end + content_len].to_vec();
+
+                if method == "PUT" {
+                    store.lock().unwrap().insert(path_only, body);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nETag: \"etag-ok\"\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                } else if method == "GET" {
+                    let maybe = store.lock().unwrap().get(&path_only).cloned();
+                    match maybe {
+                        Some(data) => {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                        }
+                        None => {
+                            let xml = "<Error><Code>NoSuchKey</Code></Error>";
+                            let resp = format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{xml}",
+                                xml.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let client = Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "s3-bot".into(),
+        ClientOptions::default(),
+    );
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.crypt.crypto_init_complete = true;
+        inner.status = ClientStatus::Connected;
+        inner.capabilities = crate::parse_server_capabilities(&HashMap::from([
+            ("virtualserver_version".into(), "6.0.0-beta13.1".into()),
+            ("virtualserver_capability_extensions".into(), "FILETIME, s3".into()),
+        ]));
+        inner.cmd_track.signal_welcome_complete();
+    }
+    assert!(client.server_capabilities().supports_s3());
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent_ref = Arc::clone(&sent);
+    let inner_ref = Arc::clone(&client.inner);
+    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+        let sent_ref = Arc::clone(&sent_ref);
+        let inner_ref = Arc::clone(&inner_ref);
+        let sender = Arc::clone(&sender);
+        Box::pin(async move {
+            sent_ref.lock().unwrap().push(cmd.clone());
+            let rows = crate::helpers::split_command_rows(&cmd);
+            let parsed_last = crate::command::parse_command(rows.last().unwrap()).unwrap();
+            let rc = parsed_last.params.get("return_code").cloned().unwrap_or_default();
+            let mut inner = inner_ref.lock().unwrap();
+            if cmd.starts_with("s3ft_getpresignedurl ") {
+                let key = parsed_last.params.get("key").cloned().unwrap_or_default();
+                let url = format!("http://127.0.0.1:{http_port}{key}?sig=secret");
+                let esc_key = crate::command::escape(&key).0;
+                let esc_url = crate::command::escape(&url).0;
+                inner.handle_command_lines(
+                    &format!(
+                        "error id=0 msg=ok return_code={rc}\n\
+                         notify_presigned_urls return_code={rc}|key={esc_key} url={esc_url}"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("s3ft_upload_done_notification ") {
+                inner.handle_command_lines(
+                    &format!("notify_s3ft_upload_done return_code={rc} success=1"),
+                    &sender,
+                );
+            } else if cmd.starts_with("s3ft_list_files ") {
+                let json = r#"{"contents":[{"key":"docs/a.txt","last_modified":"2026-06-01T00:00:00Z","size":11}]}"#;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
+                let esc_b64 = crate::command::escape(&b64).0;
+                inner.handle_command_lines(
+                    &format!(
+                        "error id=0 msg=ok return_code={rc}\n\
+                         notify_s3ft_file_list return_code={rc} b64_json={esc_b64}"
+                    ),
+                    &sender,
+                );
+            } else if cmd.starts_with("s3ft_deletefile ") || cmd.starts_with("s3ft_deletefiles ") {
+                let success = if cmd.contains("fail.txt") { "0" } else { "1" };
+                inner.handle_command_lines(
+                    &format!("notify_s3ft_delete return_code={rc} success={success}"),
+                    &sender,
+                );
+            } else if cmd.starts_with("s3ft_renamefile ") || cmd.starts_with("s3ft_renamefiles ") {
+                let success = if cmd.contains("bad.txt") { "0" } else { "1" };
+                inner.handle_command_lines(
+                    &format!("notify_s3ft_rename return_code={rc} success={success}"),
+                    &sender,
+                );
+            } else {
+                inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+            }
+            Ok(())
+        })
+    });
+
+    // Upload + list + download + seek download + writer download.
+    let up_res = client
+        .upload_s3_file(1, "docs/a.txt", b"hello world", &crate::UploadS3FileOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(up_res.etag.as_deref(), Some("\"etag-ok\""));
+
+    let listed = client.list_s3_files(1, &S3FileOptions::default()).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, "/docs/a.txt");
+    assert_eq!(listed[0].size, 11);
+
+    let full_dl = client
+        .download_s3_file(1, "docs/a.txt", &crate::DownloadS3FileOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(full_dl, b"hello world");
+
+    // 200 OK fallback skipping first 6 bytes when seek_position=6.
+    let tail_dl = client
+        .download_s3_file(
+            1,
+            "docs/a.txt",
+            &crate::DownloadS3FileOptions {
+                seek_position: 6,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(tail_dl, b"world");
+
+    // max_size cap refuses before buffering full body.
+    assert!(matches!(
+        client
+            .download_s3_file(
+                1,
+                "docs/a.txt",
+                &crate::DownloadS3FileOptions {
+                    max_size: Some(4),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(Error::FileTransfer(_))
+    ));
+
+    // Delete single + batch + failure.
+    client
+        .delete_s3_file(1, &["docs/a.txt".into()], &S3FileOptions::default())
+        .await
+        .unwrap();
+    client
+        .delete_s3_file(
+            1,
+            &["docs/a.txt".into(), "docs/b.txt".into()],
+            &S3FileOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .delete_s3_file(1, &["fail.txt".into()], &S3FileOptions::default())
+            .await,
+        Err(Error::S3Transfer(crate::S3TransferError {
+            stage: crate::S3TransferStage::Delete,
+            ..
+        }))
+    ));
+
+    // Rename single + batch + failure.
+    client
+        .rename_s3_file(1, "a.txt", "b.txt", &S3FileOptions::default())
+        .await
+        .unwrap();
+    client
+        .rename_s3_files(
+            1,
+            &[S3FileRename {
+                old_path: "a.txt".into(),
+                new_path: "b.txt".into(),
+            }],
+            &S3FileOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .rename_s3_file(1, "bad.txt", "b.txt", &S3FileOptions::default())
+            .await,
+        Err(Error::S3Transfer(crate::S3TransferError {
+            stage: crate::S3TransferStage::Rename,
+            ..
+        }))
+    ));
+
+    // All 6 S3 avatar & icon functions.
+    let av_md5 = client
+        .upload_s3_avatar(b"s3-avatar", &crate::S3AvatarOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(av_md5.len(), 32);
+    let av_bytes = client
+        .download_s3_avatar(&client.uid(), &crate::S3AvatarOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(av_bytes.as_deref(), Some(b"s3-avatar".as_slice()));
+    client
+        .remove_s3_avatar(&crate::S3AvatarOptions::default())
+        .await
+        .unwrap();
+
+    let ico_id = client
+        .upload_s3_icon(b"s3-icon", &crate::S3AvatarOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(ico_id, crate::icon_id_of(b"s3-icon"));
+    assert_eq!(
+        client
+            .download_s3_icon(ico_id, &crate::S3AvatarOptions::default())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"s3-icon".as_slice())
+    );
+    // 404 turns into Ok(None) for both download_s3_icon and download_s3_avatar.
+    assert_eq!(
+        client
+            .download_s3_icon(999_999, &crate::S3AvatarOptions::default())
+            .await
+            .unwrap(),
+        None
+    );
+    client
+        .remove_s3_icon(ico_id, &S3FileOptions::default())
+        .await
+        .unwrap();
+
+    http_task.abort();
+}

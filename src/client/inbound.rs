@@ -216,12 +216,21 @@ impl ClientInner {
     pub(super) fn handle_command_str(&mut self, s: &str, sender: &PacketSender) {
         let mut raw_notification: Option<(String, Vec<HashMap<String, String>>)> = None;
         let mut group_line: Option<(&'static str, Vec<HashMap<String, String>>)> = None;
-        for row in split_command_rows(s) {
-            let cmd = match parse_command(&row) {
-                Some(c) => c,
-                None => continue,
-            };
-
+        let parsed_cmds: Vec<_> = split_command_rows(s)
+            .into_iter()
+            .filter_map(|row| parse_command(&row))
+            .collect();
+        if self.crypt.crypto_init_complete
+            && let Some(first) = parsed_cmds.first()
+            && first.name.starts_with("notify")
+            && parsed_cmds.iter().all(|c| c.name == first.name)
+        {
+            self.cmd_track.set_own_client_id(self.clid);
+            let rows: Vec<HashMap<String, String>> =
+                parsed_cmds.iter().map(|c| c.params.clone()).collect();
+            self.cmd_track.buffer_notification_rows(&first.name, &rows);
+        }
+        for cmd in parsed_cmds {
             // Before crypto init completes, packets only authenticate under the public
             // dummy key; accept only the handshake steps and server error lines.
             if !self.crypt.crypto_init_complete && !PRE_INIT_COMMANDS.contains(&cmd.name.as_str()) {
@@ -233,9 +242,6 @@ impl ClientInner {
             }
 
             if cmd.name.starts_with("notify") {
-                self.cmd_track.set_own_client_id(self.clid);
-                self.cmd_track
-                    .buffer_notification(&cmd.name, cmd.params.clone());
                 if cmd.name == "notifyconnectioninforequest" {
                     self.answer_connection_info_request(sender);
                 }

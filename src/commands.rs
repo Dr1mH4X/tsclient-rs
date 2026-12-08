@@ -35,8 +35,8 @@ pub struct ResponseSpec {
     pub notifications: &'static [&'static str],
     /// Keep only notification rows whose `invokerid` equals this client's own `clid`.
     pub own_rows_only: bool,
-    /// Optional request parameter echoed on inline notification rows (`cid`, `cluid`, etc.).
-    pub echo_key: Option<&'static str>,
+    /// Optional request parameters echoed on inline notification rows (`cid`, `clid`, `cluid`, `cldbid`, `sgid`, `cgid`).
+    pub echo_keys: &'static [&'static str],
     /// Optional correlated notification spec matched by echoed parameter value.
     pub correlated: Option<CorrelatedSpec>,
 }
@@ -45,16 +45,19 @@ const fn inline_spec(notifications: &'static [&'static str]) -> ResponseSpec {
     ResponseSpec {
         notifications,
         own_rows_only: false,
-        echo_key: None,
+        echo_keys: &[],
         correlated: None,
     }
 }
 
-const fn echoing_spec(notifications: &'static [&'static str], echo_key: &'static str) -> ResponseSpec {
+const fn echoing_spec(
+    notifications: &'static [&'static str],
+    echo_keys: &'static [&'static str],
+) -> ResponseSpec {
     ResponseSpec {
         notifications,
         own_rows_only: false,
-        echo_key: Some(echo_key),
+        echo_keys,
         correlated: None,
     }
 }
@@ -68,7 +71,7 @@ const fn correlated_spec(
     ResponseSpec {
         notifications: &[],
         own_rows_only: false,
-        echo_key: None,
+        echo_keys: &[],
         correlated: Some(CorrelatedSpec {
             notifications,
             key,
@@ -89,23 +92,26 @@ pub fn response_spec(command: &str) -> Option<ResponseSpec> {
         "channelcreate" => Some(ResponseSpec {
             notifications: &["notifychannelcreated"],
             own_rows_only: true,
-            echo_key: None,
+            echo_keys: &[],
             correlated: None,
         }),
-        "channelgetdescription" => Some(echoing_spec(&["notifychanneledited"], "cid")),
+        "channelgetdescription" => Some(echoing_spec(&["notifychanneledited"], &["cid"])),
         "channelgroupadd" | "channelgroupcopy" | "channelgrouplist" => {
             Some(inline_spec(&["notifychannelgrouplist"]))
         }
-        "channelgroupclientlist" => Some(inline_spec(&["notifychannelgroupclientlist"])),
-        "channelgrouppermlist" => Some(inline_spec(&["notifychannelgrouppermlist"])),
-        "channelpermlist" => Some(inline_spec(&["notifychannelpermlist"])),
+        "channelgroupclientlist" => Some(echoing_spec(
+            &["notifychannelgroupclientlist"],
+            &["cid", "cldbid", "cgid"],
+        )),
+        "channelgrouppermlist" => Some(echoing_spec(&["notifychannelgrouppermlist"], &["cgid"])),
+        "channelpermlist" => Some(echoing_spec(&["notifychannelpermlist"], &["cid"])),
         "clientdbfind" => Some(inline_spec(&["notifyclientdbfind"])),
         "clientdblist" => Some(inline_spec(&["notifyclientdblist"])),
-        "clientgetdbidfromuid" => Some(inline_spec(&["notifyclientdbidfromuid"])),
-        "clientgetids" => Some(inline_spec(&["notifyclientids"])),
-        "clientgetnamefromdbid" => Some(inline_spec(&["notifyclientnamefromdbid"])),
-        "clientgetnamefromuid" => Some(inline_spec(&["notifyclientnamefromuid"])),
-        "clientgetuidfromclid" => Some(inline_spec(&["notifyclientuidfromclid"])),
+        "clientgetdbidfromuid" => Some(echoing_spec(&["notifyclientdbidfromuid"], &["cluid"])),
+        "clientgetids" => Some(echoing_spec(&["notifyclientids"], &["cluid"])),
+        "clientgetnamefromdbid" => Some(echoing_spec(&["notifyclientnamefromdbid"], &["cldbid"])),
+        "clientgetnamefromuid" => Some(echoing_spec(&["notifyclientnamefromuid"], &["cluid"])),
+        "clientgetuidfromclid" => Some(echoing_spec(&["notifyclientuidfromclid"], &["clid"])),
         "clientgetvariables" => Some(correlated_spec(
             &["notifyclientupdated"],
             "clid",
@@ -121,8 +127,8 @@ pub fn response_spec(command: &str) -> Option<ResponseSpec> {
             None,
             false,
         )),
-        "ftgetfileinfo" => Some(inline_spec(&["notifyfileinfo"])),
-        "ftgetfilelist" => Some(inline_spec(&["notifyfilelist"])),
+        "ftgetfileinfo" => Some(echoing_spec(&["notifyfileinfo"], &["cid"])),
+        "ftgetfilelist" => Some(echoing_spec(&["notifyfilelist"], &["cid"])),
         "ftinitdownload" => Some(correlated_spec(
             &["notifystartdownload", "notifystatusfiletransfer"],
             "clientftfid",
@@ -179,9 +185,12 @@ pub fn response_spec(command: &str) -> Option<ResponseSpec> {
         "servergroupadd" | "servergroupcopy" | "servergrouplist" => {
             Some(inline_spec(&["notifyservergrouplist"]))
         }
-        "servergroupclientlist" => Some(inline_spec(&["notifyservergroupclientlist"])),
-        "servergrouppermlist" => Some(inline_spec(&["notifyservergrouppermlist"])),
-        "servergroupsbyclientid" => Some(inline_spec(&["notifyservergroupsbyclientid"])),
+        "servergroupclientlist" => Some(echoing_spec(&["notifyservergroupclientlist"], &["sgid"])),
+        "servergrouppermlist" => Some(echoing_spec(&["notifyservergrouppermlist"], &["sgid"])),
+        "servergroupsbyclientid" => Some(echoing_spec(
+            &["notifyservergroupsbyclientid"],
+            &["cldbid"],
+        )),
         "serverrequestconnectioninfo" => Some(inline_spec(&["notifyserverconnectioninfo"])),
         "servertemppasswordlist" => Some(inline_spec(&["notifyservertemppasswordlist"])),
         "setupstream" => Some(correlated_spec(
@@ -202,7 +211,7 @@ struct BufferedRow {
 
 struct InlinePendingMeta {
     spec: ResponseSpec,
-    echo: Option<String>,
+    echo: Vec<(&'static str, String)>,
 }
 
 struct CorrelatedPending {
@@ -276,14 +285,14 @@ impl CommandTracker {
 
     #[cfg(test)]
     pub fn register(&mut self) -> (i32, oneshot::Receiver<CommandResult>) {
-        self.register_with_spec(None, None, None)
+        self.register_with_spec(None, None, Vec::new())
     }
 
     pub fn register_with_spec(
         &mut self,
         spec: Option<ResponseSpec>,
         mut correlation: Option<String>,
-        echo: Option<String>,
+        echo: Vec<(&'static str, String)>,
     ) -> (i32, oneshot::Receiver<CommandResult>) {
         let (rc, rx) = self.allocate_pending();
         if let Some(s) = spec {
@@ -330,8 +339,18 @@ impl CommandTracker {
                 }
             });
         let echo = spec
-            .and_then(|s| s.echo_key)
-            .and_then(|key| parsed.as_ref().and_then(|p| p.params.get(key).cloned()));
+            .map(|s| {
+                s.echo_keys
+                    .iter()
+                    .filter_map(|&key| {
+                        parsed
+                            .as_ref()
+                            .and_then(|p| p.params.get(key))
+                            .map(|val| (key, val.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         self.register_with_spec(spec, correlation, echo)
     }
 
@@ -341,66 +360,90 @@ impl CommandTracker {
             .any(|meta| meta.spec.notifications.contains(&name))
     }
 
+    #[cfg(test)]
     pub fn buffer_notification(&mut self, name: &str, params: HashMap<String, String>) {
-        if self.offer_correlated(name, &params) {
+        self.buffer_notification_rows(name, std::slice::from_ref(&params));
+    }
+
+    /// Offer all rows belonging to a single notification command line at once so
+    /// multi-row correlated notifications (e.g. `notify_presigned_urls return_code=1|url=...`)
+    /// settle with every row intact rather than settling on row 0.
+    pub fn buffer_notification_rows(&mut self, name: &str, rows: &[HashMap<String, String>]) {
+        if rows.is_empty() {
+            return;
+        }
+        if self.offer_correlated_rows(name, rows) {
             return;
         }
         if !self.welcome_complete || self.pending.is_empty() || !self.expects_inline(name) {
             return;
         }
         if let Some(rc) = self.order.front().copied() {
-            self.rows.entry(rc).or_default().push(BufferedRow {
-                source: Some(name.to_string()),
-                params,
-            });
+            let bucket = self.rows.entry(rc).or_default();
+            for params in rows {
+                bucket.push(BufferedRow {
+                    source: Some(name.to_string()),
+                    params: params.clone(),
+                });
+            }
         }
     }
 
-    /// Offer a notification to correlated in-flight commands matched by echoed parameter value.
-    pub fn offer_correlated(&mut self, name: &str, params: &HashMap<String, String>) -> bool {
-        if self.correlated.is_empty() {
+    /// Offer all rows of a single notification packet to correlated in-flight commands.
+    pub fn offer_correlated_rows(&mut self, name: &str, rows: &[HashMap<String, String>]) -> bool {
+        if self.correlated.is_empty() || rows.is_empty() {
             return false;
         }
-        let matched_rc = self.correlated.iter().find_map(|(&rc, entry)| {
-            if !entry.spec.notifications.contains(&name) {
-                return None;
-            }
-            let value = params.get(entry.spec.key)?.as_str();
-            (value == entry.correlation.as_str()).then_some(rc)
-        });
-        let Some(rc) = matched_rc else {
-            return false;
-        };
-
-        let is_failure = self.correlated.get(&rc).is_some_and(|entry| {
-            entry.spec.failure == Some(name)
-                && params.get("status").map(String::as_str).unwrap_or("0") != "0"
-        });
-        if is_failure {
-            self.correlated.remove(&rc);
-            let err = Error::ServerError {
-                id: params
-                    .get("status")
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string()),
-                server_message: params.get("msg").cloned().unwrap_or_default(),
-                extra_message: params.get("extra_msg").filter(|s| !s.is_empty()).cloned(),
+        let mut matched_any = false;
+        let mut to_settle: Vec<i32> = Vec::new();
+        for params in rows {
+            let matched_rc = self.correlated.iter().find_map(|(&rc, entry)| {
+                if !entry.spec.notifications.contains(&name) {
+                    return None;
+                }
+                let value = params.get(entry.spec.key)?.as_str();
+                (value == entry.correlation.as_str()).then_some(rc)
+            });
+            let Some(rc) = matched_rc else {
+                continue;
             };
-            if let Some(sender) = self.pending.remove(&rc) {
-                let _ = sender.send(CommandResult {
-                    err: Some(err),
-                    data: Vec::new(),
-                });
+            matched_any = true;
+
+            let is_failure = self.correlated.get(&rc).is_some_and(|entry| {
+                entry.spec.failure == Some(name)
+                    && params.get("status").map(String::as_str).unwrap_or("0") != "0"
+            });
+            if is_failure {
+                self.correlated.remove(&rc);
+                to_settle.retain(|&id| id != rc);
+                let err = Error::ServerError {
+                    id: params
+                        .get("status")
+                        .cloned()
+                        .unwrap_or_else(|| "0".to_string()),
+                    server_message: params.get("msg").cloned().unwrap_or_default(),
+                    extra_message: params.get("extra_msg").filter(|s| !s.is_empty()).cloned(),
+                };
+                if let Some(sender) = self.pending.remove(&rc) {
+                    let _ = sender.send(CommandResult {
+                        err: Some(err),
+                        data: Vec::new(),
+                    });
+                }
+                continue;
             }
-            return true;
+
+            let should_settle = {
+                let entry = self.correlated.get_mut(&rc).unwrap();
+                entry.rows.push(params.clone());
+                entry.settled_ok || entry.spec.ends_command
+            };
+            if should_settle && !to_settle.contains(&rc) {
+                to_settle.push(rc);
+            }
         }
 
-        let should_settle = {
-            let entry = self.correlated.get_mut(&rc).unwrap();
-            entry.rows.push(params.clone());
-            entry.settled_ok || entry.spec.ends_command
-        };
-        if should_settle {
+        for rc in to_settle {
             let rows = self
                 .correlated
                 .remove(&rc)
@@ -413,7 +456,7 @@ impl CommandTracker {
                 });
             }
         }
-        true
+        matched_any
     }
 
     /// The caller stopped waiting for `rc`. Keep the slot in `order` until the
@@ -599,10 +642,12 @@ fn row_answers(meta: Option<&InlinePendingMeta>, row: &BufferedRow, own_clid_str
     {
         return false;
     }
-    if let (Some(key), Some(expected)) = (meta.spec.echo_key, meta.echo.as_deref())
-        && let Some(actual) = row.params.get(key)
-    {
-        return actual == expected;
+    for (key, expected) in &meta.echo {
+        if let Some(actual) = row.params.get(*key)
+            && actual != expected
+        {
+            return false;
+        }
     }
     true
 }
@@ -646,7 +691,7 @@ pub fn append_return_code(cmd: &str, rc: i32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandTracker, ResponseSpec, response_spec};
+    use super::{CommandTracker, response_spec};
     use std::collections::HashMap;
 
     fn row(key: &str) -> HashMap<String, String> {
@@ -830,15 +875,8 @@ mod tests {
         tracker.resolve(rc2, None);
         assert_eq!(rx2.try_recv().unwrap().data, vec![map(&[("cid", "3")])]);
 
-        // Custom echo_key (e.g., cluid) also isolates rows cleanly.
-        let cluid_spec = ResponseSpec {
-            notifications: &["notifyclientids"],
-            own_rows_only: false,
-            echo_key: Some("cluid"),
-            correlated: None,
-        };
-        let (rc3, mut rx3) =
-            tracker.register_with_spec(Some(cluid_spec), None, Some("uid-a=".to_string()));
+        // Echo keys isolate point-lookup rows cleanly (e.g. clientgetids by cluid).
+        let (rc3, mut rx3) = tracker.register_command("clientgetids cluid=uid-a=");
         tracker.buffer_notification(
             "notifyclientids",
             map(&[("cluid", "uid-b="), ("clid", "2")]),
@@ -851,6 +889,42 @@ mod tests {
         assert_eq!(
             rx3.try_recv().unwrap().data,
             vec![map(&[("cluid", "uid-a="), ("clid", "7")])]
+        );
+
+        // Multi-key echo filtering (channelgroupclientlist with cid + cgid).
+        let (rc4, mut rx4) = tracker.register_command("channelgroupclientlist cid=2 cgid=5");
+        tracker.buffer_notification(
+            "notifychannelgroupclientlist",
+            map(&[("cid", "2"), ("cgid", "6"), ("cldbid", "1")]),
+        );
+        tracker.buffer_notification(
+            "notifychannelgroupclientlist",
+            map(&[("cid", "3"), ("cgid", "5"), ("cldbid", "2")]),
+        );
+        tracker.buffer_notification(
+            "notifychannelgroupclientlist",
+            map(&[("cid", "2"), ("cgid", "5"), ("cldbid", "3")]),
+        );
+        tracker.resolve(rc4, None);
+        assert_eq!(
+            rx4.try_recv().unwrap().data,
+            vec![map(&[("cid", "2"), ("cgid", "5"), ("cldbid", "3")])]
+        );
+
+        // Single-key lookup specs: clid, cldbid, sgid.
+        let (rc5, mut rx5) = tracker.register_command("servergroupclientlist sgid=9 -names");
+        tracker.buffer_notification(
+            "notifyservergroupclientlist",
+            map(&[("sgid", "8"), ("cldbid", "1")]),
+        );
+        tracker.buffer_notification(
+            "notifyservergroupclientlist",
+            map(&[("sgid", "9"), ("cldbid", "2")]),
+        );
+        tracker.resolve(rc5, None);
+        assert_eq!(
+            rx5.try_recv().unwrap().data,
+            vec![map(&[("sgid", "9"), ("cldbid", "2")])]
         );
     }
 
@@ -1144,5 +1218,49 @@ mod tests {
         let (rc3, _rx3) = tracker.register();
         assert!(rc3 > rc2);
         assert!(rc2 > rc1);
+    }
+
+    #[test]
+    fn file_queries_echo_cid_and_multi_row_correlated_presign_keeps_all_rows() {
+        let mut tracker = tracker_past_welcome();
+        let (rc_list, mut rx_list) = tracker.register_command("ftgetfilelist cid=7 path=/ cpw=");
+        tracker.buffer_notification("notifyfilelist", map(&[("cid", "9"), ("name", "wrong")]));
+        tracker.buffer_notification("notifyfilelist", map(&[("cid", "7"), ("name", "right")]));
+        tracker.resolve(rc_list, None);
+        let list_res = rx_list.try_recv().unwrap();
+        assert_eq!(list_res.data.len(), 1);
+        assert_eq!(list_res.data[0].get("name").map(String::as_str), Some("right"));
+
+        let (rc_info, mut rx_info) = tracker.register_command("ftgetfileinfo cid=4 name=/a cpw=");
+        tracker.buffer_notification("notifyfileinfo", map(&[("cid", "9"), ("size", "1")]));
+        tracker.buffer_notification("notifyfileinfo", map(&[("cid", "4"), ("size", "42")]));
+        tracker.resolve(rc_info, None);
+        let info_res = rx_info.try_recv().unwrap();
+        assert_eq!(info_res.data.len(), 1);
+        assert_eq!(info_res.data[0].get("size").map(String::as_str), Some("42"));
+
+        // Multi-row correlated notification arriving AFTER error id=0 must keep row 1 (with url).
+        let (rc_s3, mut rx_s3) =
+            tracker.register_command("s3ft_getpresignedurl chid=1 chpw=|key=\\/a verb=PUT length=5");
+        tracker.resolve(rc_s3, None);
+        assert!(rx_s3.try_recv().is_err());
+        let rc_s = rc_s3.to_string();
+        tracker.buffer_notification_rows(
+            "notify_presigned_urls",
+            &[
+                map(&[("return_code", rc_s.as_str())]),
+                map(&[
+                    ("return_code", rc_s.as_str()),
+                    ("key", "/a"),
+                    ("url", "https://storage.example/put"),
+                ]),
+            ],
+        );
+        let s3_res = rx_s3.try_recv().unwrap();
+        assert_eq!(s3_res.data.len(), 2);
+        assert_eq!(
+            s3_res.data[1].get("url").map(String::as_str),
+            Some("https://storage.example/put")
+        );
     }
 }

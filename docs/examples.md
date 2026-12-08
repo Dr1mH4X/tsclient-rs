@@ -171,8 +171,15 @@ poke(&client, clid, "Wake up!").await?;
 // Kick a client
 clientKick(&client, clid, KickReason::Server, "Goodbye").await?;
 
-// Ban a client (time_secs=0 for permanent)
-banClient(&client, clid, 3600, "Spamming").await?;
+// Ban a client (duration_ms=None or Some(0) for permanent)
+let ban_ids = banClient(
+    &client,
+    clid,
+    &BanClientOptions {
+        duration_ms: Some(3_600_000),
+        reason: Some("Spamming".into()),
+    },
+).await?;
 
 // List all channels (defaults to -topic -flags -voice -limits -icon -secondsempty -banners)
 let channels = listChannels(&client, ChannelListOptions::default()).await?;
@@ -412,7 +419,7 @@ TS_ICON_OUTPUT_DIR=/tmp/channel-icons \
 cargo run --example channel_icons
 ```
 
-文件传输使用与服务器相同的主机；如果连接地址通过 SRV 指向其他主机，可用 `TS_ICON_HOST` 显式指定实际传输主机。下载调用的 `max_bytes` 是应用自身的限制，示例限制每个图标为 1 MiB。
+文件传输默认自动复用当前连接主机（`client.host()`）；若需要显式覆盖传输主机，可通过 `TS_ICON_HOST` 指定 `AvatarTransferOptions.host`。示例将 `max_size` 限制为 1 MiB。
 
 ## 读取服务器报告的权限
 

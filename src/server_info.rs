@@ -9,6 +9,10 @@ use crate::view::parse_icon_id;
 
 /// Server generation inferred from `virtualserver_version`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum ServerFamily {
     Ts3,
     Ts6,
@@ -56,6 +60,11 @@ impl ServerCapabilities {
     /// Check whether the server advertised `STREAM_P2P`.
     pub fn supports_stream_p2p(&self) -> bool {
         self.has_extension(STREAM_P2P_EXTENSION)
+    }
+
+    /// Check whether the server advertised `"s3"` presigned file transfer support.
+    pub fn supports_s3(&self) -> bool {
+        self.has_extension(S3_EXTENSION)
     }
 }
 
@@ -184,6 +193,9 @@ pub(crate) fn merge_server_properties(
 /// 服务端扩展名常量：点对点屏幕共享控制面能力。
 pub const STREAM_P2P_EXTENSION: &str = "STREAM_P2P";
 
+/// 服务端扩展名常量：TeamSpeak 6 S3 预签名文件传输能力。
+pub const S3_EXTENSION: &str = "s3";
+
 /// 解析 `virtualserver_capability_extensions`：按逗号拆分、去除空白与空项，
 /// 并按服务端原始顺序去重。
 pub fn parse_capability_extensions(value: Option<&str>) -> Vec<String> {
@@ -215,6 +227,11 @@ impl ServerInfo {
     /// 检查服务端是否声明 `STREAM_P2P` 能力扩展。
     pub fn supports_stream_p2p(&self) -> bool {
         self.has_capability_extension(STREAM_P2P_EXTENSION)
+    }
+
+    /// 检查服务端是否声明 `s3` 文件传输能力扩展。
+    pub fn supports_s3(&self) -> bool {
+        self.has_capability_extension(S3_EXTENSION)
     }
 }
 

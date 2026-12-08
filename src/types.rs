@@ -6,11 +6,144 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::errors::Error;
+use crate::transport::PacketLoss;
 
-// ---- Branded primitive types -------------------------------------------------
+// ---- Branded primitive types & protocol enums --------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EscapedString(pub String);
+
+/// What kind of group a server or channel group is (`type`), matching `teamspeak-js` `GroupType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum GroupType {
+    /// A template group copied for new virtual servers; no voice client can be a member.
+    Template = 0,
+    /// An ordinary group that voice clients join.
+    Regular = 1,
+    /// A group for ServerQuery clients.
+    Query = 2,
+}
+
+impl From<GroupType> for i32 {
+    fn from(v: GroupType) -> Self {
+        v as i32
+    }
+}
+
+/// Voice codec used by a channel (`channel_codec`), matching `teamspeak-js` `Codec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum Codec {
+    SpeexNarrowband = 0,
+    SpeexWideband = 1,
+    SpeexUltraWideband = 2,
+    CeltMono = 3,
+    OpusVoice = 4,
+    OpusMusic = 5,
+}
+
+impl From<Codec> for i32 {
+    fn from(v: Codec) -> Self {
+        v as i32
+    }
+}
+
+/// How a banner image is fitted to its space (`channel_banner_mode` / `virtualserver_hostbanner_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum BannerMode {
+    NoAdjust = 0,
+    AdjustIgnoreAspect = 1,
+    AdjustKeepAspect = 2,
+}
+
+impl From<BannerMode> for i32 {
+    fn from(v: BannerMode) -> Self {
+        v as i32
+    }
+}
+
+/// How a virtual server's host message is displayed (`virtualserver_hostmessage_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum HostMessageMode {
+    None = 0,
+    Log = 1,
+    Modal = 2,
+    ModalQuit = 3,
+}
+
+impl From<HostMessageMode> for i32 {
+    fn from(v: HostMessageMode) -> Self {
+        v as i32
+    }
+}
+
+/// Whether the virtual server encrypts voice (`virtualserver_codec_encryption_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum CodecEncryptionMode {
+    PerChannel = 0,
+    ForcedOff = 1,
+    ForcedOn = 2,
+}
+
+impl From<CodecEncryptionMode> for i32 {
+    fn from(v: CodecEncryptionMode) -> Self {
+        v as i32
+    }
+}
+
+/// Where a text message goes (`targetmode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum TextMessageTarget {
+    Client = 1,
+    Channel = 2,
+    Server = 3,
+}
+
+impl From<TextMessageTarget> for i32 {
+    fn from(v: TextMessageTarget) -> Self {
+        v as i32
+    }
+}
+
+/// Options for multi-item batch commands that document `-continueonerror`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct BatchOptions {
+    /// Send `-continueonerror` as the first parameter so the server skips failing items instead of stopping at the first error.
+    pub continue_on_error: bool,
+}
 
 /// Reason code for [`client_kick`](crate::clientKick).
 ///
@@ -72,7 +205,7 @@ pub struct ViewChangedEvent {
 /// 三态差量补丁：区分未变更、显式清空（如 `icon_id=0` / `avatar=""`）与设置新值。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub enum Patch<T> {
@@ -412,6 +545,10 @@ pub struct ClientMatch {
 
 /// `get_client_uid_info_by_id`（`clientgetuidfromclid`）返回值。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct ClientUidInfo {
     pub client_id: i32,
     pub uid: String,
@@ -419,10 +556,441 @@ pub struct ClientUidInfo {
     pub mytsid: String,
 }
 
+/// `get_client_name_by_dbid` / `get_client_name_by_uid` 返回的数据库身份记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ClientDatabaseName {
+    pub database_id: u64,
+    pub name: String,
+    pub uid: String,
+}
+
+/// 批量移动客户端选项（`move_clients`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ClientsMoveOptions {
+    /// 目标频道明文密码，发包时自动经 `hash_password` 哈希；`None` 或空串时不发 `cpw`。
+    pub password: Option<String>,
+    /// 开启 `-continueonerror` 跳过失败项。
+    pub continue_on_error: bool,
+}
+
+/// 批量踢出客户端选项（`kick_clients`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ClientsKickOptions {
+    /// 踢出原因文案（`reasonmsg`）；`None` 或空串时省略。
+    pub reason_message: Option<String>,
+    /// 开启 `-continueonerror` 跳过失败项。
+    pub continue_on_error: bool,
+}
+
+/// 本端状态更新属性（`update_client` / `clientupdate`）；仅发送 `Some(...)` 字段，`Some("")` 表示清空。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ClientUpdateProperties {
+    pub nickname: Option<String>,
+    pub nickname_phonetic: Option<String>,
+    pub away: Option<bool>,
+    pub away_message: Option<String>,
+    pub input_muted: Option<bool>,
+    pub output_muted: Option<bool>,
+    pub output_only_muted: Option<bool>,
+    pub input_hardware: Option<bool>,
+    pub output_hardware: Option<bool>,
+    pub is_channel_commander: Option<bool>,
+    pub is_recording: Option<bool>,
+    pub is_requesting_talk: Option<bool>,
+    pub talk_request_message: Option<String>,
+    pub description: Option<String>,
+    pub is_talker: Option<bool>,
+    pub avatar: Option<String>,
+    pub badges: Option<String>,
+    pub meta_data: Option<String>,
+    pub country: Option<String>,
+}
+
+/// 他人可编辑属性（`edit_client` / `clientedit`）；仅发送 `Some(...)` 字段，`Some("")` 表示清空。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ClientEditProperties {
+    pub description: Option<String>,
+    pub is_talker: Option<bool>,
+}
+
+/// 单个流量类别单方向统计（`getconnectioninfo`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ClientTraffic {
+    pub packets: u64,
+    pub bytes: u64,
+    pub bandwidth_last_second: u64,
+    pub bandwidth_last_minute: u64,
+}
+
+/// 按 speech / keepalive / control 分类的客户端流量统计。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ClientTrafficByClass {
+    pub speech: ClientTraffic,
+    pub keepalive: ClientTraffic,
+    pub control: ClientTraffic,
+}
+
+/// 客户端连接信息（`getconnectioninfo` -> `notifyconnectioninfo`），对齐 JS `ClientConnectionInfo`。
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ClientConnectionInfo {
+    pub id: i32,
+    pub ping_ms: f64,
+    pub ping_deviation_ms: f64,
+    pub connected_time_ms: u64,
+    pub idle_time_ms: u64,
+    pub ip: Option<String>,
+    pub port: Option<u16>,
+    pub sent: ClientTrafficByClass,
+    pub received: ClientTrafficByClass,
+    pub server_to_client_loss: PacketLoss,
+    pub client_to_server_loss: PacketLoss,
+    pub file_transfer_bandwidth_sent: u64,
+    pub file_transfer_bandwidth_received: u64,
+}
+
+/// 虚拟服务器连接与流量统计（`serverrequestconnectioninfo` -> `notifyserverconnectioninfo`）。
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ServerConnectionInfo {
+    pub file_transfer_bandwidth_sent: u64,
+    pub file_transfer_bandwidth_received: u64,
+    pub file_transfer_bytes_sent: u64,
+    pub file_transfer_bytes_received: u64,
+    pub packets_sent: u64,
+    pub bytes_sent: u64,
+    pub packets_received: u64,
+    pub bytes_received: u64,
+    pub bandwidth_sent_last_second: u64,
+    pub bandwidth_sent_last_minute: u64,
+    pub bandwidth_received_last_second: u64,
+    pub bandwidth_received_last_minute: u64,
+    /// 虚拟服务器运行时长（毫秒；线缆为秒，此处已乘 1000）。
+    pub connected_time_ms: u64,
+    pub packet_loss: f64,
+    pub ping_ms: f64,
+}
+
+/// 虚拟服务器编辑属性（`edit_server` / `serveredit`）；仅发送 `Some(...)` 字段，`Some("")` 表示清空。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ServerEditProperties {
+    pub name: Option<String>,
+    pub welcome_message: Option<String>,
+    pub max_clients: Option<u32>,
+    /// 服务器明文密码；发包时自动经 `hash_password` 哈希，`Some("")` 清空密码，`None` 保持不变。
+    pub password: Option<String>,
+    pub host_message: Option<String>,
+    pub host_message_mode: Option<HostMessageMode>,
+    pub default_server_group: Option<u64>,
+    pub default_channel_group: Option<u64>,
+    pub default_channel_admin_group: Option<u64>,
+    pub max_download_total_bandwidth: Option<u64>,
+    pub max_upload_total_bandwidth: Option<u64>,
+    pub host_banner_url: Option<String>,
+    pub host_banner_gfx_url: Option<String>,
+    pub host_banner_gfx_interval: Option<u64>,
+    pub host_banner_mode: Option<BannerMode>,
+    pub host_button_tooltip: Option<String>,
+    pub host_button_url: Option<String>,
+    pub host_button_gfx_url: Option<String>,
+    pub codec_encryption_mode: Option<CodecEncryptionMode>,
+    pub complain_autoban_count: Option<u32>,
+    pub complain_autoban_time_ms: Option<u64>,
+    pub complain_remove_time_ms: Option<u64>,
+    pub min_clients_in_channel_before_forced_silence: Option<u32>,
+    pub antiflood_points_tick_reduce: Option<u32>,
+    pub antiflood_points_needed_command_block: Option<u32>,
+    pub antiflood_points_needed_ip_block: Option<u32>,
+    pub download_quota: Option<u64>,
+    pub upload_quota: Option<u64>,
+    pub needed_identity_security_level: Option<u32>,
+    pub name_phonetic: Option<String>,
+    pub icon_id: Option<u32>,
+    pub reserved_slots: Option<u32>,
+    pub weblist_enabled: Option<bool>,
+    pub channel_temp_delete_delay_default_ms: Option<u64>,
+    pub min_client_version: Option<u64>,
+    pub log_client: Option<bool>,
+    pub log_query: Option<bool>,
+    pub log_channel: Option<bool>,
+    pub log_permissions: Option<bool>,
+    pub log_server: Option<bool>,
+    pub log_filetransfer: Option<bool>,
+    /// 附加原始 `virtualserver_*` 键值透传（按顺序追加）。
+    pub extra: Vec<(String, String)>,
+}
+
+/// 创建频道属性（`create_channel` / `channelcreate`）；仅 `name` 必填。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ChannelCreateProperties {
+    pub name: String,
+    /// 父频道 id；`None` 或 `Some(0)` 创建为顶级频道（省略 `cpid`）。
+    pub parent_id: Option<u64>,
+    pub topic: Option<String>,
+    pub description: Option<String>,
+    /// 频道明文密码；发包时自动经 `hash_password` 哈希，`Some("")` 发送空密码。
+    pub password: Option<String>,
+    pub has_password: Option<bool>,
+    pub codec: Option<Codec>,
+    pub codec_quality: Option<i32>,
+    pub codec_latency_factor: Option<i32>,
+    pub is_unencrypted: Option<bool>,
+    pub max_clients: Option<i32>,
+    pub max_family_clients: Option<i32>,
+    pub is_max_clients_unlimited: Option<bool>,
+    pub is_max_family_clients_unlimited: Option<bool>,
+    pub is_max_family_clients_inherited: Option<bool>,
+    pub order: Option<u64>,
+    pub needed_talk_power: Option<i32>,
+    pub is_permanent: Option<bool>,
+    pub is_semi_permanent: Option<bool>,
+    pub is_default: Option<bool>,
+    pub delete_delay_ms: Option<u64>,
+    pub name_phonetic: Option<String>,
+    pub banner_url: Option<String>,
+    pub banner_mode: Option<BannerMode>,
+}
+
+impl ChannelCreateProperties {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// 编辑频道属性（`edit_channel` / `channeledit`）；仅发送 `Some(...)` 字段，`Some("")` 清空。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ChannelEditProperties {
+    pub name: Option<String>,
+    pub topic: Option<String>,
+    pub description: Option<String>,
+    /// 频道明文密码；发包时自动经 `hash_password` 哈希，`Some("")` 清空密码，`None` 保持不变。
+    pub password: Option<String>,
+    pub has_password: Option<bool>,
+    pub codec: Option<Codec>,
+    pub codec_quality: Option<i32>,
+    pub codec_latency_factor: Option<i32>,
+    pub is_unencrypted: Option<bool>,
+    pub max_clients: Option<i32>,
+    pub max_family_clients: Option<i32>,
+    pub is_max_clients_unlimited: Option<bool>,
+    pub is_max_family_clients_unlimited: Option<bool>,
+    pub is_max_family_clients_inherited: Option<bool>,
+    pub order: Option<u64>,
+    pub needed_talk_power: Option<i32>,
+    pub is_permanent: Option<bool>,
+    pub is_semi_permanent: Option<bool>,
+    pub is_default: Option<bool>,
+    pub delete_delay_ms: Option<u64>,
+    pub name_phonetic: Option<String>,
+    pub banner_url: Option<String>,
+    pub banner_mode: Option<BannerMode>,
+}
+
+/// `find_channels`（`channelfind`）匹配项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ChannelMatch {
+    pub id: u64,
+    pub name: String,
+}
+
+/// 服务器组成员（`list_server_group_clients` / `servergroupclientlist`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ServerGroupMember {
+    pub database_id: u64,
+    pub nickname: String,
+    pub uid: String,
+}
+
+/// 客户端所属服务器组引用（`get_server_groups_by_client` / `servergroupsbyclientid`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ServerGroupRef {
+    pub id: u64,
+    pub name: String,
+}
+
+/// `list_channel_group_clients`（`channelgroupclientlist`）过滤选项；`None` 或 `Some(0)` 省略过滤。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ChannelGroupClientListOptions {
+    pub channel_id: Option<u64>,
+    pub database_id: Option<u64>,
+    pub group_id: Option<u64>,
+}
+
+/// 频道组成员关系（`list_channel_group_clients`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ChannelGroupMembership {
+    pub channel_id: u64,
+    pub database_id: u64,
+    pub group_id: u64,
+}
+
+/// 封禁条目（`list_bans` / `find_bans`），对齐 JS `BanEntry`。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct BanEntry {
+    pub id: u64,
+    pub ip: String,
+    pub name: String,
+    pub uid: String,
+    pub mytsid: String,
+    pub last_nickname: String,
+    pub created_at_ms: Option<i64>,
+    /// 封禁时长（毫秒，0 为永久）。
+    pub duration_ms: u64,
+    pub invoker_database_id: u64,
+    pub invoker_name: String,
+    pub invoker_uid: String,
+    pub reason: String,
+    pub enforcements: u64,
+}
+
+/// `list_bans`（`banlist`）分页选项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct BanListOptions {
+    pub start: Option<u64>,
+    /// 最大返回条数（线缆参数名 `duration`）。
+    pub limit: Option<u64>,
+}
+
+/// `find_bans`（`banfind`）匹配条件；至少提供一项非空条件。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct BanCriteria {
+    pub ip: Option<String>,
+    pub name: Option<String>,
+    pub uid: Option<String>,
+    pub mytsid: Option<String>,
+}
+
+/// `add_ban`（`banadd`）参数；至少提供一项非空匹配条件（`ip`/`name`/`uid`/`mytsid`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct BanAddOptions {
+    pub ip: Option<String>,
+    pub name: Option<String>,
+    pub uid: Option<String>,
+    pub mytsid: Option<String>,
+    pub last_nickname: Option<String>,
+    pub reason: Option<String>,
+    /// 封禁时长（毫秒）；`None` 或 `Some(0)` 表示永久，正值小于 1000ms 向上取 1 秒。
+    pub duration_ms: Option<u64>,
+}
+
+/// JS `BanOptions` 兼容别名。
+pub type BanOptions = BanAddOptions;
+
+/// `ban_client`（`banclient`）选项。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct BanClientOptions {
+    /// 封禁时长（毫秒）；`None` 或 `Some(0)` 表示永久，正值小于 1000ms 向上取 1 秒。
+    pub duration_ms: Option<u64>,
+    pub reason: Option<String>,
+}
+
+/// `ban_clients`（批量 `banclient`）选项。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct BanClientsOptions {
+    /// 封禁时长（毫秒）；`None` 或 `Some(0)` 表示永久，正值小于 1000ms 向上取 1 秒。
+    pub duration_ms: Option<u64>,
+    pub reason: Option<String>,
+    /// 开启 `-continueonerror` 跳过失败项。
+    pub continue_on_error: bool,
+}
+
 /// `list_channels` 可选参数，默认开启全部 7 项扩展标志（对齐 JS `listChannels`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ChannelListOptions {
@@ -452,7 +1020,7 @@ impl Default for ChannelListOptions {
 /// 频道完整记录，对齐 JS `Channel`。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ChannelInfo {
@@ -507,7 +1075,7 @@ pub struct ChannelInfo {
 /// 频道属性差量变更，对齐 JS `ChannelChanges`（支持置空/置 0 清空的字段复用 `Patch<T>`）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ChannelChanges {
@@ -585,7 +1153,7 @@ impl ChannelChanges {
 /// 服务器组定义，对齐 JS `ServerGroup`。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ServerGroup {
@@ -604,7 +1172,7 @@ pub struct ServerGroup {
 /// 频道组定义，对齐 JS `ChannelGroup`。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ChannelGroup {
@@ -655,7 +1223,7 @@ pub struct ServerEditedEvent {
 /// A channel being created (`notifychannelcreated`) — mirrors JS `ChannelCreatedEvent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ChannelCreatedEvent {
@@ -682,7 +1250,7 @@ pub struct ChannelCreatedEvent {
 /// (reason 9 without an invoker) is not an edit and is not delivered here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ChannelEditedEvent {
@@ -722,7 +1290,7 @@ pub struct ChannelMovedEvent {
 /// invoker (id 0).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ChannelDeletedEvent {
@@ -766,28 +1334,294 @@ pub struct ChannelUnsubscribedEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct FileUploadInfo {
     pub file_transfer_key: String,
+    pub size: u64,
     pub seek_position: u64,
     pub client_file_transfer_id: i32,
     pub server_file_transfer_id: i32,
     pub port: i32,
+    /// Optional host reported by the server (`ip`); `None` when omitted or wildcard (`0.0.0.0` / `::`).
+    pub ip: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct FileDownloadInfo {
     pub file_transfer_key: String,
     pub size: u64,
+    pub seek_position: u64,
     pub client_file_transfer_id: i32,
     pub server_file_transfer_id: i32,
     pub port: i32,
+    /// Optional host reported by the server (`ip`); `None` when omitted or wildcard (`0.0.0.0` / `::`).
+    pub ip: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct FileTransferStatusInfo {
     pub message: String,
     pub status: i32,
     pub client_file_transfer_id: i32,
+}
+
+/// One entry of a directory listing (`ftgetfilelist`), or one file's details (`ftgetfileinfo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct FileEntry {
+    /// File or directory name.
+    pub name: String,
+    /// Size in bytes (`0` for a directory).
+    pub size: u64,
+    /// Last modification time as Unix epoch milliseconds (`None` when absent or `0`).
+    /// Normalized across TS3 seconds, TS6 listing milliseconds, and TS6 `ftgetfileinfo` nanoseconds.
+    pub modified_at_ms: Option<u64>,
+    /// `true` when `type=0` (directory), `false` for files or `ftgetfileinfo` rows.
+    pub is_directory: bool,
+}
+
+/// One entry of a recursive directory listing (`list_files_recursive`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct FileTreeEntry {
+    /// File or directory name.
+    pub name: String,
+    /// Full path from the channel root (leading `/`, no trailing `/` on directories).
+    pub path: String,
+    /// Size in bytes (`0` for a directory).
+    pub size: u64,
+    /// Last modification time as Unix epoch milliseconds (`None` when absent or `0`).
+    pub modified_at_ms: Option<u64>,
+    /// `true` when this entry is a directory.
+    pub is_directory: bool,
+}
+
+/// Common options for channel file commands (`ftgetfilelist`, `ftgetfileinfo`, `ftcreatedir`, `ftdeletefile`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct FileOptions {
+    /// Channel password in cleartext (hashed via `hash_password` before sending as `cpw`).
+    pub password: Option<String>,
+    /// Optional command timeout override in milliseconds.
+    pub timeout_ms: Option<u64>,
+}
+
+/// Options for recursive directory listing (`list_files_recursive`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct FileTreeOptions {
+    /// Channel password in cleartext (hashed via `hash_password` before sending as `cpw`).
+    pub password: Option<String>,
+    /// Maximum directory depth (`1` lists only the starting directory; default `16`). Must be >= 1.
+    pub max_depth: Option<usize>,
+    /// Optional command timeout override in milliseconds for each directory query.
+    pub timeout_ms: Option<u64>,
+}
+
+/// Options for `rename_file` (`ftrenamefile`), including optional cross-channel move.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct FileRenameOptions {
+    /// Source channel password in cleartext (hashed via `hash_password` as `cpw`).
+    pub password: Option<String>,
+    /// Destination channel ID when moving across channels (`None` or `Some(0)` stays in source channel).
+    pub target_channel_id: Option<u64>,
+    /// Destination channel password in cleartext (hashed via `hash_password` as `tcpw`; sent only with `target_channel_id`).
+    pub target_channel_password: Option<String>,
+    /// Optional command timeout override in milliseconds.
+    pub timeout_ms: Option<u64>,
+}
+
+/// Options for `stop_file_transfer` (`ftstop`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct FileTransferStopOptions {
+    /// Remove the server's partial file (`delete=1`); defaults to `false` (`delete=0`).
+    pub remove_partial_file: bool,
+    /// Optional command timeout override in milliseconds.
+    pub timeout_ms: Option<u64>,
+}
+
+/// An active file transfer reported by `ftlist`.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ActiveTransfer {
+    pub client_id: i32,
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub size_done: u64,
+    pub client_file_transfer_id: i32,
+    pub server_file_transfer_id: i32,
+    pub sender: String,
+    pub status: i32,
+    pub current_speed: f64,
+    pub average_speed: f64,
+    pub runtime_ms: u64,
+}
+
+/// Options for `init_file_upload` (`ftinitupload`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct FileUploadOptions {
+    /// Channel password in cleartext (hashed via `hash_password` as `cpw`).
+    pub password: Option<String>,
+    /// Replace an existing file (`overwrite=1`); defaults to `false`.
+    pub overwrite: bool,
+    /// Resume an interrupted upload (`resume=1`); defaults to `false`. Mutually exclusive with `overwrite`.
+    pub resume: bool,
+    /// Optional command timeout override in milliseconds.
+    pub timeout_ms: Option<u64>,
+}
+
+/// Options for `init_file_download` (`ftinitdownload`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct FileDownloadOptions {
+    /// Channel password in cleartext (hashed via `hash_password` as `cpw`).
+    pub password: Option<String>,
+    /// Byte offset to resume from (`seekpos`); defaults to `0`.
+    pub seek_position: u64,
+    /// Optional command timeout override in milliseconds.
+    pub timeout_ms: Option<u64>,
+}
+
+/// Progress update emitted during a file transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct FileTransferProgress {
+    pub transferred_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Common command options for TeamSpeak 6 S3 file commands (`s3ft_*`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct S3FileOptions {
+    /// Channel password in cleartext (hashed via `hash_password` as `chpw`).
+    pub password: Option<String>,
+    /// Optional command timeout override in milliseconds.
+    pub timeout_ms: Option<u64>,
+}
+
+/// Presigned upload descriptor returned by `init_s3_file_upload`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct S3FileUploadInfo {
+    pub channel_id: u64,
+    pub path: String,
+    pub size: u64,
+    pub url: String,
+}
+
+/// Presigned download descriptor returned by `init_s3_file_download`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct S3FileDownloadInfo {
+    pub channel_id: u64,
+    pub path: String,
+    pub url: String,
+}
+
+/// One file entry returned by `list_s3_files` (`s3ft_list_files`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct S3FileEntry {
+    /// Full file path from the channel root (always begins with `/`).
+    pub path: String,
+    /// Size in bytes.
+    pub size: u64,
+    /// RFC 3339 / ISO 8601 `last_modified` string when present and non-empty.
+    pub modified_at: Option<String>,
+}
+
+/// Storage response summary returned by `upload_s3_file_data` and `upload_s3_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct S3UploadResult {
+    pub etag: Option<String>,
+}
+
+/// Options for `complete_s3_file_upload` (`s3ft_upload_done_notification`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct CompleteS3UploadOptions {
+    /// Channel password in cleartext (hashed via `hash_password` as `chpw`).
+    pub password: Option<String>,
+    /// Optional ETag kept for forward compatibility with `teamspeak-js`.
+    pub etag: Option<String>,
+    /// Optional command timeout override in milliseconds.
+    pub timeout_ms: Option<u64>,
+}
+
+/// One rename entry for `rename_s3_files` (`s3ft_renamefiles`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct S3FileRename {
+    pub old_path: String,
+    pub new_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -814,7 +1648,7 @@ pub struct VoiceData {
 /// Carries up to 32 client IDs and up to 255 channel IDs; at least one target is required.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct WhisperTargets {
@@ -843,7 +1677,7 @@ impl WhisperTargets {
 /// Which clients a group whisper reaches (`GroupWhisperType` in the packet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 #[repr(u8)]
@@ -857,7 +1691,7 @@ pub enum GroupWhisperType {
 /// Which channels a group whisper reaches (`GroupWhisperTarget` in the packet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 #[repr(u8)]
@@ -874,7 +1708,7 @@ pub enum GroupWhisperScope {
 /// Target for a group voice whisper packet ([`Client::send_group_whisper`](crate::Client::send_group_whisper)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct GroupWhisperTarget {
@@ -921,7 +1755,7 @@ impl GroupWhisperTarget {
 /// Payload of [`Event::Connected`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ConnectedEvent {
@@ -950,7 +1784,7 @@ pub struct PluginCommandEvent {
 /// 对端正在向本端输入私聊消息（`notifyclientchatcomposing`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ClientChatComposingEvent {
@@ -961,7 +1795,7 @@ pub struct ClientChatComposingEvent {
 /// 对端关闭了与本端的私聊窗口（`notifyclientchatclosed`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "open-protocol", feature = "stream"),
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ClientChatClosedEvent {

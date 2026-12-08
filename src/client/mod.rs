@@ -52,6 +52,8 @@ pub(crate) struct ClientInner {
     pub(crate) clid: i32,
     pub(crate) identity: Identity,
     pub(crate) addr: String,
+    /// Resolved server host of the active connection (populated on connect).
+    pub(crate) connected_host: Option<String>,
     pub(crate) client_init_options: ClientInitOptions,
     pub(crate) status: ClientStatus,
     pub(crate) connection_epoch: u64,
@@ -129,6 +131,7 @@ impl ClientInner {
             clid: 0,
             identity,
             addr,
+            connected_host: None,
             client_init_options,
             status: ClientStatus::Disconnected,
             connection_epoch: 0,
@@ -432,6 +435,18 @@ impl Client {
     pub fn uid(&self) -> String {
         let inner = self.inner.lock().unwrap();
         inner.identity.uid(inner.capabilities.uid_algorithm)
+    }
+
+    /// Host of the server this client is connected to (or configured to connect to),
+    /// with port and IPv6 brackets stripped so it can be dialed directly for file transfers.
+    pub fn host(&self) -> String {
+        let inner = self.inner.lock().unwrap();
+        if let Some(ref host) = inner.connected_host {
+            return host.clone();
+        }
+        crate::helpers::split_host_port(&inner.addr, "9987")
+            .0
+            .to_string()
     }
 
     /// 返回当前会话生效的昵称（包含服务端重命名后的结果）。

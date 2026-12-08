@@ -144,24 +144,52 @@ When the server ends an established session with error 3329 (banned), the
 | Function                                               | Description                                |
 | ------------------------------------------------------ | ------------------------------------------ |
 | `sendTextMessage(client, targetMode, targetId, msg)`   | Send a text message and await server acknowledgement |
+| `sendPrivateMessage(client, clid, msg)` / `client.send_private_message(clid, msg)` | Send a private text message (`targetmode=1 target=<clid>`) |
+| `sendChannelMessage(client, msg)` / `client.send_channel_message(msg)` | Send a text message to the current channel (`targetmode=2`, no `target`) |
+| `sendServerMessage(client, msg)` / `client.send_server_message(msg)` | Send a text message to the entire virtual server (`targetmode=3`, no `target`) |
 | `clientMove(client, clid, channelId, password?)`       | Move a client to a channel (non-empty `password` is hashed via `hash_password`) |
+| `moveClients(client, clids, channelId, opts)` / `client.move_clients(...)` | Batch-move clients (`clientmove`, optional `-continueonerror`, password auto-hashed; empty slice is a no-op) |
+| `clientKick(client, clid, reason, reasonmsg)`          | Kick a single client from channel or server (`clientkick`) |
+| `kickClients(client, clids, reason, opts)` / `client.kick_clients(...)` | Batch-kick clients (`clientkick`, optional `-continueonerror`; empty slice is a no-op) |
+| `muteClients(client, clids)` / `unmuteClients(client, clids)` | Locally mute/unmute one or more clients' voice (`clientmute` / `clientunmute`; empty slice is a no-op) |
+| `updateClient(client, props)` / `client.update_client(&props)` | Typed self-property update (`clientupdate` via `ClientUpdateProperties`; `Some("")` clears field; raw slice variant kept as `clientUpdate` / `update_client_raw`) |
+| `editClient(client, clid, props)` / `client.edit_client(clid, &props)` | Edit another client's attributes (`clientedit` via `ClientEditProperties`) |
+| `getClientConnectionInfo(client, clid)` / `client.get_client_connection_info(clid)` | Query client connection stats (`getconnectioninfo` -> correlated `notifyconnectioninfo`, returns `ClientConnectionInfo`) |
+| `sendChatComposing(client, clid)` / `closePrivateChat(client, clid)` | Send private-chat composing / closed notifications (`clientchatcomposing` / `clientchatclosed`) |
 | `poke(client, clid, message)`                          | Poke a client                              |
 | `sendPluginCommand(client, name, data, target, targetId?)` / `send_plugin_command(...)` | Send a plugin command to channel (0), server (1), or a client (2) |
 | `client.send_voice(data, codec)`                       | Send Opus voice data (`Result<(), Error>`; enforces connected state and `MAX_VOICE_FRAME_SIZE` = 484 bytes) |
 | `client.send_whisper(data, targets, codec)`            | Send direct unencrypted `VoiceWhisper` to up to 255 channels and/or 32 clients (`WhisperTargets`); rejects disconnected state, invalid IDs, and assembled datagrams over `MAX_DATAGRAM_SIZE` without advancing packet counter |
 | `client.send_group_whisper(data, target, codec)`       | Send group `VoiceWhisper` (`NewProtocol \| Unencrypted`) using `GroupWhisperTarget` (`GroupWhisperType`, `GroupWhisperScope`, optional `target_id`) |
+| `verifyServerPassword(client, password)` / `client.verify_server_password(pw)` | Verify virtual server password (`verifyserverpassword`, hashes password; 1028 -> `Ok(false)`) |
+| `editServer(client, props)` / `client.edit_server(&props)` | Edit virtual server properties (`serveredit` via `ServerEditProperties`; `password` auto-hashed, `Some("")` clears) |
+| `getServerConnectionInfo(client)` / `client.get_server_connection_info()` | Query virtual server traffic & uptime stats (`serverrequestconnectioninfo` -> `ServerConnectionInfo`) |
+| `verifyChannelPassword(client, cid, password)` / `client.verify_channel_password(cid, pw)` | Verify channel password (`verifychannelpassword`, hashes password; 781 -> `Ok(false)`) |
+| `createChannel(client, props)` / `client.create_channel(&props)` | Create a channel (`channelcreate` via `ChannelCreateProperties`, hashes password, returns `cid: u64` with `list_channels` fallback) |
+| `editChannel(client, cid, props)` / `client.edit_channel(cid, &props)` | Edit a channel (`channeledit` via `ChannelEditProperties`, hashes password, `Some("")` clears) |
+| `deleteChannel(client, cid, force)` / `client.delete_channel(cid, force)` | Delete a channel (`channeldelete`) |
+| `moveChannel(client, cid, parentId, order)` / `client.move_channel(...)` | Move/reorder a channel (`channelmove`) |
+| `findChannels(client, pattern)` / `client.find_channels(pattern)` | Search channels by name substring (`channelfind`; 768 / 1281 -> empty `Vec<ChannelMatch>`) |
 | `listChannels(client, options)` / `client.list_channels(options)` | List all channels with `ChannelListOptions` (defaults to all 7 flags; 1281 -> empty) |
 | `getChannelInfo(client, channelId)` / `client.get_channel_info(channel_id)` | Get detailed channel configuration and description |
 | `getChannelDescription(client, channelId)` / `client.get_channel_description(channel_id)` | Fetch a channel's description via `channelgetdescription` |
 | `listServerGroups(client)` / `client.list_server_groups()` | List all server groups (`servergrouplist`; 1281 -> empty) |
+| `createServerGroup(client, name, type)` / `deleteServerGroup` / `renameServerGroup` / `copyServerGroup` | Server group CRUD (`servergroupadd` / `servergroupdel` / `servergrouprename` / `servergroupcopy`; handles voice full-list reply & lookup fallback) |
+| `addClientToServerGroup` / `addClientsToServerGroup` / `removeClientFromServerGroup` / `removeClientsFromServerGroup` | Single and batch (`\|` + `-continueonerror`) server group membership (`servergroupaddclient` / `servergroupdelclient`) |
+| `listServerGroupClients(client, sgid, names)` / `getServerGroupsByClient(client, cldbid)` | Query server group members (`-names`, 1281 -> empty) and groups held by a database client (1281 -> empty) |
 | `listChannelGroups(client)` / `client.list_channel_groups()` | List all channel groups (`channelgrouplist`; 1281 -> empty) |
+| `createChannelGroup(client, name, type)` / `deleteChannelGroup` / `renameChannelGroup` / `copyChannelGroup` | Channel group CRUD (`channelgroupadd` / `channelgroupdel` / `channelgrouprename` / `channelgroupcopy`) |
+| `setClientChannelGroup(client, cgid, cid, cldbid)` / `listChannelGroupClients(client, opts)` | Assign channel group (`setclientchannelgroup`) and list channel group memberships with optional `cid`/`cldbid`/`cgid` filters (1281 -> empty) |
+| `banClient(client, clid, opts)` / `banClients(client, clids, opts)` | Single and batch client bans (`banclient`, returns `Vec<u64>` ban IDs; optional duration & reason, positive `<1s` rounds up to `1s`) |
+| `listBans(client, opts)` / `findBans(client, criteria)` / `addBan(client, ban)` / `deleteBan(client, banId)` / `deleteAllBans(client)` | Ban management (`banlist` with `start`/`limit` & 1281 fallback, `banfind`, `banadd` requiring at least one of `ip`/`name`/`uid`/`mytsid` and returning `Option<u64>`, `bandel`, `bandelall`) |
 | `subscribeChannel(client, channelId)` / `client.subscribe_channel(channel_id)` | Subscribe to a single channel (`channelsubscribe`, errors returned verbatim) |
 | `unsubscribeChannel(client, channelId)` / `client.unsubscribe_channel(channel_id)` | Unsubscribe from a single channel (`channelunsubscribe`) |
 | `subscribeAllChannels(client)` / `client.subscribe_all_channels()` | Subscribe to all channels on the server (`channelsubscribeall`) |
 | `unsubscribeAllChannels(client)` / `client.unsubscribe_all_channels()` | Unsubscribe from all channels except current (`channelunsubscribeall`) |
 | `listClients(client, options)` / `client.list_clients(options)` | List online clients with `ClientListOptions` (default `-uid`) |
 | `findClients(client, pattern, options)` / `client.find_clients(pattern, options)` | Search online clients (`clientfind`, optional `-cid` / `-chuid`; 512/1281 -> empty) |
-| `getClientUidInfoById(client, clid)` / `client.get_client_uid_info_by_id(clid)` | Cross-channel lookup of UID, nickname, and myTS ID by `clid` (`clientgetuidfromclid`) |
+| `getClientUidById(client, clid)` / `getClientUidInfoById(client, clid)` | Cross-channel lookup of UID (and nickname / myTS ID) by `clid` (`clientgetuidfromclid`) |
+| `getClientDbidByUid(client, uid)` / `getClientNameByDbid(client, cldbid)` / `getClientNameByUid(client, uid)` | Database ID and last-nickname lookups (`clientgetdbidfromuid`, `clientgetnamefromdbid`, `clientgetnamefromuid`) |
 | `getClientIds(client, uid)` / `client.get_client_ids(uid)` | Cross-channel lookup of online `clid`s by UID (`clientgetids`; 1281 -> empty) |
 | `getClientInfo(client, clid)`                          | Get detailed client information            |
 | `getServerInfo(client)` / `client.get_server_info()`   | Query `serverinfo`, merge non-counter properties into cache, and return `ServerInfo` |
@@ -171,17 +199,37 @@ When the server ends an established session with error 3329 (banned), the
 | `client.send_raw_command(cmd, params)` / `sendRawCommand(client, cmd, params)` | Build and execute an arbitrary command with escaped parameters |
 | `client.send_command_no_wait(cmd)`                     | Fire-and-forget command                    |
 
-## File Transfers
+## File Transfers & Directory Browser
 
-| Function                                  | Description                       |
-| ----------------------------------------- | --------------------------------- |
-| `client.file_transfer_init_upload(...)`   | Initialize a file upload; sends `proto=0` and hashes non-empty channel password via `hash_password` |
-| `client.file_transfer_init_download(...)` | Initialize a file download; sends `proto=0` and hashes non-empty channel password via `hash_password` |
-| `fileTransferDeleteFile(client, ...)`     | Delete one or more files; each path is a separate `name=` row (`name=/a|name=/b`) |
-| `uploadFileData(host, info, reader)`      | Transfer file data to the server  |
-| `downloadFileData(host, info, writer)`    | Receive file data from the server |
+### Directory & Transfer Control Commands
 
-内部封装 `get_file_info(...)` 通过 `ftgetfileinfo` 解析 `notifyfileinfo` 的存储大小，`verify_stored_file(...)` 在其上校验声明大小；`stop_file_transfer(...)` 发送 `ftstop serverftfid=<id>`，用于数据阶段失败后的尽力清理。
+所有频道密码（`cpw`）及跨频道目标密码（`tcpw`）均自动通过 `hash_password` 进行 SHA-1 + Base64 编码，路径自动补齐前导 `/`。
+
+| Function | Description |
+| --- | --- |
+| `list_files(client, cid, path, &opts)` / `listFiles` / `client.list_files(...)` | `ftgetfilelist`，区分目录（`is_directory: true`）与文件返回 `Vec<FileEntry>`，时间戳自动归一化为毫秒（`modified_at_ms`）；错误 `1281` 返回空列表 |
+| `list_files_recursive(client, cid, path, &opts)` / `listFilesRecursive` / `client.list_files_recursive(...)` | 深度优先递归遍历子目录返回 `Vec<FileTreeEntry>`（默认 `max_depth = 16`，拒绝 `0`） |
+| `get_file_info(client, cid, path, &opts)` / `getFileInfo` / `client.get_file_info(...)` | `ftgetfileinfo` 单文件查询，返回 `FileEntry` |
+| `get_file_infos(client, cid, paths, &opts)` / `getFileInfos` / `client.get_file_infos(...)` | `ftgetfileinfo` 多路径 `|` 批量查询，空切片直接返回空列表 |
+| `create_directory(client, cid, dirname, &opts)` / `createDirectory` / `client.create_directory(...)` | `ftcreatedir` 创建目录 |
+| `rename_file(client, cid, old, new, &opts)` / `renameFile` / `client.rename_file(...)` | `ftrenamefile` 同频道改名或传入 `target_channel_id` + `target_channel_password` 跨频道移动 |
+| `delete_file(client, cid, paths, &opts)` / `deleteFile` / `client.delete_file(...)` | `ftdeletefile` 支持多路径 `|` 批量删除与频道密码（兼容保留 `file_transfer_delete_file` / `fileTransferDeleteFile`） |
+| `stop_file_transfer(client, server_ftfid, &opts)` / `stopFileTransfer` / `client.stop_file_transfer(...)` | `ftstop serverftfid=<id> delete=<0\|1>` 终止服务端传输 |
+| `list_active_transfers(client)` / `listActiveTransfers` / `client.list_active_transfers()` | `ftlist` 列出活跃传输（`ActiveTransfer`，`runtime_ms` 为毫秒）；错误 `1281` 返回空列表 |
+
+### Negotiation, TCP Engine & One-Stop Upload / Download
+
+| Function | Description |
+| --- | --- |
+| `init_file_upload(client, cid, path, size, &opts)` / `initFileUpload` / `client.file_transfer_init_upload_with_options(...)` | 协商上传（支持 `overwrite`、`resume`，始终带 `proto=0`；兼容保留 5 参 `client.file_transfer_init_upload(...)`） |
+| `init_file_download(client, cid, path, &opts)` / `initFileDownload` / `client.file_transfer_init_download_with_options(...)` | 协商下载（支持 `seek_position` 断点续传偏移，始终带 `proto=0`；兼容保留 3 参 `client.file_transfer_init_download(...)`） |
+| `upload_file_data` / `upload_file_data_with_options` / `uploadFileData` | 明文 TCP 发送 `ftkey` 与声明长度字节（严格校验 `size - seek_position`），支持 `FileTransferOptions`（进度回调 `on_progress`、自定义连接器 `connector`、`idle_timeout_ms`、`AbortSignal`） |
+| `download_file_data` / `download_file_data_with_options` / `downloadFileData` | 明文 TCP 发送 `ftkey` 并严格接收 `size - seek_position` 字节，支持 `FileTransferOptions` |
+| `dial_file_transfer` / `dial_file_transfer_with_options` / `dialFileTransfer` | 低层 TCP 建连（不发送 `ftkey`） |
+| `upload_file(client, cid, path, data, &opts)` / `uploadFile` / `client.upload_file(...)` | 一站式内存字节上传：协商 -> 续传跳过 `seek_position` -> 自动回填连接主机（忽略 `""` / `0.0.0.0` / `::`）分块传输 -> `ftgetfileinfo` 核验落盘大小（无浏览权限 2568 放行）-> 拨号失败/取消时 best-effort `ftstop` |
+| `upload_file_stream(client, cid, path, size, reader, &opts)` / `uploadFileStream` | 一站式 `AsyncRead` 流式上传（支持续传跳过偏移与进度回调） |
+| `download_file(client, cid, path, &opts)` / `downloadFile` / `client.download_file(...)` | 一站式内存下载（默认 `max_size = 256 MiB`，超限时拨号前自动 `ftstop` 并报错；支持 `seek_position` 断点续传与主机自动回填） |
+| `download_file_to_writer(client, cid, path, writer, &opts)` / `downloadFileToWriter` | 一站式流式下载至 `AsyncWrite`，不整文件缓存在内存中 |
 
 ## 服务器信息与图标
 
@@ -197,28 +245,60 @@ When the server ends an established session with error 3329 (banned), the
 
 `ClientInfo.avatar_hash` 保存 `client_flag_avatar`，类型为 `Option<String>`，空值规范化为 `None`；`notifyclientupdated` 中携带空 `client_flag_avatar=` 会显式清空为 `None`，缺省该键时保留原有值。
 
+`AvatarTransferOptions.host` 为可选字段；留空（或服务端 `ip` 为 `""` / `0.0.0.0` / `::`）时自动回填 `client.host()`。
+
 | API | 用途 |
 | --- | --- |
+| `icon_id_of(data)` / `iconIDOf(data)` | 计算标准 IEEE CRC-32 无符号 32 位图标 ID（多项式 `0xEDB88320`） |
 | `icon_file_name(id)` / `iconFileName(id)` | 返回频道 0 文件区中的 `/icon_<unsigned id>` |
-| `client.download_icon(host, id, max_bytes)` | 下载自定义图标，拒绝 0 id、空文件和超过限制的声明长度 |
-| `download_icon(&client, host, id, max_bytes)` / `downloadIcon(...)` | 上一接口的独立函数形式 |
+| `upload_icon(client, data, &opts)` / `uploadIcon` / `client.upload_icon(...)` | 校验空数据与 `max_size` 上限，上传至频道 0 `/icon_<crc32>`（`overwrite=1`），核验落盘大小并在拨号失败/取消时尽力 `ftstop`，返回无符号 `u32` ID |
+| `download_icon(client, id, &opts)` / `downloadIcon` / `client.download_icon(...)` | 下载自定义图标（拒绝 `0` ID 与超限声明长度），缺失（2051/2054）时返回 `Ok(None)` |
+| `remove_icon(client, id)` / `removeIcon` / `client.remove_icon(id)` | 删除频道 0 `/icon_<id>` |
+| `set_server_icon(client, icon_id)` / `setServerIcon` / `client.set_server_icon(...)` | `serveredit virtualserver_icon_id=<u32 或 0>` 设置或清除服务器图标 |
+| `set_channel_icon(client, cid, icon_id)` / `setChannelIcon` / `client.set_channel_icon(...)` | `channeladdperm` / `channeldelperm` 设置或清除 `i_icon_id`（线缆按有符号 `i32` 编码，`None` / `Some(0)` 删除权限） |
+| `set_server_group_icon(client, sgid, icon_id)` / `setServerGroupIcon` / `client.set_server_group_icon(...)` | `servergroupaddperm`（`permnegated=0 permskip=0`）/ `servergroupdelperm` 设置或清除 `i_icon_id` |
+| `set_channel_group_icon(client, cgid, icon_id)` / `setChannelGroupIcon` / `client.set_channel_group_icon(...)` | `channelgroupaddperm` / `channelgroupdelperm` 设置或清除 `i_icon_id` |
+| `set_client_icon(client, cldbid, icon_id)` / `setClientIcon` / `client.set_client_icon(...)` | `clientaddperm`（`permskip=0`）/ `clientdelperm` 设置或清除 `i_icon_id` |
 | `avatar_file_name(uid)` / `avatarFileName(uid)` | 将 base64 解码后为 20 字节（TS3）或 32 字节（TS6）的客户端 UID 映射为 `/avatar_<a-p nibbles>`，非法输入返回 `Error::FileTransfer` |
-| `client.download_avatar(host, uid, max_bytes)` | 下载客户端头像，拒绝空文件和超过限制的声明长度，服务端错误透传为 `Error::ServerError` |
-| `download_avatar(&client, host, uid, max_bytes)` / `downloadAvatar(...)` | 上一接口的独立函数形式 |
-| `client.upload_avatar(host, uid, data)` / `upload_avatar(...)` | 以 `/avatar_<md5>` 上传，校验服务器保存的 `/avatar_<uid>` 大小后设置 `client_flag_avatar`，返回小写十六进制 MD5；数据阶段失败时在 5 秒内尽力 `ftstop` |
-| `client.delete_avatar()` / `delete_avatar(...)` | 通过 `ftdeletefile cid=0 name=/avatar_` 删除本端头像，本来没有头像（2051 / 2054）时返回 `Ok(false)` |
+| `upload_avatar(client, data, &opts)` / `uploadAvatar` / `client.upload_avatar(...)` | 以 `/avatar_<md5>` 上传（主机与 UID 默认取自当前连接），校验 `/avatar_<uid>` 落盘大小后设置 `client_flag_avatar`，返回小写十六进制 MD5 |
+| `download_avatar(client, uid, &opts)` / `downloadAvatar` / `client.download_avatar(...)` | 下载客户端头像，缺失（2051/2054）时返回 `Ok(None)`，支持 `max_size` 限制与主机自动回填 |
+| `remove_avatar(client)` / `removeAvatar` / `delete_avatar` / `deleteAvatar` | 通过 `ftdeletefile cid=0 name=/avatar_` 删除本端头像，本来没有头像（2051 / 2054）时返回 `Ok(false)` |
 
-需要控制协议请求与 TCP 传输时，可先调用 `client.file_transfer_init_download(0, &icon_file_name(id), "")`，校验返回的 `size` 后调用 `downloadFileData(host, &info, writer)`。`host` 由调用者提供，不取第三方主机；应用自身负责访问策略和缓存。
+文件传输先向 TCP 连接写入原始 `ftkey`，之后传输原始文件字节，与 JS `src/client/transfer.ts` 和 Go `transfer.go` 一致。下载严格校验声明长度，提前关闭或多传字节都会失败；连接超时默认 10 秒，传输密钥及每次网络读写的空闲超时默认 30 秒（可通过 `FileTransferOptions.idle_timeout_ms` 调整，`0` 关闭超时）。支持通过 `FileTransferOptions.connector` 注入自定义代理/隧道流。
 
-文件传输先向 TCP 连接写入原始 `ftkey`，之后传输原始文件字节，与 JS `src/client/transfer.ts` 和 Go `transfer.go` 一致。下载严格校验声明长度，提前关闭或多传字节都会失败；连接超时为 10 秒，传输密钥及每次网络读写的无进展超时为 30 秒。低层兼容入口 `dialFileTransfer(host, port)` 只建立连接，密钥由上传和下载函数发送。
+**明文传输：** TeamSpeak 经典文件传输协议通过普通 TCP 发送 `ftkey` 和文件内容，库不提供传输加密。敏感文件应通过可信网络、自定义加密隧道连接器或 TS6 S3 HTTPS 传输。
 
-**明文传输：** TeamSpeak 文件传输协议通过普通 TCP 发送 `ftkey` 和文件内容，库不提供传输加密。敏感文件应通过可信网络或由调用方建立的加密隧道传输。
+## TeamSpeak 6 S3 预签名文件传输（可选 feature `s3`）
 
-上述超时仅覆盖网络操作；调用方提供的 `AsyncRead` 读取、`AsyncWrite` 写入和刷新均不设超时。需要统一期限时，可使用 `tokio::time::timeout` 包裹整个上传或下载调用。
+启用 `features = ["s3"]` 后导出完整 TS6 S3 预签名文件、头像与图标传输接口（底层采用纯 Rust `reqwest` + `rustls-tls`，零 OpenSSL / `native-tls` 依赖）。
+
+- **前置能力校验**：所有 S3 命令在发送前均检查 `client.server_capabilities().supports_s3()`（`S3_EXTENSION = "s3"`），不支持时立即返回 `Error::S3Unsupported(S3UnsupportedError)`，不向服务端发包。
+- **结构化错误与脱敏**：存储 HTTP 失败或服务端确认失败返回 `Error::S3Transfer(S3TransferError)`（携带 `stage: S3TransferStage`、`status: Option<u16>`、`code: Option<String>` 解析 XML `<Code>`、`body_summary: Option<String>`），错误信息永不泄露预签名 URL。
+
+| API | 用途 |
+| --- | --- |
+| `init_s3_file_upload` / `initS3FileUpload` | `s3ft_getpresignedurl` 请求 `PUT` 预签名 URL（文件项位于第二行 `|` 之后） |
+| `init_s3_file_download` / `initS3FileDownload` | `s3ft_getpresignedurl` 请求 `GET` 预签名 URL |
+| `upload_s3_file_data` / `uploadS3FileData` | HTTP `PUT` 上传字节（强制校验长度并设置 `Content-Length`，提取 `ETag`） |
+| `download_s3_file_data` / `downloadS3FileData` | HTTP `GET` 流式下载（支持 `seek_position` -> `Range: bytes=<seek>-`；服务端忽略 Range 返回 200 时自动跳过前 `seek` 字节） |
+| `complete_s3_file_upload` / `completeS3FileUpload` | `s3ft_upload_done_notification` 通知服务端刷新频道文件列表并校验 `success=1` |
+| `upload_s3_file` / `uploadS3File` | 一站式 `init_s3_file_upload` -> `upload_s3_file_data` -> `complete_s3_file_upload` |
+| `download_s3_file` / `downloadS3File` | 一站式预签名下载到内存（校验 `Content-Length` 与流式 `max_size`，默认 256 MiB） |
+| `download_s3_file_to_writer` / `downloadS3FileToWriter` | 一站式流式下载至 `AsyncWrite` |
+| `list_s3_files` / `listS3Files` | `s3ft_list_files` 解码 `b64_json` 返回 `Vec<S3FileEntry>` |
+| `delete_s3_file` / `deleteS3File` | 单路径发 `s3ft_deletefile`，多路径发 `s3ft_deletefiles`（每行附带 `chid`） |
+| `rename_s3_file` / `renameS3File` | `s3ft_renamefile` 频道内重命名/移动 |
+| `rename_s3_files` / `renameS3Files` | `s3ft_renamefiles` 批量重命名 |
+| `upload_s3_avatar` / `uploadS3Avatar` | 上传频道 0 `/avatar_<uid>`、确认上传并更新 `client_flag_avatar` 返回 MD5 |
+| `download_s3_avatar` / `downloadS3Avatar` | 下载 S3 头像，HTTP 404 返回 `Ok(None)` |
+| `remove_s3_avatar` / `removeS3Avatar` | 删除频道 0 S3 头像并清空 `client_flag_avatar` |
+| `upload_s3_icon` / `uploadS3Icon` | 上传频道 0 `/icon_<crc32>` 并返回无符号 `u32` ID |
+| `download_s3_icon` / `downloadS3Icon` | 下载 S3 图标，HTTP 404 返回 `Ok(None)` |
+| `remove_s3_icon` / `removeS3Icon` | 删除频道 0 S3 图标 |
 
 ## 查询通知与有效权限
 
-`exec_command_with_response` 收集当前命令对应的内联通知（权限组、权限列表、频道文件列表、封禁与客户端数据库查询等），返回其中的数据行；普通成员状态通知不会混入查询。通知仍正常更新客户端状态。响应匹配表对齐上游 `ResponseSpec`：支持 `own_rows_only`（如 `channelcreate` 按本端 `clid` 过滤 `invokerid`）、`echo_key`（如 `channelgetdescription` 按回显键 `cid` 隔离并发通知）以及按回显键或 `return_code` 匹配的通用 `correlated` 关联机制（涵盖 `setupstream`、`clientgetvariables`、`getconnectioninfo`、`ftinitupload` / `ftinitdownload` 含 `notifystatusfiletransfer` 失败转 `Error::ServerError`、`s3ft_*` 含无尾部 `error` 的 `ends_command` 结算）。
+`exec_command_with_response` 收集当前命令对应的内联通知（权限组、权限列表、频道文件列表、封禁与客户端数据库查询等），返回其中的数据行；普通成员状态通知不会混入查询。通知仍正常更新客户端状态（包括 `ViewStore` 的群组列表缓存吸收，与命令响应缓冲互不吞数据）。响应匹配表对齐上游 `ResponseSpec`：支持 `own_rows_only`（如 `channelcreate` 按本端 `clid` 过滤 `invokerid`）、多键 `echo_keys`（如 `channelgetdescription` 按 `cid`、`clientgetuidfromclid` 按 `clid`、`clientgetdbidfromuid`/`clientgetnamefromuid`/`clientgetids` 按 `cluid`、`clientgetnamefromdbid`/`servergroupsbyclientid` 按 `cldbid`、`servergroupclientlist` 按 `sgid`、`channelgroupclientlist` 按 `cid`/`cldbid`/`cgid` 隔离并发通知）以及按回显键或 `return_code` 匹配的通用 `correlated` 关联机制（涵盖 `setupstream`、`clientgetvariables`、`getconnectioninfo`、`ftinitupload` / `ftinitdownload` 含 `notifystatusfiletransfer` 失败转 `Error::ServerError`、`s3ft_*` 含无尾部 `error` 的 `ends_command` 结算）。
 
 `client.permission_value(permid)` 返回服务器通过 `notifyclientneededpermissions` 最近推送的本端有效权限；未报告或撤销时返回 `None`，断开连接后清空。`on_own_permissions_changed` 收到 `Event::OwnPermissionsChanged` 后，调用方可重新读取受影响的操作权限。权限 id 由服务器的 `permissionlist` 数据确定，不能跨服务器版本写死。
 

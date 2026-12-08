@@ -8,11 +8,28 @@ use thiserror::Error;
 pub enum ErrorCode {
     CommandNotFound = 0x0100,
     ClientInvalidID = 0x0200,
+    ClientNicknameInUse = 0x0201,
+    ClientInvalidType = 0x0204,
     ClientTooManyClonesConnected = 0x0209,
     ClientIsFlooding = 0x020c,
+    ChannelInvalidID = 0x0300,
+    ChannelAlreadyIn = 0x0302,
+    ChannelNameInUse = 0x0303,
+    ChannelNotEmpty = 0x0304,
+    ChannelCanNotDeleteDefault = 0x0305,
+    ChannelMaxClientsReached = 0x0309,
+    ChannelMaxFamilyReached = 0x030a,
+    ChannelInvalidOrder = 0x030b,
+    ChannelNoFileTransferSupported = 0x030c,
     ChannelInvalidPassword = 0x030d,
     ServerInvalidPassword = 0x0404,
     DatabaseEmptyResult = 0x0501,
+    DatabaseDuplicateEntry = 0x0502,
+    DatabaseNoModifications = 0x0503,
+    ParameterInvalid = 0x0602,
+    ParameterNotFound = 0x0603,
+    ParameterConvert = 0x0604,
+    ParameterMissing = 0x0606,
     FileInvalidName = 0x0800,
     FileInvalidPermissions = 0x0801,
     FileAlreadyExists = 0x0802,
@@ -21,13 +38,35 @@ pub enum ErrorCode {
     FileInvalidTransferId = 0x0805,
     FileInvalidPath = 0x0806,
     FileNoFilesAvailable = 0x0807,
+    FileOverwriteExcludesResume = 0x0808,
     FileInvalidSize = 0x0809,
+    FileAlreadyInUse = 0x080a,
+    FileCouldNotOpenConnection = 0x080b,
+    FileNoSpaceLeftOnDevice = 0x080c,
+    FileExceedsFileSystemMaximumSize = 0x080d,
+    FileTransferConnectionTimeout = 0x080e,
+    FileConnectionLost = 0x080f,
+    FileExceedsSuppliedSize = 0x0810,
+    FileTransferComplete = 0x0811,
+    FileTransferCanceled = 0x0812,
+    FileTransferInterrupted = 0x0813,
     FileTransferServerQuotaExceeded = 0x0814,
     FileTransferClientQuotaExceeded = 0x0815,
+    FileTransferReset = 0x0816,
+    FileTransferLimitReached = 0x0817,
+    PermissionInvalidGroupID = 0x0a00,
+    PermissionDuplicateEntry = 0x0a01,
+    PermissionInvalidPermID = 0x0a02,
+    PermissionEmptyResult = 0x0a03,
     PermissionInvalidSize = 0x0a05,
+    PermissionsGroupNotEmpty = 0x0a07,
     PermissionsClientInsufficient = 0x0a08,
+    PermissionsInsufficientGroupPower = 0x0a09,
+    PermissionsInsufficientPermissionPower = 0x0a0a,
     Permissions = 0x0a0c,
+    BanInvalidID = 0x0d00,
     ConnectFailedBanned = 0x0d01,
+    RenameFailedBanned = 0x0d02,
     BanFlooding = 0x0d03,
     StreamNotFound = 0x1603,
     StreamNotParticipating = 0x1604,
@@ -46,11 +85,28 @@ impl ErrorCode {
         match code {
             0x0100 => Some(Self::CommandNotFound),
             0x0200 => Some(Self::ClientInvalidID),
+            0x0201 => Some(Self::ClientNicknameInUse),
+            0x0204 => Some(Self::ClientInvalidType),
             0x0209 => Some(Self::ClientTooManyClonesConnected),
             0x020c => Some(Self::ClientIsFlooding),
+            0x0300 => Some(Self::ChannelInvalidID),
+            0x0302 => Some(Self::ChannelAlreadyIn),
+            0x0303 => Some(Self::ChannelNameInUse),
+            0x0304 => Some(Self::ChannelNotEmpty),
+            0x0305 => Some(Self::ChannelCanNotDeleteDefault),
+            0x0309 => Some(Self::ChannelMaxClientsReached),
+            0x030a => Some(Self::ChannelMaxFamilyReached),
+            0x030b => Some(Self::ChannelInvalidOrder),
+            0x030c => Some(Self::ChannelNoFileTransferSupported),
             0x030d => Some(Self::ChannelInvalidPassword),
             0x0404 => Some(Self::ServerInvalidPassword),
             0x0501 => Some(Self::DatabaseEmptyResult),
+            0x0502 => Some(Self::DatabaseDuplicateEntry),
+            0x0503 => Some(Self::DatabaseNoModifications),
+            0x0602 => Some(Self::ParameterInvalid),
+            0x0603 => Some(Self::ParameterNotFound),
+            0x0604 => Some(Self::ParameterConvert),
+            0x0606 => Some(Self::ParameterMissing),
             0x0800 => Some(Self::FileInvalidName),
             0x0801 => Some(Self::FileInvalidPermissions),
             0x0802 => Some(Self::FileAlreadyExists),
@@ -59,13 +115,35 @@ impl ErrorCode {
             0x0805 => Some(Self::FileInvalidTransferId),
             0x0806 => Some(Self::FileInvalidPath),
             0x0807 => Some(Self::FileNoFilesAvailable),
+            0x0808 => Some(Self::FileOverwriteExcludesResume),
             0x0809 => Some(Self::FileInvalidSize),
+            0x080a => Some(Self::FileAlreadyInUse),
+            0x080b => Some(Self::FileCouldNotOpenConnection),
+            0x080c => Some(Self::FileNoSpaceLeftOnDevice),
+            0x080d => Some(Self::FileExceedsFileSystemMaximumSize),
+            0x080e => Some(Self::FileTransferConnectionTimeout),
+            0x080f => Some(Self::FileConnectionLost),
+            0x0810 => Some(Self::FileExceedsSuppliedSize),
+            0x0811 => Some(Self::FileTransferComplete),
+            0x0812 => Some(Self::FileTransferCanceled),
+            0x0813 => Some(Self::FileTransferInterrupted),
             0x0814 => Some(Self::FileTransferServerQuotaExceeded),
             0x0815 => Some(Self::FileTransferClientQuotaExceeded),
+            0x0816 => Some(Self::FileTransferReset),
+            0x0817 => Some(Self::FileTransferLimitReached),
+            0x0a00 => Some(Self::PermissionInvalidGroupID),
+            0x0a01 => Some(Self::PermissionDuplicateEntry),
+            0x0a02 => Some(Self::PermissionInvalidPermID),
+            0x0a03 => Some(Self::PermissionEmptyResult),
             0x0a05 => Some(Self::PermissionInvalidSize),
+            0x0a07 => Some(Self::PermissionsGroupNotEmpty),
             0x0a08 => Some(Self::PermissionsClientInsufficient),
+            0x0a09 => Some(Self::PermissionsInsufficientGroupPower),
+            0x0a0a => Some(Self::PermissionsInsufficientPermissionPower),
             0x0a0c => Some(Self::Permissions),
+            0x0d00 => Some(Self::BanInvalidID),
             0x0d01 => Some(Self::ConnectFailedBanned),
+            0x0d02 => Some(Self::RenameFailedBanned),
             0x0d03 => Some(Self::BanFlooding),
             0x1603 => Some(Self::StreamNotFound),
             0x1604 => Some(Self::StreamNotParticipating),
@@ -269,6 +347,134 @@ impl fmt::Display for FileTransferTimeoutError {
 
 impl std::error::Error for FileTransferTimeoutError {}
 
+/// Stage of a TeamSpeak 6 S3 file transfer operation where a failure occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum S3TransferStage {
+    Presign,
+    Upload,
+    Download,
+    Complete,
+    List,
+    Delete,
+    Rename,
+}
+
+impl fmt::Display for S3TransferStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Presign => "presign",
+            Self::Upload => "upload",
+            Self::Download => "download",
+            Self::Complete => "complete",
+            Self::List => "list",
+            Self::Delete => "delete",
+            Self::Rename => "rename",
+        };
+        f.write_str(label)
+    }
+}
+
+/// The connected server does not advertise `"s3"` in `virtualserver_capability_extensions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct S3UnsupportedError {
+    pub family: crate::server_info::ServerFamily,
+    pub version: String,
+    pub extensions: Vec<String>,
+}
+
+impl S3UnsupportedError {
+    pub fn new(
+        family: crate::server_info::ServerFamily,
+        version: impl Into<String>,
+        extensions: Vec<String>,
+    ) -> Self {
+        Self {
+            family,
+            version: version.into(),
+            extensions,
+        }
+    }
+}
+
+impl fmt::Display for S3UnsupportedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let server = match self.family {
+            crate::server_info::ServerFamily::Ts3 => "ts3",
+            crate::server_info::ServerFamily::Ts6 => "ts6",
+            crate::server_info::ServerFamily::Unknown => "an unknown server",
+        };
+        let named = if self.extensions.is_empty() {
+            "none".to_string()
+        } else {
+            self.extensions.join(", ")
+        };
+        if self.version.is_empty() {
+            write!(
+                f,
+                "S3 file transfer needs a server that names s3 among its extensions; this is {server}, which names {named}"
+            )
+        } else {
+            write!(
+                f,
+                "S3 file transfer needs a server that names s3 among its extensions; this is {server} ({}), which names {named}",
+                self.version
+            )
+        }
+    }
+}
+
+impl std::error::Error for S3UnsupportedError {}
+
+/// An S3 file transfer failed on the storage HTTP request or server confirmation.
+///
+/// The error message and summary never expose the presigned URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct S3TransferError {
+    pub message: String,
+    pub stage: S3TransferStage,
+    pub status: Option<u16>,
+    pub code: Option<String>,
+    pub body_summary: Option<String>,
+}
+
+impl S3TransferError {
+    pub fn new(
+        stage: S3TransferStage,
+        message: impl Into<String>,
+        status: Option<u16>,
+        code: Option<String>,
+        body_summary: Option<String>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            stage,
+            status,
+            code,
+            body_summary,
+        }
+    }
+}
+
+impl fmt::Display for S3TransferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for S3TransferError {}
+
 #[derive(Debug, Clone)]
 pub struct CryptoInitError(pub String);
 
@@ -431,6 +637,12 @@ pub enum Error {
     FileTransferTimeout,
 
     #[error("{0}")]
+    S3Unsupported(S3UnsupportedError),
+
+    #[error("{0}")]
+    S3Transfer(S3TransferError),
+
+    #[error("{0}")]
     CryptoInit(String),
 
     #[error("{0}")]
@@ -538,6 +750,18 @@ impl From<FileTransferError> for Error {
 impl From<FileTransferTimeoutError> for Error {
     fn from(_: FileTransferTimeoutError) -> Self {
         Error::FileTransferTimeout
+    }
+}
+
+impl From<S3UnsupportedError> for Error {
+    fn from(e: S3UnsupportedError) -> Self {
+        Error::S3Unsupported(e)
+    }
+}
+
+impl From<S3TransferError> for Error {
+    fn from(e: S3TransferError) -> Self {
+        Error::S3Transfer(e)
     }
 }
 
@@ -801,5 +1025,105 @@ mod tests {
         let stalled: Error = ConnectionStalledError.into();
         assert!(matches!(stalled, Error::ConnectionStalled));
         assert_eq!(stalled.to_string(), ConnectionStalledError.to_string());
+    }
+
+    #[test]
+    fn batch_2_error_codes_roundtrip_hex_and_wire_ids() {
+        let cases = [
+            (ErrorCode::ClientNicknameInUse, 0x0201, "513"),
+            (ErrorCode::ClientInvalidType, 0x0204, "516"),
+            (ErrorCode::ChannelInvalidID, 0x0300, "768"),
+            (ErrorCode::ChannelAlreadyIn, 0x0302, "770"),
+            (ErrorCode::ChannelNameInUse, 0x0303, "771"),
+            (ErrorCode::ChannelNotEmpty, 0x0304, "772"),
+            (ErrorCode::ChannelCanNotDeleteDefault, 0x0305, "773"),
+            (ErrorCode::ChannelMaxClientsReached, 0x0309, "777"),
+            (ErrorCode::ChannelMaxFamilyReached, 0x030a, "778"),
+            (ErrorCode::ChannelInvalidOrder, 0x030b, "779"),
+            (ErrorCode::DatabaseDuplicateEntry, 0x0502, "1282"),
+            (ErrorCode::DatabaseNoModifications, 0x0503, "1283"),
+            (ErrorCode::ParameterInvalid, 0x0602, "1538"),
+            (ErrorCode::ParameterNotFound, 0x0603, "1539"),
+            (ErrorCode::ParameterConvert, 0x0604, "1540"),
+            (ErrorCode::ParameterMissing, 0x0606, "1542"),
+            (ErrorCode::PermissionInvalidGroupID, 0x0a00, "2560"),
+            (ErrorCode::PermissionDuplicateEntry, 0x0a01, "2561"),
+            (ErrorCode::PermissionInvalidPermID, 0x0a02, "2562"),
+            (ErrorCode::PermissionEmptyResult, 0x0a03, "2563"),
+            (ErrorCode::PermissionsGroupNotEmpty, 0x0a07, "2567"),
+            (ErrorCode::PermissionsInsufficientGroupPower, 0x0a09, "2569"),
+            (ErrorCode::PermissionsInsufficientPermissionPower, 0x0a0a, "2570"),
+            (ErrorCode::BanInvalidID, 0x0d00, "3328"),
+            (ErrorCode::RenameFailedBanned, 0x0d02, "3330"),
+        ];
+        for (variant, hex_code, wire_id) in cases {
+            assert_eq!(variant.code(), hex_code);
+            assert_eq!(ErrorCode::from_id(wire_id), Some(variant));
+        }
+    }
+
+    #[test]
+    fn batch_3_file_error_codes_and_s3_errors_format_and_roundtrip() {
+        let file_cases = [
+            (ErrorCode::ChannelNoFileTransferSupported, 0x030c, "780"),
+            (ErrorCode::FileOverwriteExcludesResume, 0x0808, "2056"),
+            (ErrorCode::FileAlreadyInUse, 0x080a, "2058"),
+            (ErrorCode::FileCouldNotOpenConnection, 0x080b, "2059"),
+            (ErrorCode::FileNoSpaceLeftOnDevice, 0x080c, "2060"),
+            (ErrorCode::FileExceedsFileSystemMaximumSize, 0x080d, "2061"),
+            (ErrorCode::FileTransferConnectionTimeout, 0x080e, "2062"),
+            (ErrorCode::FileConnectionLost, 0x080f, "2063"),
+            (ErrorCode::FileExceedsSuppliedSize, 0x0810, "2064"),
+            (ErrorCode::FileTransferComplete, 0x0811, "2065"),
+            (ErrorCode::FileTransferCanceled, 0x0812, "2066"),
+            (ErrorCode::FileTransferInterrupted, 0x0813, "2067"),
+            (ErrorCode::FileTransferReset, 0x0816, "2070"),
+            (ErrorCode::FileTransferLimitReached, 0x0817, "2071"),
+        ];
+        for (variant, hex_code, wire_id) in file_cases {
+            assert_eq!(variant.code(), hex_code);
+            assert_eq!(ErrorCode::from_id(wire_id), Some(variant));
+        }
+
+        let unsupported: Error = S3UnsupportedError::new(
+            crate::server_info::ServerFamily::Ts3,
+            "3.13.8",
+            Vec::new(),
+        )
+        .into();
+        assert!(matches!(unsupported, Error::S3Unsupported(_)));
+        assert_eq!(
+            unsupported.to_string(),
+            "S3 file transfer needs a server that names s3 among its extensions; this is ts3 (3.13.8), which names none"
+        );
+
+        let unknown_unsupported = S3UnsupportedError::new(
+            crate::server_info::ServerFamily::Unknown,
+            "",
+            vec!["FILETIME".to_string()],
+        );
+        assert_eq!(
+            unknown_unsupported.to_string(),
+            "S3 file transfer needs a server that names s3 among its extensions; this is an unknown server, which names FILETIME"
+        );
+
+        let transfer_err: Error = S3TransferError::new(
+            S3TransferStage::Download,
+            "the storage refused the download of /a.txt: HTTP 404 NoSuchKey",
+            Some(404),
+            Some("NoSuchKey".to_string()),
+            Some("<Error><Code>NoSuchKey</Code></Error>".to_string()),
+        )
+        .into();
+        assert!(matches!(
+            transfer_err,
+            Error::S3Transfer(S3TransferError {
+                stage: S3TransferStage::Download,
+                status: Some(404),
+                ..
+            })
+        ));
+        assert_eq!(S3TransferStage::Presign.to_string(), "presign");
+        assert_eq!(S3TransferStage::Complete.to_string(), "complete");
     }
 }

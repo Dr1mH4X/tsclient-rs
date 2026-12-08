@@ -90,7 +90,11 @@ pub struct RoundTrip {
 
 /// Estimated server-to-client packet loss fractions (`0.0..=1.0`) over the
 /// trailing 60-second window.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct PacketLoss {
     pub speech: f64,
     pub keepalive: f64,

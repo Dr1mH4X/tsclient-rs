@@ -105,6 +105,7 @@ impl ConnectContext {
             inner.pending_disconnect_done = None;
             inner.crypt = new_crypt;
             inner.capabilities = unknown_server_capabilities();
+            inner.connected_host = None;
             inner.cmd_track.reset(Error::NotConnected);
             inner.cmd_track.set_own_client_id(0);
             inner.ft_track.reset();
@@ -195,16 +196,25 @@ impl ConnectContext {
 
         let deadline = attempt_timeout.map(|d| tokio::time::Instant::now() + d);
 
-        let open_result: Result<Arc<tokio::net::UdpSocket>, Error> = async {
+        let open_result: Result<(String, Arc<tokio::net::UdpSocket>), Error> = async {
             let target_addr = resolve_addr_impl(&addr, &*self.resolver).await;
             self.logger
                 .info(&format!("connecting to server: {target_addr}"), &[]);
-            PacketHandler::bind_socket(&target_addr).await
+            let socket = PacketHandler::bind_socket(&target_addr).await?;
+            let host = socket
+                .peer_addr()
+                .map(|peer| peer.ip().to_string())
+                .unwrap_or_else(|_| {
+                    crate::helpers::split_host_port(&target_addr, "9987")
+                        .0
+                        .to_string()
+                });
+            Ok((host, socket))
         }
         .await;
 
-        let socket = match open_result {
-            Ok(socket) => socket,
+        let (connected_host, socket) = match open_result {
+            Ok(pair) => pair,
             Err(err) => {
                 attempt_guard.disarm();
                 {
@@ -216,6 +226,7 @@ impl ConnectContext {
                 return Err(err);
             }
         };
+        self.inner.lock().unwrap().connected_host = Some(connected_host);
 
         if cancel_rx.as_ref().is_some_and(|c| *c.borrow())
             || (is_reconnect && self.inner.lock().unwrap().stopped)

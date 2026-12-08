@@ -64,20 +64,67 @@ pub struct Command {
     pub params: HashMap<String, String>,
 }
 
+fn format_param(k: &str, v: &str) -> String {
+    // Bare switch flags (e.g. `-uid`, `-names`, `-continueonerror`) carry no `=`.
+    if k.starts_with('-') && v.is_empty() {
+        escape(k).0
+    } else {
+        format!("{}={}", escape(k).0, escape(v).0)
+    }
+}
+
+#[cfg(test)]
 pub fn build_command(cmd: &str, params: HashMap<String, String>) -> String {
     let mut parts: Vec<String> = vec![escape(cmd).0];
     for (k, v) in params {
-        parts.push(format!("{}={}", k, escape(&v).0));
+        parts.push(format_param(&k, &v));
     }
     parts.join(" ")
 }
 
 pub fn build_command_ordered(cmd: &str, params: &[(&str, &str)]) -> String {
     let mut parts: Vec<String> = vec![escape(cmd).0];
-    for (k, v) in params {
-        parts.push(format!("{}={}", k, escape(v).0));
+    for &(k, v) in params {
+        parts.push(format_param(k, v));
     }
     parts.join(" ")
+}
+
+pub(crate) fn build_command_owned(cmd: &str, params: &[(String, String)]) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(1 + params.len());
+    parts.push(escape(cmd).0);
+    for (k, v) in params {
+        parts.push(format_param(k, v));
+    }
+    parts.join(" ")
+}
+
+/// Build a multi-row `|`-separated batch command (aligned with `teamspeak-js` `encodeRequest`).
+///
+/// `common` parameters (including switches such as `-continueonerror`) are placed in the first
+/// row before `rows[0]`, and subsequent entries in `rows` are appended with `|`.
+/// Returns `None` when `rows` is empty so callers never send a malformed empty batch.
+pub(crate) fn build_command_rows(
+    cmd: &str,
+    common: &[(String, String)],
+    rows: &[Vec<(String, String)>],
+) -> Option<String> {
+    let (first, rest) = rows.split_first()?;
+    let mut first_parts: Vec<String> = Vec::with_capacity(1 + common.len() + first.len());
+    first_parts.push(escape(cmd).0);
+    for (k, v) in common {
+        first_parts.push(format_param(k, v));
+    }
+    for (k, v) in first {
+        first_parts.push(format_param(k, v));
+    }
+    let mut out = first_parts.join(" ");
+    for row in rest {
+        out.push('|');
+        let row_parts: Vec<String> = row.iter().map(|(k, v)| format_param(k, v)).collect();
+        out.push_str(&row_parts.join(" "));
+    }
+    Some(out)
 }
 
 pub fn parse_command(s: &str) -> Option<Command> {
@@ -158,5 +205,41 @@ mod tests {
     #[test]
     fn test_parse_command_empty() {
         assert!(parse_command("").is_none());
+    }
+
+    #[test]
+    fn test_bare_flags_and_multi_row_batch_encoder() {
+        assert_eq!(
+            build_command_ordered("clientlist", &[("-uid", ""), ("-away", "")]),
+            "clientlist -uid -away"
+        );
+        assert_eq!(
+            build_command_rows("clientmove", &[("cid".into(), "3".into())], &[]),
+            None
+        );
+        assert_eq!(
+            build_command_rows(
+                "clientmove",
+                &[
+                    ("-continueonerror".into(), String::new()),
+                    ("cid".into(), "3".into()),
+                ],
+                &[
+                    vec![("clid".into(), "5".into())],
+                    vec![("clid".into(), "6".into())],
+                ],
+            )
+            .as_deref(),
+            Some("clientmove -continueonerror cid=3 clid=5|clid=6")
+        );
+        assert_eq!(
+            build_command_rows(
+                "clientmute",
+                &[],
+                &[vec![("clid".into(), "9".into())]],
+            )
+            .as_deref(),
+            Some("clientmute clid=9")
+        );
     }
 }

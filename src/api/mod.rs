@@ -1,8 +1,16 @@
 //! High-level API — organized by domain, mirroring `teamspeak-js/src/core/api/`.
 
+mod avatars;
 mod channels;
 mod clients;
 mod files;
+mod groups;
+mod icons;
+mod moderation;
+#[cfg(feature = "s3")]
+mod s3;
+#[cfg(feature = "s3")]
+mod s3_avatars;
 mod server;
 
 use crate::Client;
@@ -10,20 +18,59 @@ use crate::Error;
 use crate::command::build_command_ordered;
 use crate::types::PluginCommandTarget;
 
+pub use avatars::{
+    AvatarTransferOptions, avatar_file_name, delete_avatar, download_avatar, remove_avatar,
+    upload_avatar,
+};
 pub use channels::{
-    get_channel_description, get_channel_info, list_channels, subscribe_all_channels,
-    subscribe_channel, unsubscribe_all_channels, unsubscribe_channel,
+    create_channel, delete_channel, edit_channel, find_channels, get_channel_description,
+    get_channel_info, list_channels, move_channel, subscribe_all_channels, subscribe_channel,
+    unsubscribe_all_channels, unsubscribe_channel, verify_channel_password,
 };
 pub use clients::{
-    ban_client, client_kick, client_move, client_update, find_clients, get_client_ids,
-    get_client_info, get_client_uid_info_by_id, list_clients, poke,
+    client_kick, client_move, client_update, close_private_chat, edit_client, find_clients,
+    get_client_connection_info, get_client_dbid_by_uid, get_client_ids, get_client_info,
+    get_client_name_by_dbid, get_client_name_by_uid, get_client_uid_by_id,
+    get_client_uid_info_by_id, kick_clients, list_clients, move_clients, mute_clients, poke,
+    send_channel_message, send_chat_composing, send_private_message, send_server_message,
+    unmute_clients, update_client, update_client_raw,
 };
 pub use files::{
-    avatar_file_name, delete_avatar, download_avatar, download_icon, file_transfer_delete_file,
-    icon_file_name, upload_avatar,
+    DEFAULT_FILE_TREE_MAX_DEPTH, DownloadFileOptions, UploadFileOptions, create_directory,
+    delete_file, download_file, download_file_to_writer, file_transfer_delete_file, get_file_info,
+    get_file_infos, init_file_download, init_file_upload, list_active_transfers, list_files,
+    list_files_recursive, rename_file, stop_file_transfer, upload_file, upload_file_stream,
+};
+pub use groups::{
+    add_client_to_server_group, add_clients_to_server_group, copy_channel_group, copy_server_group,
+    create_channel_group, create_server_group, delete_channel_group, delete_server_group,
+    get_server_groups_by_client, list_channel_group_clients, list_channel_groups,
+    list_server_group_clients, list_server_groups, remove_client_from_server_group,
+    remove_clients_from_server_group, rename_channel_group, rename_server_group,
+    set_client_channel_group,
+};
+pub use icons::{
+    download_icon, icon_file_name, icon_id_of, remove_icon, set_channel_group_icon,
+    set_channel_icon, set_client_icon, set_server_group_icon, set_server_icon, upload_icon,
+};
+pub use moderation::{
+    add_ban, ban_client, ban_clients, delete_all_bans, delete_ban, find_bans, list_bans,
+};
+#[cfg(feature = "s3")]
+pub use s3::{
+    DownloadS3FileOptions, S3DownloadDataOptions, S3TransferOptions, UploadS3FileOptions,
+    complete_s3_file_upload, delete_s3_file, download_s3_file, download_s3_file_data,
+    download_s3_file_to_writer, init_s3_file_download, init_s3_file_upload, list_s3_files,
+    rename_s3_file, rename_s3_files, upload_s3_file, upload_s3_file_data,
+};
+#[cfg(feature = "s3")]
+pub use s3_avatars::{
+    S3AvatarOptions, download_s3_avatar, download_s3_icon, remove_s3_avatar, remove_s3_icon,
+    upload_s3_avatar, upload_s3_icon,
 };
 pub use server::{
-    get_server_info, get_server_variables, list_channel_groups, list_server_groups,
+    edit_server, get_server_connection_info, get_server_info, get_server_variables,
+    verify_server_password,
 };
 
 /// Default timeout (ms) for commands that modify server state.
@@ -79,7 +126,7 @@ pub async fn send_plugin_command(
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
-fn validate_command_ident(ident: &str, field_name: &str) -> Result<(), Error> {
+pub(crate) fn validate_command_ident(ident: &str, field_name: &str) -> Result<(), Error> {
     if ident.is_empty() {
         return Err(Error::Teamspeak(format!("{field_name} cannot be empty")));
     }

@@ -1,306 +1,958 @@
-//! File transfer, icon, and avatar APIs.
+//! Channel file browser, transfer control commands, and one-stop TCP upload/download APIs
+//! — mirrors `teamspeak-js/src/core/api/files.ts` and `teamspeak-js/src/client/api/files.ts`.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use md5::{Digest, Md5};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use crate::Client;
 use crate::Error;
-use crate::command::build_command_ordered;
+use crate::ErrorCode;
+use crate::command::{build_command_ordered, build_command_rows};
+use crate::helpers::{hash_password, parse_f64, parse_i10, parse_u16, parse_u64};
+use crate::transfer::{
+    DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES, FileTransferOptions, as_ts_path,
+    build_ft_delete_file_with_password, bytes_to_move, download_file_data_internal,
+    resolve_transfer_host, upload_file_data_internal,
+};
+use crate::types::{
+    ActiveTransfer, FileDownloadInfo, FileDownloadOptions, FileEntry, FileOptions,
+    FileRenameOptions, FileTransferStopOptions, FileTreeEntry, FileTreeOptions, FileUploadInfo,
+    FileUploadOptions,
+};
 
-use super::clients::client_update;
 use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS};
 
-/// Delete files on the server.
+/// Default recursion depth for [`list_files_recursive`].
+pub const DEFAULT_FILE_TREE_MAX_DEPTH: usize = 16;
+
+/// Window during which a dial failure still has a server-side pending slot safe to `ftstop`.
+pub(crate) const DIAL_CLEANUP_WINDOW: Duration = Duration::from_secs(5);
+
+/// Options for high-level one-stop [`upload_file`] / [`upload_file_stream`].
+#[derive(Debug, Clone, Default)]
+pub struct UploadFileOptions {
+    /// Optional explicit file transfer host; defaults to server-reported `ip` or `client.host()`.
+    pub host: Option<String>,
+    /// Channel password in cleartext (hashed via `hash_password` as `cpw`).
+    pub password: Option<String>,
+    /// Replace an existing file (`overwrite=1`); defaults to `false`.
+    pub overwrite: bool,
+    /// Resume an interrupted upload (`resume=1`); defaults to `false`. Mutually exclusive with `overwrite`.
+    pub resume: bool,
+    /// Optional command timeout override in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Underlying TCP transfer options (idle timeout, abort signal, progress callback, custom connector).
+    pub transfer: FileTransferOptions,
+}
+
+/// Options for high-level one-stop [`download_file`] / [`download_file_to_writer`].
+#[derive(Debug, Clone, Default)]
+pub struct DownloadFileOptions {
+    /// Optional explicit file transfer host; defaults to server-reported `ip` or `client.host()`.
+    pub host: Option<String>,
+    /// Channel password in cleartext (hashed via `hash_password` as `cpw`).
+    pub password: Option<String>,
+    /// Byte offset to start reading from (`seekpos`); defaults to `0`.
+    pub seek_position: u64,
+    /// Maximum bytes allowed in memory for [`download_file`] (defaults to 256 MiB).
+    /// Ignored by [`download_file_to_writer`].
+    pub max_size: Option<usize>,
+    /// Optional command timeout override in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Underlying TCP transfer options (idle timeout, abort signal, progress callback, custom connector).
+    pub transfer: FileTransferOptions,
+}
+
+// ---- Timestamp & row parsers ------------------------------------------------
+
+const MAX_UNIX_SECONDS: u128 = 100_000_000_000;
+const MAX_UNIX_MILLIS: u128 = 100_000_000_000_000;
+const MAX_UNIX_MICROS: u128 = 100_000_000_000_000_000;
+
+/// Normalize a TeamSpeak file timestamp (`datetime`) into Unix epoch milliseconds.
+///
+/// TS3 sends Unix seconds, TS6 `ftgetfilelist` sends milliseconds, and TS6 `ftgetfileinfo`
+/// sends nanoseconds. `0`, negative, absent, or invalid values return `None`.
+pub(crate) fn parse_file_timestamp_ms(raw: Option<&str>) -> Option<u64> {
+    let text = raw?.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = text.parse::<u128>().ok()?;
+    if val == 0 {
+        return None;
+    }
+    let ms = if val < MAX_UNIX_SECONDS {
+        val * 1_000
+    } else if val < MAX_UNIX_MILLIS {
+        val
+    } else if val < MAX_UNIX_MICROS {
+        val / 1_000
+    } else {
+        val / 1_000_000
+    };
+    u64::try_from(ms).ok()
+}
+
+pub(crate) fn parse_file_entry(row: &HashMap<String, String>) -> FileEntry {
+    FileEntry {
+        name: row.get("name").cloned().unwrap_or_default(),
+        size: parse_u64(row.get("size").map(String::as_str).unwrap_or("")),
+        modified_at_ms: parse_file_timestamp_ms(row.get("datetime").map(String::as_str)),
+        is_directory: row.get("type").map(String::as_str) == Some("0"),
+    }
+}
+
+fn parse_active_transfer(row: &HashMap<String, String>) -> ActiveTransfer {
+    let get = |k: &str| row.get(k).map(String::as_str).unwrap_or("");
+    let runtime_secs = parse_f64(get("runtime"));
+    let runtime_ms = if runtime_secs > 0.0 {
+        (runtime_secs * 1000.0).round() as u64
+    } else {
+        0
+    };
+    ActiveTransfer {
+        client_id: parse_u16(get("clid")),
+        path: get("path").to_string(),
+        name: get("name").to_string(),
+        size: parse_u64(get("size")),
+        size_done: parse_u64(get("sizedone")),
+        client_file_transfer_id: parse_u16(get("clientftfid")),
+        server_file_transfer_id: parse_u16(get("serverftfid")),
+        sender: get("sender").to_string(),
+        status: parse_i10(get("status")),
+        current_speed: parse_f64(get("current_speed")),
+        average_speed: parse_f64(get("average_speed")),
+        runtime_ms,
+    }
+}
+
+fn without_trailing_slashes(path: &str) -> &str {
+    path.trim_end_matches('/')
+}
+
+// ---- Wire command builders (tested directly) --------------------------------
+
+pub(crate) fn build_ft_get_file_list(channel_id: u64, path: &str, password: &str) -> String {
+    let cid = channel_id.to_string();
+    let target_path = as_ts_path(path);
+    let cpw = hash_password(password);
+    build_command_ordered(
+        "ftgetfilelist",
+        &[
+            ("cid", cid.as_str()),
+            ("path", target_path.as_str()),
+            ("cpw", cpw.as_str()),
+        ],
+    )
+}
+
+pub(crate) fn build_ft_get_file_info(channel_id: u64, path: &str, password: &str) -> String {
+    let cid = channel_id.to_string();
+    let target_path = as_ts_path(path);
+    let cpw = hash_password(password);
+    build_command_ordered(
+        "ftgetfileinfo",
+        &[
+            ("cid", cid.as_str()),
+            ("name", target_path.as_str()),
+            ("cpw", cpw.as_str()),
+        ],
+    )
+}
+
+pub(crate) fn build_ft_get_file_infos(
+    channel_id: u64,
+    paths: &[String],
+    password: &str,
+) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let common = vec![
+        ("cid".to_string(), channel_id.to_string()),
+        ("cpw".to_string(), hash_password(password)),
+    ];
+    let rows: Vec<Vec<(String, String)>> = paths
+        .iter()
+        .map(|p| vec![("name".to_string(), as_ts_path(p))])
+        .collect();
+    build_command_rows("ftgetfileinfo", &common, &rows)
+}
+
+pub(crate) fn build_ft_create_dir(channel_id: u64, dirname: &str, password: &str) -> String {
+    let cid = channel_id.to_string();
+    let target = as_ts_path(dirname);
+    let cpw = hash_password(password);
+    build_command_ordered(
+        "ftcreatedir",
+        &[
+            ("cid", cid.as_str()),
+            ("dirname", target.as_str()),
+            ("cpw", cpw.as_str()),
+        ],
+    )
+}
+
+pub(crate) fn build_ft_rename_file(
+    channel_id: u64,
+    old_name: &str,
+    new_name: &str,
+    options: &FileRenameOptions,
+) -> String {
+    let cid = channel_id.to_string();
+    let old = as_ts_path(old_name);
+    let new = as_ts_path(new_name);
+    let cpw = hash_password(options.password.as_deref().unwrap_or(""));
+    let mut params: Vec<(&str, String)> = vec![
+        ("cid", cid),
+        ("oldname", old),
+        ("newname", new),
+        ("cpw", cpw),
+    ];
+    if let Some(tcid) = options.target_channel_id
+        && tcid != 0
+    {
+        params.push(("tcid", tcid.to_string()));
+        params.push((
+            "tcpw",
+            hash_password(options.target_channel_password.as_deref().unwrap_or("")),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    build_command_ordered("ftrenamefile", &refs)
+}
+
+pub(crate) fn build_ft_stop(server_file_transfer_id: i32, remove_partial_file: bool) -> String {
+    let id = server_file_transfer_id.to_string();
+    let delete = if remove_partial_file { "1" } else { "0" };
+    build_command_ordered("ftstop", &[("serverftfid", id.as_str()), ("delete", delete)])
+}
+
+// ---- Directory & transfer control APIs --------------------------------------
+
+/// List files and subdirectories inside `path` of a channel's file area (`ftgetfilelist`).
+///
+/// Server error `1281` (`DatabaseEmptyResult`) is converted to `Ok(vec![])`.
+pub async fn list_files(
+    client: &Client,
+    channel_id: u64,
+    path: &str,
+    options: &FileOptions,
+) -> Result<Vec<FileEntry>, Error> {
+    let cmd = build_ft_get_file_list(
+        channel_id,
+        path,
+        options.password.as_deref().unwrap_or(""),
+    );
+    let timeout = options.timeout_ms.unwrap_or(QUERY_TIMEOUT_MS);
+    match client.exec_command_with_response(&cmd, timeout).await {
+        Ok(rows) => Ok(rows.iter().map(parse_file_entry).collect()),
+        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Recursively list every file and subdirectory under `path` (`list_files` depth-first).
+///
+/// `options.max_depth` defaults to [`DEFAULT_FILE_TREE_MAX_DEPTH`] (`16`); `0` is rejected.
+/// A directory at the depth bound is included in the result without descending into it.
+pub async fn list_files_recursive(
+    client: &Client,
+    channel_id: u64,
+    path: &str,
+    options: &FileTreeOptions,
+) -> Result<Vec<FileTreeEntry>, Error> {
+    let max_depth = options.max_depth.unwrap_or(DEFAULT_FILE_TREE_MAX_DEPTH);
+    if max_depth == 0 {
+        return Err(Error::Teamspeak(
+            "max_depth must be a positive integer (>= 1)".into(),
+        ));
+    }
+    let list_opts = FileOptions {
+        password: options.password.clone(),
+        timeout_ms: options.timeout_ms,
+    };
+    let mut found = Vec::new();
+    walk_directory(
+        client,
+        channel_id,
+        as_ts_path(path),
+        1,
+        max_depth,
+        &list_opts,
+        &mut found,
+    )
+    .await?;
+    Ok(found)
+}
+
+fn walk_directory<'a>(
+    client: &'a Client,
+    channel_id: u64,
+    directory: String,
+    depth: usize,
+    max_depth: usize,
+    options: &'a FileOptions,
+    found: &'a mut Vec<FileTreeEntry>,
+) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+    Box::pin(async move {
+        let entries = list_files(client, channel_id, &directory, options).await?;
+        let prefix = without_trailing_slashes(&directory);
+        for entry in entries {
+            let entry_path = format!("{prefix}/{}", entry.name);
+            let is_dir = entry.is_directory;
+            found.push(FileTreeEntry {
+                name: entry.name,
+                path: entry_path.clone(),
+                size: entry.size,
+                modified_at_ms: entry.modified_at_ms,
+                is_directory: is_dir,
+            });
+            if is_dir && depth < max_depth {
+                walk_directory(
+                    client,
+                    channel_id,
+                    entry_path,
+                    depth + 1,
+                    max_depth,
+                    options,
+                    found,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Query size and modification timestamp of a single file (`ftgetfileinfo`).
+pub async fn get_file_info(
+    client: &Client,
+    channel_id: u64,
+    path: &str,
+    options: &FileOptions,
+) -> Result<FileEntry, Error> {
+    let target_path = as_ts_path(path);
+    let cmd = build_ft_get_file_info(
+        channel_id,
+        &target_path,
+        options.password.as_deref().unwrap_or(""),
+    );
+    let timeout = options.timeout_ms.unwrap_or(QUERY_TIMEOUT_MS);
+    let rows = client.exec_command_with_response(&cmd, timeout).await?;
+    let row = rows
+        .iter()
+        .find(|r| r.get("name").is_some_and(|n| n == &target_path))
+        .or_else(|| rows.first())
+        .ok_or_else(|| Error::Teamspeak("ftgetfileinfo returned no data".into()))?;
+    Ok(parse_file_entry(row))
+}
+
+/// Query file metadata for multiple paths in one `|`-batched `ftgetfileinfo` command.
+///
+/// Empty `paths` returns `Ok(vec![])` without sending a command.
+pub async fn get_file_infos(
+    client: &Client,
+    channel_id: u64,
+    paths: &[String],
+    options: &FileOptions,
+) -> Result<Vec<FileEntry>, Error> {
+    let Some(cmd) = build_ft_get_file_infos(
+        channel_id,
+        paths,
+        options.password.as_deref().unwrap_or(""),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let timeout = options.timeout_ms.unwrap_or(QUERY_TIMEOUT_MS);
+    let rows = client.exec_command_with_response(&cmd, timeout).await?;
+    Ok(rows.iter().map(parse_file_entry).collect())
+}
+
+/// Create a directory inside a channel's file area (`ftcreatedir`).
+pub async fn create_directory(
+    client: &Client,
+    channel_id: u64,
+    dirname: &str,
+    options: &FileOptions,
+) -> Result<(), Error> {
+    let cmd = build_ft_create_dir(
+        channel_id,
+        dirname,
+        options.password.as_deref().unwrap_or(""),
+    );
+    let timeout = options.timeout_ms.unwrap_or(CMD_TIMEOUT_MS);
+    client.exec_command(&cmd, timeout).await
+}
+
+/// Rename a file within a channel or move it into another channel (`ftrenamefile`).
+pub async fn rename_file(
+    client: &Client,
+    channel_id: u64,
+    old_name: &str,
+    new_name: &str,
+    options: &FileRenameOptions,
+) -> Result<(), Error> {
+    let cmd = build_ft_rename_file(channel_id, old_name, new_name, options);
+    let timeout = options.timeout_ms.unwrap_or(CMD_TIMEOUT_MS);
+    client.exec_command(&cmd, timeout).await
+}
+
+/// Delete one or more files in a channel's file area (`ftdeletefile`).
+///
+/// Multiple paths are encoded in a single `|`-batched command; empty `paths` is a no-op.
+pub async fn delete_file(
+    client: &Client,
+    channel_id: u64,
+    paths: &[String],
+    options: &FileOptions,
+) -> Result<(), Error> {
+    let Some(cmd) = build_ft_delete_file_with_password(
+        channel_id,
+        paths,
+        options.password.as_deref().unwrap_or(""),
+    ) else {
+        return Ok(());
+    };
+    let timeout = options.timeout_ms.unwrap_or(CMD_TIMEOUT_MS);
+    client.exec_command(&cmd, timeout).await
+}
+
+/// Legacy compatibility helper for [`delete_file`] with default (empty password) options.
 pub async fn file_transfer_delete_file(
     client: &Client,
     channel_id: u64,
     paths: &[String],
 ) -> Result<(), Error> {
-    let Some(cmd) = crate::transfer::build_ft_delete_file(channel_id, paths) else {
-        return Ok(());
-    };
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+    delete_file(client, channel_id, paths, &FileOptions::default()).await
 }
 
-async fn download_channel_zero_file(
+/// Stop an active or negotiated file transfer on the server (`ftstop`).
+pub async fn stop_file_transfer(
     client: &Client,
-    host: &str,
-    file_name: &str,
-    kind: &str,
-    max_bytes: usize,
-) -> Result<Vec<u8>, Error> {
-    let info = client.file_transfer_init_download(0, file_name, "").await?;
-    if info.size == 0 || info.size > max_bytes as u64 {
-        return Err(Error::FileTransfer(format!(
-            "invalid {kind} size {} (limit {max_bytes})",
-            info.size
-        )));
-    }
-    let mut data = Vec::new();
-    crate::transfer::download_file_data(host, &info, &mut data).await?;
-    Ok(data)
+    server_file_transfer_id: i32,
+    options: &FileTransferStopOptions,
+) -> Result<(), Error> {
+    let cmd = build_ft_stop(server_file_transfer_id, options.remove_partial_file);
+    let timeout = options.timeout_ms.unwrap_or(CMD_TIMEOUT_MS);
+    client.exec_command(&cmd, timeout).await
 }
 
-/// 图标文件位于频道 0，文件名使用无符号 CRC-32 十进制值。
-pub fn icon_file_name(icon_id: u32) -> String {
-    format!("/icon_{icon_id}")
-}
-
-/// 下载图标；调用者提供目标主机和允许的最大字节数。
-pub async fn download_icon(
-    client: &Client,
-    host: &str,
-    icon_id: u32,
-    max_bytes: usize,
-) -> Result<Vec<u8>, Error> {
-    if icon_id == 0 {
-        return Err(Error::FileTransfer("icon ID must be non-zero".into()));
-    }
-    download_channel_zero_file(client, host, &icon_file_name(icon_id), "icon", max_bytes).await
-}
-
-/// 头像文件位于频道 0，文件名根据客户端 UID 解码字节映射为 `/avatar_<a-p>`。
+/// List currently active file transfers on the server (`ftlist`).
 ///
-/// 支持 base64 解码后为 20 字节（TS3）或 32 字节（TS6）的 UID。
-pub fn avatar_file_name(uid: &str) -> Result<String, Error> {
-    if uid.is_empty() {
-        return Err(Error::FileTransfer("invalid base64 UID".into()));
+/// Server error `1281` (`DatabaseEmptyResult`) is converted to `Ok(vec![])`.
+pub async fn list_active_transfers(client: &Client) -> Result<Vec<ActiveTransfer>, Error> {
+    match client
+        .exec_command_with_response("ftlist", QUERY_TIMEOUT_MS)
+        .await
+    {
+        Ok(rows) => Ok(rows.iter().map(parse_active_transfer).collect()),
+        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => Ok(Vec::new()),
+        Err(err) => Err(err),
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(uid)
-        .map_err(|_| Error::FileTransfer("invalid base64 UID".into()))?;
-    if bytes.len() != 20 && bytes.len() != 32 {
-        return Err(Error::FileTransfer(format!(
-            "invalid avatar UID decoded length {} (expected 20 or 32 bytes)",
-            bytes.len()
-        )));
-    }
-    let mut name = String::with_capacity("/avatar_".len() + bytes.len() * 2);
-    name.push_str("/avatar_");
-    for byte in bytes {
-        name.push((b'a' + (byte >> 4)) as char);
-        name.push((b'a' + (byte & 0x0f)) as char);
-    }
-    Ok(name)
 }
 
-/// 下载头像；调用者提供目标主机、客户端 UID 和允许的最大字节数。
-pub async fn download_avatar(
-    client: &Client,
-    host: &str,
-    uid: &str,
-    max_bytes: usize,
-) -> Result<Vec<u8>, Error> {
-    let file_name = avatar_file_name(uid)?;
-    download_channel_zero_file(client, host, &file_name, "avatar", max_bytes).await
-}
-
-fn md5_hex(data: &[u8]) -> String {
-    let mut hasher = Md5::new();
-    hasher.update(data);
-    format!("{:x}", hasher.finalize())
-}
-
-fn stored_file_size(rows: &[HashMap<String, String>], path: &str) -> Option<u64> {
-    rows.iter()
-        .find(|row| row.get("name").is_some_and(|name| name == path))
-        .or_else(|| rows.first())
-        .and_then(|row| row.get("size"))
-        .and_then(|size| size.parse::<u64>().ok())
-}
-
-/// Internal `ftgetfileinfo` wrapper: read the stored size of one path.
-pub(crate) async fn get_file_info(
+/// Negotiate a TCP file upload (`ftinitupload`) with overwrite and resume options.
+pub async fn init_file_upload(
     client: &Client,
     channel_id: u64,
     path: &str,
-) -> Result<Option<u64>, Error> {
-    let cid = channel_id.to_string();
-    let cmd = build_command_ordered(
-        "ftgetfileinfo",
-        &[("cid", cid.as_str()), ("cpw", ""), ("name", path)],
-    );
-    let rows = client
-        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
-        .await?;
-    Ok(stored_file_size(&rows, path))
+    size: u64,
+    options: &FileUploadOptions,
+) -> Result<FileUploadInfo, Error> {
+    client
+        .file_transfer_init_upload_with_options(channel_id, path, size, options)
+        .await
 }
 
-/// Internal verification built on [`get_file_info`].
+/// Negotiate a TCP file download (`ftinitdownload`) with optional `seek_position` resume offset.
+pub async fn init_file_download(
+    client: &Client,
+    channel_id: u64,
+    path: &str,
+    options: &FileDownloadOptions,
+) -> Result<FileDownloadInfo, Error> {
+    client
+        .file_transfer_init_download_with_options(channel_id, path, options)
+        .await
+}
+
+// ---- Shared verification & cleanup helpers ----------------------------------
+
+pub(crate) async fn best_effort_stop_transfer(
+    client: &Client,
+    server_file_transfer_id: i32,
+    remove_partial_file: bool,
+) {
+    let _ = tokio::time::timeout(
+        DIAL_CLEANUP_WINDOW,
+        stop_file_transfer(
+            client,
+            server_file_transfer_id,
+            &FileTransferStopOptions {
+                remove_partial_file,
+                timeout_ms: Some(DIAL_CLEANUP_WINDOW.as_millis() as u64),
+            },
+        ),
+    )
+    .await;
+}
+
+/// Verify via `ftgetfileinfo` that the server stored exactly `expected_size` bytes at `path`.
+///
+/// Tolerates `2568` (`PermissionsClientInsufficient`) when the caller lacks browse power.
 pub(crate) async fn verify_stored_file(
     client: &Client,
     channel_id: u64,
     path: &str,
     expected_size: u64,
+    password: Option<&str>,
+    timeout_ms: Option<u64>,
 ) -> Result<(), Error> {
-    let stored = match get_file_info(client, channel_id, path).await {
-        Ok(size) => size,
-        Err(err) if err.is_server_error_code(crate::ErrorCode::PermissionsClientInsufficient) => {
+    let target_path = as_ts_path(path);
+    let cmd = build_ft_get_file_info(channel_id, &target_path, password.unwrap_or(""));
+    let timeout = timeout_ms.unwrap_or(QUERY_TIMEOUT_MS);
+    let rows = match client.exec_command_with_response(&cmd, timeout).await {
+        Ok(rows) => rows,
+        Err(err) if err.is_server_error_code(ErrorCode::PermissionsClientInsufficient) => {
             return Ok(());
         }
         Err(err)
-            if err.is_server_error_code(crate::ErrorCode::FileNotFound)
-                || err.is_server_error_code(crate::ErrorCode::FileIOError)
-                || err.is_server_error_code(crate::ErrorCode::FileInvalidPath)
-                || err.is_server_error_code(crate::ErrorCode::FileNoFilesAvailable) =>
+            if err.is_server_error_code(ErrorCode::FileNotFound)
+                || err.is_server_error_code(ErrorCode::FileIOError)
+                || err.is_server_error_code(ErrorCode::FileInvalidPath)
+                || err.is_server_error_code(ErrorCode::FileNoFilesAvailable) =>
         {
             return Err(Error::FileTransfer(format!(
-                "the server closed the upload but has no file {path}"
+                "the server closed the upload but has no file {target_path}"
             )));
         }
         Err(err) => return Err(err),
     };
+    let stored = rows
+        .iter()
+        .find(|row| row.get("name").is_some_and(|name| name == &target_path))
+        .or_else(|| rows.first())
+        .and_then(|row| row.get("size"))
+        .and_then(|size| size.parse::<u64>().ok());
     match stored {
         Some(size) if size == expected_size => Ok(()),
         Some(size) => Err(Error::FileTransfer(format!(
-            "the server closed the upload but holds {size} of the {expected_size} bytes of {path}"
+            "the server closed the upload but holds {size} of the {expected_size} bytes of {target_path}"
         ))),
         None => Err(Error::FileTransfer(format!(
-            "the server did not report the stored size of {path}"
+            "the server did not report the stored size of {target_path}"
         ))),
     }
 }
 
-/// Internal `ftstop` wrapper: best-effort cleanup of a negotiated transfer.
-pub(crate) async fn stop_file_transfer(
-    client: &Client,
-    server_file_transfer_id: i32,
-) -> Result<(), Error> {
-    let id = server_file_transfer_id.to_string();
-    let cmd = build_command_ordered("ftstop", &[("serverftfid", id.as_str())]);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
-}
+// ---- High-level one-stop upload & download ----------------------------------
 
-fn is_missing_avatar_error(err: &Error) -> bool {
-    err.is_server_error_code(crate::ErrorCode::FileInvalidPath)
-        || err.is_server_error_code(crate::ErrorCode::FileNotFound)
-}
-
-/// 上传并设置本端头像，返回上传字节的小写十六进制 MD5。
-///
-/// 上传名固定为 `/avatar_<md5>`，服务器会把它重命名为 `/avatar_<uid>`；
-/// `uid` 用于在设置 `client_flag_avatar` 前确认服务器确实保存了对应大小的文件。
-pub async fn upload_avatar(
+/// Upload an in-memory byte slice to a channel's file area in one call:
+/// negotiates `ftinitupload` (honoring `overwrite`/`resume`), skips `info.seek_position` bytes
+/// when resuming, streams over TCP with auto-resolved host, verifies stored file size via
+/// `ftgetfileinfo`, and best-effort sends `ftstop` if dialing fails or the transfer is aborted.
+pub async fn upload_file(
     client: &Client,
-    host: &str,
-    uid: &str,
+    channel_id: u64,
+    path: &str,
     data: &[u8],
-) -> Result<String, Error> {
-    if data.is_empty() {
-        return Err(Error::FileTransfer("avatar data must not be empty".into()));
+    options: &UploadFileOptions,
+) -> Result<(), Error> {
+    let size = data.len() as u64;
+    let init_opts = FileUploadOptions {
+        password: options.password.clone(),
+        overwrite: options.overwrite,
+        resume: options.resume,
+        timeout_ms: options.timeout_ms,
+    };
+    let info = init_file_upload(client, channel_id, path, size, &init_opts).await?;
+    let negotiated_at = Instant::now();
+
+    let host = match resolve_transfer_host(client, options.host.as_deref(), info.ip.as_deref()) {
+        Ok(host) => host,
+        Err(err) => {
+            best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+            return Err(err);
+        }
+    };
+
+    let skip = usize::try_from(info.seek_position).map_err(|_| {
+        Error::FileTransfer(format!(
+            "seek position {} exceeds buffer length {}",
+            info.seek_position,
+            data.len()
+        ))
+    });
+    let slice = match skip.and_then(|offset| {
+        data.get(offset..).ok_or_else(|| {
+            Error::FileTransfer(format!(
+                "seek position {} exceeds file size {}",
+                info.seek_position, size
+            ))
+        })
+    }) {
+        Ok(slice) => slice,
+        Err(err) => {
+            best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+            return Err(err);
+        }
+    };
+
+    if let Err(failure) = upload_file_data_internal(&host, &info, slice, &options.transfer).await {
+        if failure.should_stop_on_server() && negotiated_at.elapsed() < DIAL_CLEANUP_WINDOW {
+            best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+        }
+        return Err(failure.into_error());
     }
-    let md5 = md5_hex(data);
-    let upload_name = format!("/avatar_{md5}");
-    let info = client
-        .file_transfer_init_upload(0, &upload_name, "", data.len() as u64, true)
-        .await?;
-    if let Err(error) = crate::transfer::upload_file_data(host, &info, data).await {
-        // 服务器会在约 10 秒后回收没人拨号的传输；在超时内尽力清理。
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            stop_file_transfer(client, info.server_file_transfer_id),
-        )
-        .await;
-        return Err(error);
-    }
-    let stored_name = avatar_file_name(uid)?;
-    verify_stored_file(client, 0, &stored_name, data.len() as u64).await?;
-    client_update(client, &[("client_flag_avatar", &md5)]).await?;
-    Ok(md5)
+
+    verify_stored_file(
+        client,
+        channel_id,
+        path,
+        size,
+        options.password.as_deref(),
+        options.timeout_ms,
+    )
+    .await
 }
 
-/// 删除本端头像；服务器上本来没有头像时返回 `Ok(false)`。
-pub async fn delete_avatar(client: &Client) -> Result<bool, Error> {
-    match file_transfer_delete_file(client, 0, &["/avatar_".to_string()]).await {
-        Ok(()) => Ok(true),
-        Err(err) if is_missing_avatar_error(&err) => Ok(false),
-        Err(err) => Err(err),
+/// Stream a file from an [`AsyncRead`] source with known total `size` into a channel's file area.
+///
+/// When resuming (`options.resume = true`), the first `info.seek_position` bytes are discarded
+/// from `data` before streaming the remainder over TCP.
+pub async fn upload_file_stream<R: AsyncRead + Unpin>(
+    client: &Client,
+    channel_id: u64,
+    path: &str,
+    size: u64,
+    mut data: R,
+    options: &UploadFileOptions,
+) -> Result<(), Error> {
+    let init_opts = FileUploadOptions {
+        password: options.password.clone(),
+        overwrite: options.overwrite,
+        resume: options.resume,
+        timeout_ms: options.timeout_ms,
+    };
+    let info = init_file_upload(client, channel_id, path, size, &init_opts).await?;
+    let negotiated_at = Instant::now();
+
+    let host = match resolve_transfer_host(client, options.host.as_deref(), info.ip.as_deref()) {
+        Ok(host) => host,
+        Err(err) => {
+            best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+            return Err(err);
+        }
+    };
+
+    if info.seek_position > size {
+        best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+        return Err(Error::FileTransfer(format!(
+            "seek position {} exceeds file size {size}",
+            info.seek_position
+        )));
     }
+
+    // Skip already-uploaded prefix bytes when resuming.
+    if info.seek_position > 0 {
+        let mut to_skip = info.seek_position;
+        let mut discard = [0u8; 32 * 1024];
+        while to_skip > 0 {
+            let chunk = (to_skip.min(discard.len() as u64)) as usize;
+            match data.read(&mut discard[..chunk]).await {
+                Ok(0) => {
+                    best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+                    return Err(Error::FileTransfer(format!(
+                        "upload stream ended before resume offset {}",
+                        info.seek_position
+                    )));
+                }
+                Ok(n) => to_skip -= n as u64,
+                Err(e) => {
+                    best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+                    return Err(Error::FileTransfer(format!("read failed while seeking: {e}")));
+                }
+            }
+        }
+    }
+
+    if let Err(failure) = upload_file_data_internal(&host, &info, data, &options.transfer).await {
+        if failure.should_stop_on_server() && negotiated_at.elapsed() < DIAL_CLEANUP_WINDOW {
+            best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+        }
+        return Err(failure.into_error());
+    }
+
+    verify_stored_file(
+        client,
+        channel_id,
+        path,
+        size,
+        options.password.as_deref(),
+        options.timeout_ms,
+    )
+    .await
+}
+
+/// Download a file from a channel's file area into memory in one call.
+///
+/// Honors `options.seek_position` for resuming, auto-fills the transfer host from `client.host()`,
+/// enforces `options.max_size` (default 256 MiB, stopping the server slot before dialing if exceeded),
+/// and best-effort sends `ftstop` on dial failure or abort.
+pub async fn download_file(
+    client: &Client,
+    channel_id: u64,
+    path: &str,
+    options: &DownloadFileOptions,
+) -> Result<Vec<u8>, Error> {
+    let max_size = options.max_size.unwrap_or(DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES);
+    let init_opts = FileDownloadOptions {
+        password: options.password.clone(),
+        seek_position: options.seek_position,
+        timeout_ms: options.timeout_ms,
+    };
+    let info = init_file_download(client, channel_id, path, &init_opts).await?;
+    let negotiated_at = Instant::now();
+
+    let wanted = match bytes_to_move(info.size, info.seek_position) {
+        Ok(w) => w,
+        Err(err) => {
+            best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+            return Err(err);
+        }
+    };
+    if wanted > max_size as u64 {
+        best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+        return Err(Error::FileTransfer(format!(
+            "the download is {wanted} bytes, over the {max_size} bytes max_size allows in memory"
+        )));
+    }
+
+    let host = match resolve_transfer_host(client, options.host.as_deref(), info.ip.as_deref()) {
+        Ok(host) => host,
+        Err(err) => {
+            best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+            return Err(err);
+        }
+    };
+
+    let mut out = Vec::with_capacity(wanted as usize);
+    if let Err(failure) = download_file_data_internal(&host, &info, &mut out, &options.transfer).await
+    {
+        if failure.should_stop_on_server() && negotiated_at.elapsed() < DIAL_CLEANUP_WINDOW {
+            best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+        }
+        return Err(failure.into_error());
+    }
+    Ok(out)
+}
+
+/// Stream a file from a channel's file area directly into an [`AsyncWrite`] destination without
+/// buffering the entire file in memory.
+pub async fn download_file_to_writer<W: AsyncWrite + Unpin>(
+    client: &Client,
+    channel_id: u64,
+    path: &str,
+    dest: W,
+    options: &DownloadFileOptions,
+) -> Result<(), Error> {
+    let init_opts = FileDownloadOptions {
+        password: options.password.clone(),
+        seek_position: options.seek_position,
+        timeout_ms: options.timeout_ms,
+    };
+    let info = init_file_download(client, channel_id, path, &init_opts).await?;
+    let negotiated_at = Instant::now();
+
+    let host = match resolve_transfer_host(client, options.host.as_deref(), info.ip.as_deref()) {
+        Ok(host) => host,
+        Err(err) => {
+            best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+            return Err(err);
+        }
+    };
+
+    if let Err(failure) = download_file_data_internal(&host, &info, dest, &options.transfer).await {
+        if failure.should_stop_on_server() && negotiated_at.elapsed() < DIAL_CLEANUP_WINDOW {
+            best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+        }
+        return Err(failure.into_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
-mod icon_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn icon_file_names_use_unsigned_decimal_ids() {
-        assert_eq!(icon_file_name(3009859579), "/icon_3009859579");
-        assert_eq!(icon_file_name(u32::MAX), "/icon_4294967295");
-    }
+    fn timestamp_normalization_handles_seconds_millis_micros_and_nanos() {
+        assert_eq!(parse_file_timestamp_ms(None), None);
+        assert_eq!(parse_file_timestamp_ms(Some("")), None);
+        assert_eq!(parse_file_timestamp_ms(Some("0")), None);
+        assert_eq!(parse_file_timestamp_ms(Some("-1")), None);
+        assert_eq!(parse_file_timestamp_ms(Some("not-a-number")), None);
 
-    #[test]
-    fn avatar_file_names_support_ts3_20_bytes_and_ts6_32_bytes() {
+        // TS3 seconds: 1700000000 -> 1700000000000 ms
         assert_eq!(
-            avatar_file_name("KqXRNkJgnzjGFbp0GTCPJN1ODJY=").expect("TS3 UID"),
-            "/avatar_ckkfnbdgecgajpdimgbflkhebjdaipcenneoamjg"
+            parse_file_timestamp_ms(Some("1700000000")),
+            Some(1_700_000_000_000)
         );
+        // TS6 ftgetfilelist millis
         assert_eq!(
-            avatar_file_name("HYqkXu981igdjfxleVv2aYOmdkdumh2pFrkTSLRHG5k=").expect("TS6 UID"),
-            "/avatar_bnikkefoophmngcibninpmgfhjflpggjidkghgehgojkbnkjbgljbdeileehbljj"
+            parse_file_timestamp_ms(Some("1700000000123")),
+            Some(1_700_000_000_123)
+        );
+        // Microseconds
+        assert_eq!(
+            parse_file_timestamp_ms(Some("1700000000123456")),
+            Some(1_700_000_000_123)
+        );
+        // TS6 ftgetfileinfo nanoseconds
+        assert_eq!(
+            parse_file_timestamp_ms(Some("1700000000123456789")),
+            Some(1_700_000_000_123)
         );
     }
 
     #[test]
-    fn avatar_md5_is_lowercase_hex() {
-        assert_eq!(md5_hex(b"hello"), "5d41402abc4b2a76b9719d911017c592");
+    fn command_builders_hash_passwords_and_normalize_paths() {
+        let pw_hash = hash_password("secret");
+        let list_cmd = build_ft_get_file_list(5, "docs/sub", "secret");
+        assert_eq!(
+            list_cmd,
+            format!("ftgetfilelist cid=5 path=\\/docs\\/sub cpw={}", crate::command::escape(&pw_hash).0)
+        );
+
+        let info_cmd = build_ft_get_file_info(5, "docs/a.txt", "");
+        assert_eq!(info_cmd, "ftgetfileinfo cid=5 name=\\/docs\\/a.txt cpw=");
+
+        let batch_info = build_ft_get_file_infos(
+            5,
+            &["a.txt".into(), "/b.txt".into()],
+            "secret",
+        )
+        .unwrap();
+        assert_eq!(
+            batch_info,
+            format!(
+                "ftgetfileinfo cid=5 cpw={} name=\\/a.txt|name=\\/b.txt",
+                crate::command::escape(&pw_hash).0
+            )
+        );
+        assert!(build_ft_get_file_infos(5, &[], "").is_none());
+
+        let mkdir_cmd = build_ft_create_dir(5, "new dir", "secret");
+        assert_eq!(
+            mkdir_cmd,
+            format!(
+                "ftcreatedir cid=5 dirname=\\/new\\sdir cpw={}",
+                crate::command::escape(&pw_hash).0
+            )
+        );
+
+        // Same-channel rename omits tcid/tcpw even when target_channel_id is Some(0).
+        let same_ch = build_ft_rename_file(
+            5,
+            "old.txt",
+            "new.txt",
+            &FileRenameOptions {
+                password: Some("secret".into()),
+                target_channel_id: Some(0),
+                target_channel_password: Some("other".into()),
+                timeout_ms: None,
+            },
+        );
+        assert!(!same_ch.contains("tcid="));
+        assert!(!same_ch.contains("tcpw="));
+
+        // Cross-channel move sends both tcid and hashed tcpw.
+        let cross_ch = build_ft_rename_file(
+            5,
+            "old.txt",
+            "new.txt",
+            &FileRenameOptions {
+                password: Some("secret".into()),
+                target_channel_id: Some(9),
+                target_channel_password: Some("destpw".into()),
+                timeout_ms: None,
+            },
+        );
+        let dest_hash = hash_password("destpw");
+        assert!(cross_ch.contains("tcid=9"));
+        assert!(cross_ch.contains(&format!("tcpw={}", crate::command::escape(&dest_hash).0)));
+
+        assert_eq!(build_ft_stop(12, false), "ftstop serverftfid=12 delete=0");
+        assert_eq!(build_ft_stop(12, true), "ftstop serverftfid=12 delete=1");
     }
 
     #[test]
-    fn missing_avatar_delete_errors_are_idempotent() {
-        let error = |id: &str| Error::ServerError {
-            id: id.to_string(),
-            server_message: "refused".to_string(),
-            extra_message: None,
-        };
-        assert!(is_missing_avatar_error(&error("2054")));
-        assert!(is_missing_avatar_error(&error("2051")));
-        assert!(!is_missing_avatar_error(&error("2568")));
+    fn parse_file_entry_distinguishes_directories_and_files() {
+        let dir = parse_file_entry(&HashMap::from([
+            ("name".into(), "sub".into()),
+            ("size".into(), "0".into()),
+            ("datetime".into(), "1700000000".into()),
+            ("type".into(), "0".into()),
+        ]));
+        assert!(dir.is_directory);
+        assert_eq!(dir.name, "sub");
+        assert_eq!(dir.size, 0);
+        assert_eq!(dir.modified_at_ms, Some(1_700_000_000_000));
+
+        let file = parse_file_entry(&HashMap::from([
+            ("name".into(), "readme.txt".into()),
+            ("size".into(), "128".into()),
+            ("datetime".into(), "1700000000500".into()),
+            ("type".into(), "1".into()),
+        ]));
+        assert!(!file.is_directory);
+        assert_eq!(file.size, 128);
+        assert_eq!(file.modified_at_ms, Some(1_700_000_000_500));
+
+        // ftgetfileinfo rows omit `type`, which reads as is_directory = false.
+        let info_row = parse_file_entry(&HashMap::from([
+            ("name".into(), "/readme.txt".into()),
+            ("size".into(), "128".into()),
+            ("datetime".into(), "1700000000500000000".into()),
+        ]));
+        assert!(!info_row.is_directory);
+        assert_eq!(info_row.modified_at_ms, Some(1_700_000_000_500));
     }
 
     #[test]
-    fn stored_file_size_prefers_the_named_row_and_rejects_missing_sizes() {
-        let rows = vec![
-            HashMap::from([
-                ("name".to_string(), "/other".to_string()),
-                ("size".to_string(), "9".to_string()),
-            ]),
-            HashMap::from([
-                ("name".to_string(), "/avatar_test".to_string()),
-                ("size".to_string(), "42".to_string()),
-            ]),
-        ];
-        assert_eq!(stored_file_size(&rows, "/avatar_test"), Some(42));
-
-        let fallback = vec![HashMap::from([("size".to_string(), "7".to_string())])];
-        assert_eq!(stored_file_size(&fallback, "/avatar_test"), Some(7));
-
-        let missing = vec![HashMap::from([(
-            "name".to_string(),
-            "/avatar_test".to_string(),
-        )])];
-        assert_eq!(stored_file_size(&missing, "/avatar_test"), None);
-    }
-
-    #[test]
-    fn avatar_file_names_reject_invalid_base64_and_invalid_lengths() {
-        for invalid_b64 in ["", "not base64!", "====", "KqXRNkJgnzjGFbp0GTCPJN1ODJY"] {
-            let err = avatar_file_name(invalid_b64).expect_err("invalid base64 should fail");
-            assert!(
-                matches!(err, Error::FileTransfer(_)),
-                "unexpected error for {invalid_b64:?}: {err}"
-            );
-        }
-
-        // Valid base64 decoding to 4 bytes and 16 bytes (neither 20 nor 32).
-        for wrong_len in ["YWJjZA==", "AAAAAAAAAAAAAAAAAAAAAA=="] {
-            let err = avatar_file_name(wrong_len).expect_err("wrong byte length should fail");
-            assert!(
-                matches!(err, Error::FileTransfer(ref msg) if msg.contains("decoded length")),
-                "unexpected error for {wrong_len:?}: {err}"
-            );
-        }
+    fn parse_active_transfer_converts_runtime_to_ms() {
+        let row = HashMap::from([
+            ("clid".into(), "7".into()),
+            ("path".into(), "/".into()),
+            ("name".into(), "demo.bin".into()),
+            ("size".into(), "1024".into()),
+            ("sizedone".into(), "512".into()),
+            ("clientftfid".into(), "3".into()),
+            ("serverftfid".into(), "9".into()),
+            ("sender".into(), "1".into()),
+            ("status".into(), "1".into()),
+            ("current_speed".into(), "256.5".into()),
+            ("average_speed".into(), "200.0".into()),
+            ("runtime".into(), "4".into()),
+        ]);
+        let active = parse_active_transfer(&row);
+        assert_eq!(active.client_id, 7);
+        assert_eq!(active.path, "/");
+        assert_eq!(active.name, "demo.bin");
+        assert_eq!(active.size, 1024);
+        assert_eq!(active.size_done, 512);
+        assert_eq!(active.client_file_transfer_id, 3);
+        assert_eq!(active.server_file_transfer_id, 9);
+        assert_eq!(active.sender, "1");
+        assert_eq!(active.status, 1);
+        assert_eq!(active.current_speed, 256.5);
+        assert_eq!(active.average_speed, 200.0);
+        assert_eq!(active.runtime_ms, 4000);
     }
 }

@@ -3,27 +3,12 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tsclient_rs::{Client, ClientOptions, downloadIcon, generateIdentity};
+use tsclient_rs::{AvatarTransferOptions, Client, ClientOptions, downloadIcon, generateIdentity};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let address = std::env::var("TS_ICON_SERVER")?;
-    let host = std::env::var("TS_ICON_HOST").unwrap_or_else(|_| {
-        address
-            .parse::<std::net::SocketAddr>()
-            .map(|addr| addr.ip().to_string())
-            .or_else(|_| {
-                address
-                    .parse::<std::net::IpAddr>()
-                    .map(|addr| addr.to_string())
-            })
-            .unwrap_or_else(|_| {
-                address
-                    .rsplit_once(':')
-                    .map_or(address.as_str(), |(host, _)| host)
-                    .to_string()
-            })
-    });
+    let host_override = std::env::var("TS_ICON_HOST").ok();
     let output = PathBuf::from(std::env::var("TS_ICON_OUTPUT_DIR")?);
     let mut client = Client::new(
         generateIdentity(8),
@@ -47,8 +32,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             if !seen.insert(id) {
                 continue;
             }
-            match downloadIcon(&client, &host, id, 1024 * 1024).await {
-                Ok(bytes) => {
+            let icon_opts = AvatarTransferOptions {
+                host: host_override.clone(),
+                max_size: Some(1024 * 1024),
+                ..Default::default()
+            };
+            match downloadIcon(&client, id, &icon_opts).await {
+                Ok(Some(bytes)) => {
                     let extension = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                         "png"
                     } else if bytes.starts_with(b"GIF8") {
@@ -68,6 +58,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         bytes.len(),
                         path.display()
                     );
+                }
+                Ok(None) => {
+                    println!("channel_id={} icon_id={id} missing on server", channel.id);
                 }
                 Err(error) => {
                     failures += 1;

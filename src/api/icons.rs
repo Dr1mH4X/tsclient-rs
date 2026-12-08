@@ -1,0 +1,373 @@
+//! Complete icon management API — mirrors `teamspeak-js/src/core/api/icons.ts`
+//! and icon transfers in `teamspeak-js/src/client/api/avatars.ts`.
+
+use std::time::Instant;
+
+use crate::Client;
+use crate::Error;
+use crate::command::build_command_ordered;
+use crate::transfer::{
+    DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES, resolve_transfer_host, upload_file_data_internal,
+};
+use crate::types::{FileOptions, FileUploadOptions};
+
+use super::CMD_TIMEOUT_MS;
+use super::avatars::{AvatarTransferOptions, download_channel_zero_optional};
+use super::files::{
+    DIAL_CLEANUP_WINDOW, best_effort_stop_transfer, delete_file, init_file_upload,
+    verify_stored_file,
+};
+
+/// Standard IEEE CRC-32 lookup table (polynomial `0xEDB88320`, reflected).
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut n = 0usize;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut k = 0;
+        while k < 8 {
+            if (c & 1) != 0 {
+                c = 0xEDB8_8320 ^ (c >> 1);
+            } else {
+                c >>= 1;
+            }
+            k += 1;
+        }
+        table[n] = c;
+        n += 1;
+    }
+    table
+};
+
+/// Compute the TeamSpeak icon ID for `data`: standard IEEE CRC-32
+/// (polynomial `0xEDB88320`, initial value and final XOR `0xFFFFFFFF`) as unsigned `u32`.
+pub fn icon_id_of(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// 图标文件位于频道 0，文件名使用无符号 CRC-32 十进制值：`/icon_<id>`。
+pub fn icon_file_name(icon_id: u32) -> String {
+    format!("/icon_{icon_id}")
+}
+
+/// Convert an unsigned icon ID into the signed 32-bit `i_icon_id` permission value on the wire.
+fn icon_perm_value(icon_id: u32) -> i32 {
+    icon_id as i32
+}
+
+/// 上传自定义图标至频道 0（`/icon_<crc32>`，`overwrite=1`），核验落盘字节数并返回无符号 CRC-32 图标 ID。
+///
+/// - 空字节直接拒绝；若设置 `options.max_size` 则在协商前校验大小上限（服务端同时按 `i_max_icon_filesize` 返回 2565）。
+/// - `options.host` 为空时自动使用服务端上报 `ip` 或 `client.host()`。
+/// - 拨号失败或中途取消时自动 best-effort `ftstop` 清理挂起槽位。
+pub async fn upload_icon(
+    client: &Client,
+    data: &[u8],
+    options: &AvatarTransferOptions,
+) -> Result<u32, Error> {
+    if data.is_empty() {
+        return Err(Error::FileTransfer("icon data must not be empty".into()));
+    }
+    let limit = options.max_size.unwrap_or(DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES);
+    if data.len() > limit {
+        return Err(Error::FileTransfer(format!(
+            "icon size {} exceeds max_size {limit}",
+            data.len()
+        )));
+    }
+    let id = icon_id_of(data);
+    let file_name = icon_file_name(id);
+    let init_opts = FileUploadOptions {
+        password: None,
+        overwrite: true,
+        resume: false,
+        timeout_ms: options.timeout_ms,
+    };
+    let info = init_file_upload(client, 0, &file_name, data.len() as u64, &init_opts).await?;
+    let negotiated_at = Instant::now();
+
+    let host = match resolve_transfer_host(client, options.host.as_deref(), info.ip.as_deref()) {
+        Ok(host) => host,
+        Err(err) => {
+            best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+            return Err(err);
+        }
+    };
+
+    if let Err(failure) = upload_file_data_internal(&host, &info, data, &options.transfer).await {
+        if failure.should_stop_on_server() && negotiated_at.elapsed() < DIAL_CLEANUP_WINDOW {
+            best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
+        }
+        return Err(failure.into_error());
+    }
+
+    verify_stored_file(
+        client,
+        0,
+        &file_name,
+        data.len() as u64,
+        None,
+        options.timeout_ms,
+    )
+    .await?;
+    Ok(id)
+}
+
+/// 下载指定图标字节；若服务端无该图标（错误 2051/2054）返回 `Ok(None)`。
+///
+/// `options.host` 为空时自动使用服务端上报 `ip` 或 `client.host()`。
+pub async fn download_icon(
+    client: &Client,
+    icon_id: u32,
+    options: &AvatarTransferOptions,
+) -> Result<Option<Vec<u8>>, Error> {
+    if icon_id == 0 {
+        return Err(Error::FileTransfer("icon ID must be non-zero".into()));
+    }
+    download_channel_zero_optional(client, &icon_file_name(icon_id), options).await
+}
+
+/// 删除频道 0 中的自定义图标文件（`ftdeletefile cid=0 cpw= name=/icon_<id>`）。
+pub async fn remove_icon(client: &Client, icon_id: u32) -> Result<(), Error> {
+    delete_file(client, 0, &[icon_file_name(icon_id)], &FileOptions::default()).await
+}
+
+// ---- Wire builders for the 5 icon binding commands --------------------------
+
+pub(crate) fn build_set_server_icon(icon_id: Option<u32>) -> String {
+    let val = icon_id.unwrap_or(0).to_string();
+    build_command_ordered("serveredit", &[("virtualserver_icon_id", val.as_str())])
+}
+
+pub(crate) fn build_set_channel_icon(channel_id: u64, icon_id: Option<u32>) -> String {
+    let cid = channel_id.to_string();
+    match icon_id {
+        None | Some(0) => build_command_ordered(
+            "channeldelperm",
+            &[("cid", cid.as_str()), ("permsid", "i_icon_id")],
+        ),
+        Some(id) => {
+            let val = icon_perm_value(id).to_string();
+            build_command_ordered(
+                "channeladdperm",
+                &[
+                    ("cid", cid.as_str()),
+                    ("permsid", "i_icon_id"),
+                    ("permvalue", val.as_str()),
+                ],
+            )
+        }
+    }
+}
+
+pub(crate) fn build_set_server_group_icon(group_id: u64, icon_id: Option<u32>) -> String {
+    let sgid = group_id.to_string();
+    match icon_id {
+        None | Some(0) => build_command_ordered(
+            "servergroupdelperm",
+            &[("sgid", sgid.as_str()), ("permsid", "i_icon_id")],
+        ),
+        Some(id) => {
+            let val = icon_perm_value(id).to_string();
+            build_command_ordered(
+                "servergroupaddperm",
+                &[
+                    ("sgid", sgid.as_str()),
+                    ("permsid", "i_icon_id"),
+                    ("permvalue", val.as_str()),
+                    ("permnegated", "0"),
+                    ("permskip", "0"),
+                ],
+            )
+        }
+    }
+}
+
+pub(crate) fn build_set_channel_group_icon(group_id: u64, icon_id: Option<u32>) -> String {
+    let cgid = group_id.to_string();
+    match icon_id {
+        None | Some(0) => build_command_ordered(
+            "channelgroupdelperm",
+            &[("cgid", cgid.as_str()), ("permsid", "i_icon_id")],
+        ),
+        Some(id) => {
+            let val = icon_perm_value(id).to_string();
+            build_command_ordered(
+                "channelgroupaddperm",
+                &[
+                    ("cgid", cgid.as_str()),
+                    ("permsid", "i_icon_id"),
+                    ("permvalue", val.as_str()),
+                ],
+            )
+        }
+    }
+}
+
+pub(crate) fn build_set_client_icon(client_db_id: u64, icon_id: Option<u32>) -> String {
+    let cldbid = client_db_id.to_string();
+    match icon_id {
+        None | Some(0) => build_command_ordered(
+            "clientdelperm",
+            &[("cldbid", cldbid.as_str()), ("permsid", "i_icon_id")],
+        ),
+        Some(id) => {
+            let val = icon_perm_value(id).to_string();
+            build_command_ordered(
+                "clientaddperm",
+                &[
+                    ("cldbid", cldbid.as_str()),
+                    ("permsid", "i_icon_id"),
+                    ("permvalue", val.as_str()),
+                    ("permskip", "0"),
+                ],
+            )
+        }
+    }
+}
+
+// ---- Icon binding commands (5 setters, 1:1 with teamspeak-js icons.ts) ------
+
+/// Set or clear (`None` / `Some(0)`) the virtual server icon (`serveredit virtualserver_icon_id`).
+pub async fn set_server_icon(client: &Client, icon_id: Option<u32>) -> Result<(), Error> {
+    let cmd = build_set_server_icon(icon_id);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+/// Set or clear (`None` / `Some(0)`) a channel icon (`channeladdperm` / `channeldelperm` on `i_icon_id`).
+pub async fn set_channel_icon(
+    client: &Client,
+    channel_id: u64,
+    icon_id: Option<u32>,
+) -> Result<(), Error> {
+    let cmd = build_set_channel_icon(channel_id, icon_id);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+/// Set or clear (`None` / `Some(0)`) a server group icon (`servergroupaddperm` / `servergroupdelperm` on `i_icon_id`).
+pub async fn set_server_group_icon(
+    client: &Client,
+    group_id: u64,
+    icon_id: Option<u32>,
+) -> Result<(), Error> {
+    let cmd = build_set_server_group_icon(group_id, icon_id);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+/// Set or clear (`None` / `Some(0)`) a channel group icon (`channelgroupaddperm` / `channelgroupdelperm` on `i_icon_id`).
+pub async fn set_channel_group_icon(
+    client: &Client,
+    group_id: u64,
+    icon_id: Option<u32>,
+) -> Result<(), Error> {
+    let cmd = build_set_channel_group_icon(group_id, icon_id);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+/// Set or clear (`None` / `Some(0)`) a client database record's icon (`clientaddperm` / `clientdelperm` on `i_icon_id`).
+pub async fn set_client_icon(
+    client: &Client,
+    client_db_id: u64,
+    icon_id: Option<u32>,
+) -> Result<(), Error> {
+    let cmd = build_set_client_icon(client_db_id, icon_id);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_id_of_matches_ieee_crc32_vectors_and_high_bit_unsigned() {
+        // Standard IEEE CRC-32 check value ("123456789" -> 0xCBF43926 = 3421780262).
+        assert_eq!(icon_id_of(b"123456789"), 0xCBF4_3926);
+        assert_eq!(icon_id_of(b""), 0);
+        // High-bit set stays unsigned u32 (0xCBF43926 >= 2^31).
+        assert!(icon_id_of(b"123456789") > i32::MAX as u32);
+        // Same input produces deterministic ID.
+        assert_eq!(icon_id_of(b"hello"), 0x3610_A686);
+    }
+
+    #[test]
+    fn icon_file_names_use_unsigned_decimal_ids() {
+        assert_eq!(icon_file_name(3_009_859_579), "/icon_3009859579");
+        assert_eq!(icon_file_name(u32::MAX), "/icon_4294967295");
+    }
+
+    #[test]
+    fn icon_setters_encode_signed_i32_for_permissions_and_unsigned_for_server() {
+        let high_bit_id: u32 = 3_009_859_579; // 0xB366B3FB -> -1285107717i32
+        assert_eq!(icon_perm_value(high_bit_id), -1_285_107_717);
+
+        // Server icon uses unsigned decimal string, and 0 to clear.
+        assert_eq!(
+            build_set_server_icon(Some(high_bit_id)),
+            "serveredit virtualserver_icon_id=3009859579"
+        );
+        assert_eq!(
+            build_set_server_icon(None),
+            "serveredit virtualserver_icon_id=0"
+        );
+        assert_eq!(
+            build_set_server_icon(Some(0)),
+            "serveredit virtualserver_icon_id=0"
+        );
+
+        // Channel icon: signed i32 on set, channeldelperm on None / Some(0).
+        assert_eq!(
+            build_set_channel_icon(4, Some(high_bit_id)),
+            "channeladdperm cid=4 permsid=i_icon_id permvalue=-1285107717"
+        );
+        assert_eq!(
+            build_set_channel_icon(4, None),
+            "channeldelperm cid=4 permsid=i_icon_id"
+        );
+        assert_eq!(
+            build_set_channel_icon(4, Some(0)),
+            "channeldelperm cid=4 permsid=i_icon_id"
+        );
+
+        // Server group icon: includes permnegated=0 permskip=0.
+        assert_eq!(
+            build_set_server_group_icon(6, Some(high_bit_id)),
+            "servergroupaddperm sgid=6 permsid=i_icon_id permvalue=-1285107717 permnegated=0 permskip=0"
+        );
+        assert_eq!(
+            build_set_server_group_icon(6, None),
+            "servergroupdelperm sgid=6 permsid=i_icon_id"
+        );
+        assert_eq!(
+            build_set_server_group_icon(6, Some(0)),
+            "servergroupdelperm sgid=6 permsid=i_icon_id"
+        );
+
+        // Channel group icon: cgid, permsid, permvalue.
+        assert_eq!(
+            build_set_channel_group_icon(8, Some(42)),
+            "channelgroupaddperm cgid=8 permsid=i_icon_id permvalue=42"
+        );
+        assert_eq!(
+            build_set_channel_group_icon(8, None),
+            "channelgroupdelperm cgid=8 permsid=i_icon_id"
+        );
+
+        // Client icon: includes permskip=0.
+        assert_eq!(
+            build_set_client_icon(99, Some(high_bit_id)),
+            "clientaddperm cldbid=99 permsid=i_icon_id permvalue=-1285107717 permskip=0"
+        );
+        assert_eq!(
+            build_set_client_icon(99, None),
+            "clientdelperm cldbid=99 permsid=i_icon_id"
+        );
+        assert_eq!(
+            build_set_client_icon(99, Some(0)),
+            "clientdelperm cldbid=99 permsid=i_icon_id"
+        );
+    }
+}

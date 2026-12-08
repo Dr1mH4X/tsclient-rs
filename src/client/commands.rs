@@ -9,16 +9,33 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use crate::Error;
+use crate::api::{AvatarTransferOptions, DownloadFileOptions, UploadFileOptions};
+#[cfg(feature = "s3")]
+use crate::api::{
+    DownloadS3FileOptions, S3AvatarOptions, UploadS3FileOptions,
+};
 use crate::commands;
 use crate::events::build_command_chain;
 use crate::throttle::CommandThrottle;
-use crate::transfer::{self, FtNotification};
+use crate::transfer::{self, FileTransferOptions, FtNotification};
 use crate::transport::PacketSender;
 use crate::types::{
-    ChannelGroup, ChannelInfo, ChannelListOptions, ClientFindOptions, ClientInfo,
-    ClientListOptions, ClientMatch, ClientUidInfo, CommandHandler, CommandMiddleware,
-    FileDownloadInfo, FileUploadInfo, GroupWhisperTarget, Logger, ServerGroup, ServerInfo,
+    ActiveTransfer, BanAddOptions, BanClientOptions, BanClientsOptions, BanCriteria, BanEntry,
+    BanListOptions, BatchOptions, ChannelCreateProperties, ChannelEditProperties, ChannelGroup,
+    ChannelGroupClientListOptions, ChannelGroupMembership, ChannelInfo, ChannelListOptions,
+    ChannelMatch, ClientConnectionInfo, ClientDatabaseName, ClientEditProperties,
+    ClientFindOptions, ClientInfo, ClientListOptions, ClientMatch, ClientUidInfo,
+    ClientUpdateProperties, ClientsKickOptions, ClientsMoveOptions, CommandHandler,
+    CommandMiddleware, FileDownloadInfo, FileDownloadOptions, FileEntry, FileOptions,
+    FileRenameOptions, FileTransferStopOptions, FileTreeEntry, FileTreeOptions, FileUploadInfo,
+    FileUploadOptions, GroupType, GroupWhisperTarget, KickReason, Logger, ServerConnectionInfo,
+    ServerEditProperties, ServerGroup, ServerGroupMember, ServerGroupRef, ServerInfo,
     WhisperTargets,
+};
+#[cfg(feature = "s3")]
+use crate::types::{
+    CompleteS3UploadOptions, S3FileDownloadInfo, S3FileEntry, S3FileOptions, S3FileRename,
+    S3FileUploadInfo, S3UploadResult,
 };
 
 use super::{Client, ClientInner};
@@ -175,6 +192,295 @@ impl Client {
         crate::api::get_client_ids(self, uid).await
     }
 
+    pub async fn verify_server_password(&self, password: &str) -> Result<bool, Error> {
+        crate::api::verify_server_password(self, password).await
+    }
+
+    pub async fn edit_server(&self, properties: &ServerEditProperties) -> Result<(), Error> {
+        crate::api::edit_server(self, properties).await
+    }
+
+    pub async fn get_server_connection_info(&self) -> Result<ServerConnectionInfo, Error> {
+        crate::api::get_server_connection_info(self).await
+    }
+
+    pub async fn verify_channel_password(
+        &self,
+        channel_id: u64,
+        password: &str,
+    ) -> Result<bool, Error> {
+        crate::api::verify_channel_password(self, channel_id, password).await
+    }
+
+    pub async fn create_channel(&self, properties: &ChannelCreateProperties) -> Result<u64, Error> {
+        crate::api::create_channel(self, properties).await
+    }
+
+    pub async fn edit_channel(
+        &self,
+        channel_id: u64,
+        properties: &ChannelEditProperties,
+    ) -> Result<(), Error> {
+        crate::api::edit_channel(self, channel_id, properties).await
+    }
+
+    pub async fn delete_channel(&self, channel_id: u64, force: bool) -> Result<(), Error> {
+        crate::api::delete_channel(self, channel_id, force).await
+    }
+
+    pub async fn move_channel(
+        &self,
+        channel_id: u64,
+        parent_id: u64,
+        order: Option<u64>,
+    ) -> Result<(), Error> {
+        crate::api::move_channel(self, channel_id, parent_id, order).await
+    }
+
+    pub async fn find_channels(&self, pattern: &str) -> Result<Vec<ChannelMatch>, Error> {
+        crate::api::find_channels(self, pattern).await
+    }
+
+    pub async fn move_clients(
+        &self,
+        client_ids: &[i32],
+        channel_id: u64,
+        options: &ClientsMoveOptions,
+    ) -> Result<(), Error> {
+        crate::api::move_clients(self, client_ids, channel_id, options).await
+    }
+
+    pub async fn kick_clients(
+        &self,
+        client_ids: &[i32],
+        reason: KickReason,
+        options: &ClientsKickOptions,
+    ) -> Result<(), Error> {
+        crate::api::kick_clients(self, client_ids, reason, options).await
+    }
+
+    pub async fn mute_clients(&self, client_ids: &[i32]) -> Result<(), Error> {
+        crate::api::mute_clients(self, client_ids).await
+    }
+
+    pub async fn unmute_clients(&self, client_ids: &[i32]) -> Result<(), Error> {
+        crate::api::unmute_clients(self, client_ids).await
+    }
+
+    pub async fn update_client(&self, properties: &ClientUpdateProperties) -> Result<(), Error> {
+        crate::api::update_client(self, properties).await
+    }
+
+    pub async fn update_client_raw(&self, params: &[(&str, &str)]) -> Result<(), Error> {
+        crate::api::update_client_raw(self, params).await
+    }
+
+    pub async fn edit_client(
+        &self,
+        clid: i32,
+        properties: &ClientEditProperties,
+    ) -> Result<(), Error> {
+        crate::api::edit_client(self, clid, properties).await
+    }
+
+    pub async fn get_client_connection_info(&self, clid: i32) -> Result<ClientConnectionInfo, Error> {
+        crate::api::get_client_connection_info(self, clid).await
+    }
+
+    pub async fn send_chat_composing(&self, clid: i32) -> Result<(), Error> {
+        crate::api::send_chat_composing(self, clid).await
+    }
+
+    pub async fn close_private_chat(&self, clid: i32) -> Result<(), Error> {
+        crate::api::close_private_chat(self, clid).await
+    }
+
+    pub async fn get_client_uid_by_id(&self, clid: i32) -> Result<String, Error> {
+        crate::api::get_client_uid_by_id(self, clid).await
+    }
+
+    pub async fn get_client_dbid_by_uid(&self, uid: &str) -> Result<u64, Error> {
+        crate::api::get_client_dbid_by_uid(self, uid).await
+    }
+
+    pub async fn get_client_name_by_dbid(
+        &self,
+        client_db_id: u64,
+    ) -> Result<ClientDatabaseName, Error> {
+        crate::api::get_client_name_by_dbid(self, client_db_id).await
+    }
+
+    pub async fn get_client_name_by_uid(&self, uid: &str) -> Result<ClientDatabaseName, Error> {
+        crate::api::get_client_name_by_uid(self, uid).await
+    }
+
+    pub async fn send_private_message(&self, clid: i32, message: &str) -> Result<(), Error> {
+        crate::api::send_private_message(self, clid, message).await
+    }
+
+    pub async fn send_channel_message(&self, message: &str) -> Result<(), Error> {
+        crate::api::send_channel_message(self, message).await
+    }
+
+    pub async fn send_server_message(&self, message: &str) -> Result<(), Error> {
+        crate::api::send_server_message(self, message).await
+    }
+
+    pub async fn create_server_group(
+        &self,
+        name: &str,
+        group_type: GroupType,
+    ) -> Result<u64, Error> {
+        crate::api::create_server_group(self, name, group_type).await
+    }
+
+    pub async fn delete_server_group(&self, group_id: u64, force: bool) -> Result<(), Error> {
+        crate::api::delete_server_group(self, group_id, force).await
+    }
+
+    pub async fn rename_server_group(&self, group_id: u64, name: &str) -> Result<(), Error> {
+        crate::api::rename_server_group(self, group_id, name).await
+    }
+
+    pub async fn copy_server_group(
+        &self,
+        source_group_id: u64,
+        target_group_id: u64,
+        name: &str,
+        group_type: GroupType,
+    ) -> Result<u64, Error> {
+        crate::api::copy_server_group(self, source_group_id, target_group_id, name, group_type)
+            .await
+    }
+
+    pub async fn add_client_to_server_group(
+        &self,
+        group_id: u64,
+        client_db_id: u64,
+    ) -> Result<(), Error> {
+        crate::api::add_client_to_server_group(self, group_id, client_db_id).await
+    }
+
+    pub async fn add_clients_to_server_group(
+        &self,
+        group_id: u64,
+        client_db_ids: &[u64],
+        options: BatchOptions,
+    ) -> Result<(), Error> {
+        crate::api::add_clients_to_server_group(self, group_id, client_db_ids, options).await
+    }
+
+    pub async fn remove_client_from_server_group(
+        &self,
+        group_id: u64,
+        client_db_id: u64,
+    ) -> Result<(), Error> {
+        crate::api::remove_client_from_server_group(self, group_id, client_db_id).await
+    }
+
+    pub async fn remove_clients_from_server_group(
+        &self,
+        group_id: u64,
+        client_db_ids: &[u64],
+        options: BatchOptions,
+    ) -> Result<(), Error> {
+        crate::api::remove_clients_from_server_group(self, group_id, client_db_ids, options).await
+    }
+
+    pub async fn list_server_group_clients(
+        &self,
+        group_id: u64,
+        names: bool,
+    ) -> Result<Vec<ServerGroupMember>, Error> {
+        crate::api::list_server_group_clients(self, group_id, names).await
+    }
+
+    pub async fn get_server_groups_by_client(
+        &self,
+        client_db_id: u64,
+    ) -> Result<Vec<ServerGroupRef>, Error> {
+        crate::api::get_server_groups_by_client(self, client_db_id).await
+    }
+
+    pub async fn create_channel_group(
+        &self,
+        name: &str,
+        group_type: GroupType,
+    ) -> Result<u64, Error> {
+        crate::api::create_channel_group(self, name, group_type).await
+    }
+
+    pub async fn delete_channel_group(&self, group_id: u64, force: bool) -> Result<(), Error> {
+        crate::api::delete_channel_group(self, group_id, force).await
+    }
+
+    pub async fn rename_channel_group(&self, group_id: u64, name: &str) -> Result<(), Error> {
+        crate::api::rename_channel_group(self, group_id, name).await
+    }
+
+    pub async fn copy_channel_group(
+        &self,
+        source_group_id: u64,
+        target_group_id: u64,
+        name: &str,
+        group_type: GroupType,
+    ) -> Result<u64, Error> {
+        crate::api::copy_channel_group(self, source_group_id, target_group_id, name, group_type)
+            .await
+    }
+
+    pub async fn set_client_channel_group(
+        &self,
+        group_id: u64,
+        channel_id: u64,
+        client_db_id: u64,
+    ) -> Result<(), Error> {
+        crate::api::set_client_channel_group(self, group_id, channel_id, client_db_id).await
+    }
+
+    pub async fn list_channel_group_clients(
+        &self,
+        options: ChannelGroupClientListOptions,
+    ) -> Result<Vec<ChannelGroupMembership>, Error> {
+        crate::api::list_channel_group_clients(self, options).await
+    }
+
+    pub async fn ban_client(
+        &self,
+        clid: i32,
+        options: &BanClientOptions,
+    ) -> Result<Vec<u64>, Error> {
+        crate::api::ban_client(self, clid, options).await
+    }
+
+    pub async fn ban_clients(
+        &self,
+        client_ids: &[i32],
+        options: &BanClientsOptions,
+    ) -> Result<Vec<u64>, Error> {
+        crate::api::ban_clients(self, client_ids, options).await
+    }
+
+    pub async fn list_bans(&self, options: BanListOptions) -> Result<Vec<BanEntry>, Error> {
+        crate::api::list_bans(self, options).await
+    }
+
+    pub async fn find_bans(&self, criteria: &BanCriteria) -> Result<Vec<BanEntry>, Error> {
+        crate::api::find_bans(self, criteria).await
+    }
+
+    pub async fn add_ban(&self, ban: &BanAddOptions) -> Result<Option<u64>, Error> {
+        crate::api::add_ban(self, ban).await
+    }
+
+    pub async fn delete_ban(&self, ban_id: u64) -> Result<(), Error> {
+        crate::api::delete_ban(self, ban_id).await
+    }
+
+    pub async fn delete_all_bans(&self) -> Result<(), Error> {
+        crate::api::delete_all_bans(self).await
+    }
+
     pub(crate) fn apply_server_info_response(&self, row: &HashMap<String, String>) {
         self.inner.lock().unwrap().merge_server_info(row, false);
     }
@@ -200,21 +506,55 @@ impl Client {
         size: u64,
         overwrite: bool,
     ) -> Result<FileUploadInfo, Error> {
+        self.file_transfer_init_upload_with_options(
+            channel_id,
+            path,
+            size,
+            &FileUploadOptions {
+                password: if password.is_empty() {
+                    None
+                } else {
+                    Some(password.to_string())
+                },
+                overwrite,
+                resume: false,
+                timeout_ms: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn file_transfer_init_upload_with_options(
+        &self,
+        channel_id: u64,
+        path: &str,
+        size: u64,
+        options: &FileUploadOptions,
+    ) -> Result<FileUploadInfo, Error> {
         let (cftid, mut ft_rx) = {
             let mut inner = self.inner.lock().unwrap();
             inner.ft_track.register()
         };
-        let cmd =
-            transfer::build_ft_init_upload(channel_id, path, password, size, cftid, overwrite);
+        let cmd = transfer::build_ft_init_upload_with_options(
+            channel_id,
+            path,
+            options.password.as_deref().unwrap_or(""),
+            size,
+            cftid,
+            options.overwrite,
+            options.resume,
+        );
+        let timeout_ms = options.timeout_ms.unwrap_or(10_000);
 
         let result = tokio::select! {
             biased;
-            cmd_res = self.exec_command_with_response(&cmd, 10_000) => {
+            cmd_res = self.exec_command_with_response(&cmd, timeout_ms) => {
                 self.inner.lock().unwrap().ft_track.unregister(cftid);
                 let rows = cmd_res?;
                 if let Some(row) = rows.first() {
                     return Ok(FileUploadInfo {
                         file_transfer_key: row.get("ftkey").cloned().unwrap_or_default(),
+                        size,
                         seek_position: crate::helpers::parse_u64(
                             row.get("seekpos").map(String::as_str).unwrap_or(""),
                         ),
@@ -227,15 +567,19 @@ impl Client {
                         port: crate::helpers::parse_i10(
                             row.get("port").map(String::as_str).unwrap_or(""),
                         ),
+                        ip: transfer::normalize_transfer_host(row.get("ip").map(String::as_str)),
                     });
                 }
                 return Err(Error::FileTransfer("empty file transfer upload response".into()));
             }
-            ft_res = self.wait_file_transfer(cftid, &mut ft_rx, Duration::from_secs(10)) => ft_res?,
+            ft_res = self.wait_file_transfer(cftid, &mut ft_rx, Duration::from_millis(timeout_ms)) => ft_res?,
         };
 
         match result {
-            FtNotification::Upload(info) => Ok(info),
+            FtNotification::Upload(mut info) => {
+                info.size = size;
+                Ok(info)
+            }
             FtNotification::Download(_) => {
                 Err(Error::FileTransfer("unexpected download response".into()))
             }
@@ -253,15 +597,44 @@ impl Client {
         path: &str,
         password: &str,
     ) -> Result<FileDownloadInfo, Error> {
+        self.file_transfer_init_download_with_options(
+            channel_id,
+            path,
+            &FileDownloadOptions {
+                password: if password.is_empty() {
+                    None
+                } else {
+                    Some(password.to_string())
+                },
+                seek_position: 0,
+                timeout_ms: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn file_transfer_init_download_with_options(
+        &self,
+        channel_id: u64,
+        path: &str,
+        options: &FileDownloadOptions,
+    ) -> Result<FileDownloadInfo, Error> {
         let (cftid, mut ft_rx) = {
             let mut inner = self.inner.lock().unwrap();
             inner.ft_track.register()
         };
-        let cmd = transfer::build_ft_init_download(channel_id, path, password, cftid);
+        let cmd = transfer::build_ft_init_download_with_options(
+            channel_id,
+            path,
+            options.password.as_deref().unwrap_or(""),
+            cftid,
+            options.seek_position,
+        );
+        let timeout_ms = options.timeout_ms.unwrap_or(10_000);
 
         let result = tokio::select! {
             biased;
-            cmd_res = self.exec_command_with_response(&cmd, 10_000) => {
+            cmd_res = self.exec_command_with_response(&cmd, timeout_ms) => {
                 self.inner.lock().unwrap().ft_track.unregister(cftid);
                 let rows = cmd_res?;
                 if let Some(row) = rows.first() {
@@ -270,6 +643,7 @@ impl Client {
                         size: crate::helpers::parse_u64(
                             row.get("size").map(String::as_str).unwrap_or(""),
                         ),
+                        seek_position: options.seek_position,
                         client_file_transfer_id: crate::helpers::parse_i10(
                             row.get("clientftfid").map(String::as_str).unwrap_or(""),
                         ),
@@ -279,15 +653,19 @@ impl Client {
                         port: crate::helpers::parse_i10(
                             row.get("port").map(String::as_str).unwrap_or(""),
                         ),
+                        ip: transfer::normalize_transfer_host(row.get("ip").map(String::as_str)),
                     });
                 }
                 return Err(Error::FileTransfer("empty file transfer download response".into()));
             }
-            ft_res = self.wait_file_transfer(cftid, &mut ft_rx, Duration::from_secs(10)) => ft_res?,
+            ft_res = self.wait_file_transfer(cftid, &mut ft_rx, Duration::from_millis(timeout_ms)) => ft_res?,
         };
 
         match result {
-            FtNotification::Download(info) => Ok(info),
+            FtNotification::Download(mut info) => {
+                info.seek_position = options.seek_position;
+                Ok(info)
+            }
             FtNotification::Upload(_) => {
                 Err(Error::FileTransfer("unexpected upload response".into()))
             }
@@ -321,6 +699,16 @@ impl Client {
         transfer::upload_file_data(host, info, data).await
     }
 
+    pub async fn upload_file_data_with_options<R: tokio::io::AsyncRead + Unpin>(
+        &self,
+        host: &str,
+        info: &FileUploadInfo,
+        data: R,
+        options: &FileTransferOptions,
+    ) -> Result<(), Error> {
+        transfer::upload_file_data_with_options(host, info, data, options).await
+    }
+
     pub async fn download_file_data<W: tokio::io::AsyncWrite + Unpin>(
         &self,
         host: &str,
@@ -330,34 +718,372 @@ impl Client {
         transfer::download_file_data(host, info, dest).await
     }
 
-    /// 下载服务器文件区中的自定义图标，限制下载前的声明大小。
+    pub async fn download_file_data_with_options<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        host: &str,
+        info: &FileDownloadInfo,
+        dest: W,
+        options: &FileTransferOptions,
+    ) -> Result<(), Error> {
+        transfer::download_file_data_with_options(host, info, dest, options).await
+    }
+
+    // ---- Channel files, avatars, icons shorthands -----------------------------
+
+    pub async fn list_files(
+        &self,
+        channel_id: u64,
+        path: &str,
+        options: &FileOptions,
+    ) -> Result<Vec<FileEntry>, Error> {
+        crate::api::list_files(self, channel_id, path, options).await
+    }
+
+    pub async fn list_files_recursive(
+        &self,
+        channel_id: u64,
+        path: &str,
+        options: &FileTreeOptions,
+    ) -> Result<Vec<FileTreeEntry>, Error> {
+        crate::api::list_files_recursive(self, channel_id, path, options).await
+    }
+
+    pub async fn get_file_info(
+        &self,
+        channel_id: u64,
+        path: &str,
+        options: &FileOptions,
+    ) -> Result<FileEntry, Error> {
+        crate::api::get_file_info(self, channel_id, path, options).await
+    }
+
+    pub async fn get_file_infos(
+        &self,
+        channel_id: u64,
+        paths: &[String],
+        options: &FileOptions,
+    ) -> Result<Vec<FileEntry>, Error> {
+        crate::api::get_file_infos(self, channel_id, paths, options).await
+    }
+
+    pub async fn create_directory(
+        &self,
+        channel_id: u64,
+        dirname: &str,
+        options: &FileOptions,
+    ) -> Result<(), Error> {
+        crate::api::create_directory(self, channel_id, dirname, options).await
+    }
+
+    pub async fn rename_file(
+        &self,
+        channel_id: u64,
+        old_name: &str,
+        new_name: &str,
+        options: &FileRenameOptions,
+    ) -> Result<(), Error> {
+        crate::api::rename_file(self, channel_id, old_name, new_name, options).await
+    }
+
+    pub async fn delete_file(
+        &self,
+        channel_id: u64,
+        paths: &[String],
+        options: &FileOptions,
+    ) -> Result<(), Error> {
+        crate::api::delete_file(self, channel_id, paths, options).await
+    }
+
+    pub async fn stop_file_transfer(
+        &self,
+        server_file_transfer_id: i32,
+        options: &FileTransferStopOptions,
+    ) -> Result<(), Error> {
+        crate::api::stop_file_transfer(self, server_file_transfer_id, options).await
+    }
+
+    pub async fn list_active_transfers(&self) -> Result<Vec<ActiveTransfer>, Error> {
+        crate::api::list_active_transfers(self).await
+    }
+
+    pub async fn upload_file(
+        &self,
+        channel_id: u64,
+        path: &str,
+        data: &[u8],
+        options: &UploadFileOptions,
+    ) -> Result<(), Error> {
+        crate::api::upload_file(self, channel_id, path, data, options).await
+    }
+
+    pub async fn upload_file_stream<R: tokio::io::AsyncRead + Unpin>(
+        &self,
+        channel_id: u64,
+        path: &str,
+        size: u64,
+        data: R,
+        options: &UploadFileOptions,
+    ) -> Result<(), Error> {
+        crate::api::upload_file_stream(self, channel_id, path, size, data, options).await
+    }
+
+    pub async fn download_file(
+        &self,
+        channel_id: u64,
+        path: &str,
+        options: &DownloadFileOptions,
+    ) -> Result<Vec<u8>, Error> {
+        crate::api::download_file(self, channel_id, path, options).await
+    }
+
+    pub async fn download_file_to_writer<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        channel_id: u64,
+        path: &str,
+        dest: W,
+        options: &DownloadFileOptions,
+    ) -> Result<(), Error> {
+        crate::api::download_file_to_writer(self, channel_id, path, dest, options).await
+    }
+
+    /// 上传自定义图标至频道 0，返回无符号 CRC-32 图标 ID（主机默认取自当前连接）。
+    pub async fn upload_icon(
+        &self,
+        data: &[u8],
+        options: &AvatarTransferOptions,
+    ) -> Result<u32, Error> {
+        crate::api::upload_icon(self, data, options).await
+    }
+
+    /// 下载服务器文件区中的自定义图标；无该图标时返回 `Ok(None)`（主机默认取自当前连接）。
     pub async fn download_icon(
         &self,
-        host: &str,
         icon_id: u32,
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, Error> {
-        crate::api::download_icon(self, host, icon_id, max_bytes).await
+        options: &AvatarTransferOptions,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        crate::api::download_icon(self, icon_id, options).await
     }
 
-    /// 下载服务器文件区中的客户端头像，限制下载前的声明大小。
+    pub async fn remove_icon(&self, icon_id: u32) -> Result<(), Error> {
+        crate::api::remove_icon(self, icon_id).await
+    }
+
+    pub async fn set_server_icon(&self, icon_id: Option<u32>) -> Result<(), Error> {
+        crate::api::set_server_icon(self, icon_id).await
+    }
+
+    pub async fn set_channel_icon(
+        &self,
+        channel_id: u64,
+        icon_id: Option<u32>,
+    ) -> Result<(), Error> {
+        crate::api::set_channel_icon(self, channel_id, icon_id).await
+    }
+
+    pub async fn set_server_group_icon(
+        &self,
+        group_id: u64,
+        icon_id: Option<u32>,
+    ) -> Result<(), Error> {
+        crate::api::set_server_group_icon(self, group_id, icon_id).await
+    }
+
+    pub async fn set_channel_group_icon(
+        &self,
+        group_id: u64,
+        icon_id: Option<u32>,
+    ) -> Result<(), Error> {
+        crate::api::set_channel_group_icon(self, group_id, icon_id).await
+    }
+
+    pub async fn set_client_icon(
+        &self,
+        client_db_id: u64,
+        icon_id: Option<u32>,
+    ) -> Result<(), Error> {
+        crate::api::set_client_icon(self, client_db_id, icon_id).await
+    }
+
+    /// 下载服务器文件区中的客户端头像；无头像时返回 `Ok(None)`（主机默认取自当前连接）。
     pub async fn download_avatar(
         &self,
-        host: &str,
         uid: &str,
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, Error> {
-        crate::api::download_avatar(self, host, uid, max_bytes).await
+        options: &AvatarTransferOptions,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        crate::api::download_avatar(self, uid, options).await
     }
 
-    /// 上传并设置本端头像，返回上传字节的小写十六进制 MD5。
-    pub async fn upload_avatar(&self, host: &str, uid: &str, data: &[u8]) -> Result<String, Error> {
-        crate::api::upload_avatar(self, host, uid, data).await
+    /// 上传并设置本端头像，返回上传字节的小写十六进制 MD5（主机与 UID 默认取自当前连接）。
+    pub async fn upload_avatar(
+        &self,
+        data: &[u8],
+        options: &AvatarTransferOptions,
+    ) -> Result<String, Error> {
+        crate::api::upload_avatar(self, data, options).await
     }
 
     /// 删除本端头像；服务器上本来没有头像时返回 `Ok(false)`。
+    pub async fn remove_avatar(&self) -> Result<bool, Error> {
+        crate::api::remove_avatar(self).await
+    }
+
+    /// Compatibility alias for [`Self::remove_avatar`].
     pub async fn delete_avatar(&self) -> Result<bool, Error> {
         crate::api::delete_avatar(self).await
+    }
+
+    // ---- TeamSpeak 6 S3 presigned file/avatar/icon shorthands -----------------
+
+    #[cfg(feature = "s3")]
+    pub async fn init_s3_file_upload(
+        &self,
+        channel_id: u64,
+        path: &str,
+        size: u64,
+        options: &S3FileOptions,
+    ) -> Result<S3FileUploadInfo, Error> {
+        crate::api::init_s3_file_upload(self, channel_id, path, size, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn init_s3_file_download(
+        &self,
+        channel_id: u64,
+        path: &str,
+        options: &S3FileOptions,
+    ) -> Result<S3FileDownloadInfo, Error> {
+        crate::api::init_s3_file_download(self, channel_id, path, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn complete_s3_file_upload(
+        &self,
+        info: &S3FileUploadInfo,
+        options: &CompleteS3UploadOptions,
+    ) -> Result<(), Error> {
+        crate::api::complete_s3_file_upload(self, info, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn list_s3_files(
+        &self,
+        channel_id: u64,
+        options: &S3FileOptions,
+    ) -> Result<Vec<S3FileEntry>, Error> {
+        crate::api::list_s3_files(self, channel_id, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn delete_s3_file(
+        &self,
+        channel_id: u64,
+        paths: &[String],
+        options: &S3FileOptions,
+    ) -> Result<(), Error> {
+        crate::api::delete_s3_file(self, channel_id, paths, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn rename_s3_file(
+        &self,
+        channel_id: u64,
+        old_path: &str,
+        new_path: &str,
+        options: &S3FileOptions,
+    ) -> Result<(), Error> {
+        crate::api::rename_s3_file(self, channel_id, old_path, new_path, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn rename_s3_files(
+        &self,
+        channel_id: u64,
+        renames: &[S3FileRename],
+        options: &S3FileOptions,
+    ) -> Result<(), Error> {
+        crate::api::rename_s3_files(self, channel_id, renames, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn upload_s3_file(
+        &self,
+        channel_id: u64,
+        path: &str,
+        data: &[u8],
+        options: &UploadS3FileOptions,
+    ) -> Result<S3UploadResult, Error> {
+        crate::api::upload_s3_file(self, channel_id, path, data, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn download_s3_file(
+        &self,
+        channel_id: u64,
+        path: &str,
+        options: &DownloadS3FileOptions,
+    ) -> Result<Vec<u8>, Error> {
+        crate::api::download_s3_file(self, channel_id, path, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn download_s3_file_to_writer<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        channel_id: u64,
+        path: &str,
+        dest: W,
+        options: &DownloadS3FileOptions,
+    ) -> Result<(), Error> {
+        crate::api::download_s3_file_to_writer(self, channel_id, path, dest, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn upload_s3_avatar(
+        &self,
+        data: &[u8],
+        options: &S3AvatarOptions,
+    ) -> Result<String, Error> {
+        crate::api::upload_s3_avatar(self, data, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn download_s3_avatar(
+        &self,
+        uid: &str,
+        options: &S3AvatarOptions,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        crate::api::download_s3_avatar(self, uid, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn remove_s3_avatar(&self, options: &S3AvatarOptions) -> Result<(), Error> {
+        crate::api::remove_s3_avatar(self, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn upload_s3_icon(
+        &self,
+        data: &[u8],
+        options: &S3AvatarOptions,
+    ) -> Result<u32, Error> {
+        crate::api::upload_s3_icon(self, data, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn download_s3_icon(
+        &self,
+        icon_id: u32,
+        options: &S3AvatarOptions,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        crate::api::download_s3_icon(self, icon_id, options).await
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn remove_s3_icon(
+        &self,
+        icon_id: u32,
+        options: &S3FileOptions,
+    ) -> Result<(), Error> {
+        crate::api::remove_s3_icon(self, icon_id, options).await
     }
 }
 

@@ -115,6 +115,39 @@ pub fn parse_i10(s: &str) -> i32 {
     s.parse().unwrap_or(0)
 }
 
+pub(crate) fn parse_f64(s: &str) -> f64 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() => v,
+        _ => 0.0,
+    }
+}
+
+pub(crate) fn parse_u64_num(s: &str) -> u64 {
+    if s.is_empty() {
+        return 0;
+    }
+    if let Ok(v) = s.parse::<u64>() {
+        return v;
+    }
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => v.round() as u64,
+        _ => 0,
+    }
+}
+
+/// Convert a millisecond duration into whole wire seconds, matching `teamspeak-js` `toWireDuration`:
+/// `0` stays `0`; any positive duration under 1000ms rounds up to `1` so a short duration never becomes `0` (permanent/never).
+pub(crate) fn to_wire_seconds(ms: u64) -> u64 {
+    if ms == 0 {
+        return 0;
+    }
+    let secs = ms.saturating_add(500) / 1000;
+    secs.max(1)
+}
+
 pub fn split_command_rows(line: &str) -> Vec<String> {
     if !line.contains('|') {
         return vec![line.to_string()];

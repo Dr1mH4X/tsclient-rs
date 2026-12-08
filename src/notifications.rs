@@ -504,6 +504,19 @@ fn handle_text_message(
     NotificationResult::TextMessage { message }
 }
 
+fn normalize_transfer_ip(raw: Option<&String>) -> Option<String> {
+    let trimmed = raw?.trim();
+    let host = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if host.is_empty() || host == "0.0.0.0" || host == "::" {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
 fn handle_start_upload(params: &HashMap<String, String>) -> FileUploadInfo {
     FileUploadInfo {
         client_file_transfer_id: parse_u16(
@@ -514,7 +527,9 @@ fn handle_start_upload(params: &HashMap<String, String>) -> FileUploadInfo {
         ),
         file_transfer_key: params.get("ftkey").cloned().unwrap_or_default(),
         port: parse_u16(params.get("port").map(|s| s.as_str()).unwrap_or("")),
+        size: parse_u64(params.get("size").map(|s| s.as_str()).unwrap_or("")),
         seek_position: parse_u64(params.get("seekpos").map(|s| s.as_str()).unwrap_or("")),
+        ip: normalize_transfer_ip(params.get("ip")),
     }
 }
 
@@ -529,6 +544,8 @@ fn handle_start_download(params: &HashMap<String, String>) -> FileDownloadInfo {
         file_transfer_key: params.get("ftkey").cloned().unwrap_or_default(),
         port: parse_u16(params.get("port").map(|s| s.as_str()).unwrap_or("")),
         size: parse_u64(params.get("size").map(|s| s.as_str()).unwrap_or("")),
+        seek_position: parse_u64(params.get("seekpos").map(|s| s.as_str()).unwrap_or("")),
+        ip: normalize_transfer_ip(params.get("ip")),
     }
 }
 
