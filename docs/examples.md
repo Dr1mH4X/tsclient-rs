@@ -10,7 +10,7 @@ use tsclient_rs::*;
 async fn main() -> Result<(), tsclient_rs::Error> {
     let identity = generateIdentity(8);
 
-    let client = Client::new(
+    let mut client = Client::new(
         identity,
         "127.0.0.1:9987".to_string(),
         "MyBot".to_string(),
@@ -78,7 +78,7 @@ use tsclient_rs::*;
 #[tokio::main]
 async fn main() -> Result<(), tsclient_rs::Error> {
     let identity = generateIdentity(8);
-    let client = Client::new(
+    let mut client = Client::new(
         identity,
         "127.0.0.1:9987".to_string(),
         "MyBot".to_string(),
@@ -89,8 +89,9 @@ async fn main() -> Result<(), tsclient_rs::Error> {
     client.on_voice_data(Arc::new(|event| {
         if let Event::VoiceData(ref vd) = event {
             println!(
-                "Voice from client {}, seq: {}, codec: {}, whisper: {}, bytes: {}, at: {:?}",
+                "Voice from client {} (session {}), seq: {}, codec: {}, whisper: {}, bytes: {}, at: {:?}",
                 vd.client_id,
+                vd.session,
                 vd.seq,
                 vd.codec,
                 vd.whisper,
@@ -104,9 +105,9 @@ async fn main() -> Result<(), tsclient_rs::Error> {
     client.connect().await?;
     client.wait_connected(None).await?;
 
-    // Send voice data (Opus encoded)
+    // Send voice data (Opus encoded; max 484 bytes per frame)
     let opus_frame: Vec<u8> = vec![/* Opus-encoded audio data */];
-    client.send_voice(opus_frame, 4); // codec 4 = Speex, 5 = Opus
+    client.send_voice(opus_frame, 4)?; // codec 4 = Opus Voice, 5 = Opus Music
 
     client.disconnect().await?;
     Ok(())
@@ -127,8 +128,13 @@ let exported = identity.export_string();
 // Import from a previously exported string
 let restored = identityFromString(&exported);
 
-// Get UID from public key
-let uid = getUidFromPublicKey(&identity.public_key);
+// Get UID from public key (SHA-1 default for TS3; SHA-256 for TS6)
+let ts3_uid = getUidFromPublicKey(&identity.public_key);
+let ts6_uid = identity.uid(UidAlgorithm::Sha256);
+
+// After connecting, `client.uid()` automatically uses the server's UID algorithm:
+// let caps = client.server_capabilities();
+// let active_uid = client.uid();
 ```
 
 ## Command Examples

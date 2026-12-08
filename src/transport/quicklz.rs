@@ -1,4 +1,6 @@
 const TABLE_SIZE: usize = 4096;
+const MAX_DECOMPRESSED_SIZE: usize = 1 << 20;
+const MAX_EXPANSION: usize = 128;
 
 struct QlzState {
     control: u32,
@@ -21,16 +23,21 @@ impl Qlz {
     pub fn decompress(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
         let (header_len, decompressed_size, flags) = parse_qlz_header(data)?;
 
-        let mut dest = vec![0u8; decompressed_size];
-
         if flags & 0x01 == 0 {
-            // 与 JS `dest.set(data.slice(headerLen, headerLen + decompressedSize))` 对应：
-            // slice 超出 data 长度时截断，set 只复制可用部分，剩余保持 0
-            let src = &data[header_len..];
-            let n = src.len().min(decompressed_size);
-            dest[..n].copy_from_slice(&src[..n]);
-            return Ok(dest);
+            if header_len + decompressed_size > data.len() {
+                return Err("QuickLZ: stored block is shorter than its declared size".to_string());
+            }
+            return Ok(data[header_len..header_len + decompressed_size].to_vec());
         }
+
+        let compressed_body = data.len() - header_len;
+        if decompressed_size > compressed_body.saturating_mul(MAX_EXPANSION) {
+            return Err(format!(
+                "QuickLZ: declared size {decompressed_size} exceeds expansion bound for {compressed_body} bytes"
+            ));
+        }
+
+        let mut dest = vec![0u8; decompressed_size];
 
         self.hashtable.fill(0);
 
@@ -194,6 +201,12 @@ fn parse_qlz_header(data: &[u8]) -> Result<(usize, usize, u8), String> {
     } else {
         data[2] as usize
     };
+
+    if decompressed_size > MAX_DECOMPRESSED_SIZE {
+        return Err(format!(
+            "QuickLZ: declared size {decompressed_size} exceeds {MAX_DECOMPRESSED_SIZE}"
+        ));
+    }
 
     Ok((header_len, decompressed_size, flags))
 }

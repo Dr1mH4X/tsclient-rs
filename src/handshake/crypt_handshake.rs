@@ -4,7 +4,8 @@ use rand::Rng;
 
 use crate::Error;
 use crate::command::build_command_ordered;
-use crate::crypto::crypt::{AnsweredInit1Challenge, Crypt};
+use crate::crypto::crypt::{AnsweredInit1Challenge, Crypt, MAX_RSA_CHALLENGE_LEVEL};
+use crate::errors::PuzzleTooHardError;
 
 pub const INIT_VERSION: u32 = 1566914096;
 
@@ -128,7 +129,13 @@ fn build_init1_step4_packet(crypt: &mut Crypt, data: &[u8]) -> Result<Option<Vec
         return Ok(None);
     }
 
-    let level = u32::from_be_bytes(data[1 + 128..1 + 128 + 4].try_into().unwrap()) as i32;
+    let level = u32::from_be_bytes(data[1 + 128..1 + 128 + 4].try_into().unwrap());
+    if level > MAX_RSA_CHALLENGE_LEVEL {
+        return Err(Error::PuzzleTooHard(PuzzleTooHardError::new(
+            level,
+            MAX_RSA_CHALLENGE_LEVEL,
+        )));
+    }
     let y = crypt.solve_rsa_challenge(data, 1, level)?;
 
     let alpha_tmp: [u8; 10] = rand::rngs::OsRng.r#gen();
@@ -278,8 +285,30 @@ mod tests {
         assert!(process_init1(&mut crypt, Some(&[])).unwrap().is_none());
 
         let zero_mod = make_step3_challenge(1, false);
-        assert!(process_init1(&mut crypt, Some(&zero_mod)).is_err());
+        assert!(matches!(
+            process_init1(&mut crypt, Some(&zero_mod)),
+            Err(Error::Handshake(_))
+        ));
         assert!(crypt.alpha_tmp.is_empty());
         assert!(crypt.answered_init1_challenge.is_none());
+    }
+
+    #[test]
+    fn rejects_rsa_puzzle_above_max_level_without_solving() {
+        let mut crypt = Crypt::new(generate_identity(0));
+        for level in [MAX_RSA_CHALLENGE_LEVEL + 1, u32::MAX] {
+            let too_hard = make_step3_challenge(level, true);
+            let err = process_init1(&mut crypt, Some(&too_hard))
+                .expect_err("over-cap RSA puzzle must return PuzzleTooHardError");
+            assert!(matches!(
+                err,
+                Error::PuzzleTooHard(PuzzleTooHardError {
+                    level: got,
+                    max_level: MAX_RSA_CHALLENGE_LEVEL,
+                }) if got == level
+            ));
+            assert!(crypt.alpha_tmp.is_empty());
+            assert!(crypt.answered_init1_challenge.is_none());
+        }
     }
 }

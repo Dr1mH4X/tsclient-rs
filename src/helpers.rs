@@ -1,3 +1,101 @@
+use std::net::Ipv6Addr;
+
+use base64::Engine as _;
+use sha1::{Digest as _, Sha1};
+
+use crate::Error;
+use crate::errors::InvalidAddressError;
+
+/// Encode a password for the TeamSpeak voice command protocol:
+/// empty string stays empty; non-empty string becomes `base64(sha1(utf8_bytes))`.
+pub fn hash_password(password: &str) -> String {
+    if password.is_empty() {
+        return String::new();
+    }
+    let digest = Sha1::digest(password.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(digest)
+}
+
+/// Extract the leading major version number from a `virtualserver_version` string.
+pub(crate) fn parse_major_version(version: &str) -> Option<u32> {
+    let trimmed = version.trim_start();
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    trimmed[..digits].parse::<u32>().ok()
+}
+
+/// Parse a TeamSpeak address without confusing an IPv6 colon for a port separator.
+pub(crate) fn split_host_port<'a>(address: &'a str, default_port: &'a str) -> (&'a str, &'a str) {
+    let input = address.trim();
+    if let Some(rest) = input.strip_prefix('[') {
+        if let Some(closing) = rest.find(']') {
+            let host = &rest[..closing];
+            let suffix = &rest[closing + 1..];
+            if let Some(port) = suffix.strip_prefix(':') {
+                if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+                    return (host, port);
+                }
+            }
+            if suffix.is_empty() {
+                return (host, default_port);
+            }
+        }
+    }
+
+    if input.parse::<Ipv6Addr>().is_ok() {
+        return (input, default_port);
+    }
+
+    if let Some(last_colon) = input.rfind(':') {
+        let candidate_port = &input[last_colon + 1..];
+        if !candidate_port.is_empty()
+            && candidate_port.bytes().all(|b| b.is_ascii_digit())
+            && input.find(':') == Some(last_colon)
+        {
+            return (&input[..last_colon], candidate_port);
+        }
+    }
+
+    (input, default_port)
+}
+
+fn has_invalid_host_char(host: &str) -> bool {
+    host.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '/' | '?' | '#' | '@' | '[' | ']' | '\\')
+    })
+}
+
+/// Parse and validate a connect target address (host and port 1..=65535).
+pub(crate) fn parse_connect_address(address: &str) -> Result<(String, u16), Error> {
+    let (host, port_str) = split_host_port(address, "9987");
+    if host.is_empty() {
+        return Err(Error::InvalidAddress(InvalidAddressError::new(
+            address, "no host",
+        )));
+    }
+    if has_invalid_host_char(host) || (host.contains(':') && host.parse::<Ipv6Addr>().is_err()) {
+        return Err(Error::InvalidAddress(InvalidAddressError::new(
+            address,
+            "not a host name, IP address or host:port",
+        )));
+    }
+    let port = port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p >= 1)
+        .ok_or_else(|| {
+            Error::InvalidAddress(InvalidAddressError::new(
+                address,
+                format!("port {port_str} is not from 1 to 65535"),
+            ))
+        })?;
+    Ok((host.to_string(), port))
+}
+
 pub fn parse_u64(s: &str) -> u64 {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return 0;
@@ -159,5 +257,54 @@ mod tests {
             result,
             vec!["clid=110 cid=20", "cid=20 clid=111", "cid=30 clid=112",]
         );
+    }
+
+    #[test]
+    fn hash_password_keeps_empty_and_hashes_utf8_with_sha1_base64() {
+        assert_eq!(hash_password(""), "");
+        // SHA-1("secret") = e5e9fa1ba31ecd1ae84f75caaa474f3a663f05f4 -> base64
+        assert_eq!(hash_password("secret"), "5en6G6MezRroT3XKqkdPOmY/BfQ=");
+        // UTF-8 multi-byte password matches base64(sha1(utf8_bytes)).
+        let expected_utf8 =
+            base64::engine::general_purpose::STANDARD.encode(Sha1::digest("密码123".as_bytes()));
+        assert_eq!(hash_password("密码123"), expected_utf8);
+    }
+
+    #[test]
+    fn parse_connect_address_accepts_valid_hosts_and_rejects_malformed_addresses() {
+        assert_eq!(
+            parse_connect_address("127.0.0.1:9987").unwrap(),
+            ("127.0.0.1".to_string(), 9987)
+        );
+        assert_eq!(
+            parse_connect_address("voice.example.com").unwrap(),
+            ("voice.example.com".to_string(), 9987)
+        );
+        assert_eq!(
+            parse_connect_address("[2001:db8::1]:9988").unwrap(),
+            ("2001:db8::1".to_string(), 9988)
+        );
+        assert_eq!(
+            parse_connect_address("2001:db8::1").unwrap(),
+            ("2001:db8::1".to_string(), 9987)
+        );
+
+        for invalid in [
+            "127.0.0.1:70000",
+            "127.0.0.1:0",
+            "[::1]:99999",
+            "",
+            "  ",
+            "bad host:9987",
+            "127.0.0.1:abc",
+            "[]",
+            ":9987",
+        ] {
+            let err = parse_connect_address(invalid).expect_err(invalid);
+            assert!(
+                matches!(err, Error::InvalidAddress(_)),
+                "expected InvalidAddress for {invalid:?}, got {err:?}"
+            );
+        }
     }
 }

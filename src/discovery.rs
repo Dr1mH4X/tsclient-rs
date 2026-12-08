@@ -300,7 +300,9 @@ impl AddrResolver for Resolver {
         signal: Option<&AbortSignal>,
     ) -> Result<Vec<ResolvedAddr>, Error> {
         if addr.is_empty() {
-            return Err(Error::Teamspeak("empty address".into()));
+            return Err(Error::InvalidAddress(
+                crate::errors::InvalidAddressError::new(addr, "no host"),
+            ));
         }
 
         if let Some(cached) = self.get_valid_cache(addr) {

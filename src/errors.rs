@@ -270,6 +270,95 @@ impl fmt::Display for CryptoInitError {
 
 impl std::error::Error for CryptoInitError {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidAddressError {
+    pub address: String,
+    pub reason: String,
+}
+
+impl InvalidAddressError {
+    pub fn new(address: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for InvalidAddressError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid address {:?}: {}", self.address, self.reason)
+    }
+}
+
+impl std::error::Error for InvalidAddressError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeError(pub String);
+
+impl HandshakeError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for HandshakeError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PuzzleTooHardError {
+    pub level: u32,
+    pub max_level: u32,
+}
+
+impl PuzzleTooHardError {
+    pub fn new(level: u32, max_level: u32) -> Self {
+        Self { level, max_level }
+    }
+}
+
+impl fmt::Display for PuzzleTooHardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the server's RSA puzzle asks for {} squarings, more than the {} allowed",
+            self.level, self.max_level
+        )
+    }
+}
+
+impl std::error::Error for PuzzleTooHardError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionTimeoutError;
+
+impl fmt::Display for ConnectionTimeoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "connection timed out: the server stopped answering")
+    }
+}
+
+impl std::error::Error for ConnectionTimeoutError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionStalledError;
+
+impl fmt::Display for ConnectionStalledError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "connection stalled: a command from the server never arrived"
+        )
+    }
+}
+
+impl std::error::Error for ConnectionStalledError {}
+
 #[derive(Debug, Clone)]
 pub struct InvalidIdentityError(pub String);
 
@@ -336,6 +425,26 @@ pub enum Error {
 
     #[error("{0}")]
     InvalidIdentity(String),
+
+    #[error("{0}")]
+    InvalidAddress(InvalidAddressError),
+
+    #[error("{0}")]
+    Handshake(HandshakeError),
+
+    #[error("{0}")]
+    PuzzleTooHard(PuzzleTooHardError),
+
+    #[error("connection timed out: the server stopped answering")]
+    ConnectionTimeout,
+
+    #[error("connection stalled: a command from the server never arrived")]
+    ConnectionStalled,
+
+    #[error(
+        "a voice frame is at most {max_size} bytes, not {size}: the server drops a larger one"
+    )]
+    VoiceFrameTooLarge { size: usize, max_size: usize },
 }
 
 impl Error {
@@ -431,6 +540,36 @@ impl From<CryptoInitError> for Error {
 impl From<InvalidIdentityError> for Error {
     fn from(e: InvalidIdentityError) -> Self {
         Error::InvalidIdentity(e.0)
+    }
+}
+
+impl From<InvalidAddressError> for Error {
+    fn from(e: InvalidAddressError) -> Self {
+        Error::InvalidAddress(e)
+    }
+}
+
+impl From<HandshakeError> for Error {
+    fn from(e: HandshakeError) -> Self {
+        Error::Handshake(e)
+    }
+}
+
+impl From<PuzzleTooHardError> for Error {
+    fn from(e: PuzzleTooHardError) -> Self {
+        Error::PuzzleTooHard(e)
+    }
+}
+
+impl From<ConnectionTimeoutError> for Error {
+    fn from(_: ConnectionTimeoutError) -> Self {
+        Error::ConnectionTimeout
+    }
+}
+
+impl From<ConnectionStalledError> for Error {
+    fn from(_: ConnectionStalledError) -> Self {
+        Error::ConnectionStalled
     }
 }
 
@@ -600,5 +739,38 @@ mod tests {
             "removed from the server: banned from server permanently"
         );
         assert_eq!(NotConnectedError.to_string(), "not connected");
+    }
+
+    #[test]
+    fn structured_transport_and_handshake_errors_format_and_convert() {
+        let invalid_addr: Error = InvalidAddressError::new("127.0.0.1:0", "bad port").into();
+        assert!(matches!(invalid_addr, Error::InvalidAddress(_)));
+        assert_eq!(
+            invalid_addr.to_string(),
+            "invalid address \"127.0.0.1:0\": bad port"
+        );
+
+        let handshake: Error = HandshakeError::new("bad proof").into();
+        assert!(matches!(handshake, Error::Handshake(_)));
+        assert_eq!(handshake.to_string(), "bad proof");
+
+        let puzzle: Error = PuzzleTooHardError::new(5_000_000, 4_000_000).into();
+        assert!(matches!(
+            puzzle,
+            Error::PuzzleTooHard(PuzzleTooHardError {
+                level: 5_000_000,
+                max_level: 4_000_000
+            })
+        ));
+        assert!(puzzle.to_string().contains("5000000"));
+        assert!(puzzle.to_string().contains("4000000"));
+
+        let timeout: Error = ConnectionTimeoutError.into();
+        assert!(matches!(timeout, Error::ConnectionTimeout));
+        assert_eq!(timeout.to_string(), ConnectionTimeoutError.to_string());
+
+        let stalled: Error = ConnectionStalledError.into();
+        assert!(matches!(stalled, Error::ConnectionStalled));
+        assert_eq!(stalled.to_string(), ConnectionStalledError.to_string());
     }
 }

@@ -7,11 +7,15 @@ use std::collections::HashMap;
 use super::eax::EAX;
 use super::identity::Identity;
 use crate::Error;
+use crate::errors::{HandshakeError, PuzzleTooHardError};
 
 const FAKE_SIGNATURE_SIZE: usize = 8;
 const IV_ALPHA_SIZE: usize = 10;
 const INIT1_PACKET_TYPE: u8 = 8;
 const PACKET_TYPE_MASK: u8 = 0x0f;
+
+/// Maximum RSA squarings accepted in the Init1 puzzle (aligned with `teamspeak-js`).
+pub const MAX_RSA_CHALLENGE_LEVEL: u32 = 4_000_000;
 
 const INIT1_MAC: &[u8] = b"TS3INIT1";
 
@@ -67,13 +71,18 @@ impl Crypt {
         &self,
         data: &[u8],
         offset: usize,
-        level: i32,
+        level: u32,
     ) -> Result<Vec<u8>, Error> {
-        if level < 0 || level > 1_000_000 {
-            return Err(Error::Teamspeak("RSA challenge level out of range".into()));
+        if level > MAX_RSA_CHALLENGE_LEVEL {
+            return Err(Error::PuzzleTooHard(PuzzleTooHardError::new(
+                level,
+                MAX_RSA_CHALLENGE_LEVEL,
+            )));
         }
         if offset.checked_add(128).is_none_or(|end| data.len() < end) {
-            return Err(Error::Teamspeak("RSA challenge data too short".into()));
+            return Err(Error::Handshake(HandshakeError::new(
+                "RSA challenge data too short",
+            )));
         }
 
         let x_bytes = &data[offset..offset + 64];
@@ -82,7 +91,9 @@ impl Crypt {
         let y = bytes_to_bigint(x_bytes);
         let n = bytes_to_bigint(n_bytes);
         if n == num_bigint::BigInt::ZERO {
-            return Err(Error::Teamspeak("RSA challenge modulus is zero".into()));
+            return Err(Error::Handshake(HandshakeError::new(
+                "RSA challenge modulus is zero",
+            )));
         }
 
         let mut y = y;
@@ -94,15 +105,16 @@ impl Crypt {
     }
 
     pub fn init_crypto(&mut self, alpha: &str, beta: &str, omega: &str) -> Result<(), Error> {
-        let alpha_bytes =
-            base64_decode(alpha).ok_or_else(|| Error::Teamspeak("invalid alpha base64".into()))?;
-        let beta_bytes =
-            base64_decode(beta).ok_or_else(|| Error::Teamspeak("invalid beta base64".into()))?;
-        let omega_bytes =
-            base64_decode(omega).ok_or_else(|| Error::Teamspeak("invalid omega base64".into()))?;
+        let alpha_bytes = base64_decode(alpha)
+            .ok_or_else(|| Error::Handshake(HandshakeError::new("invalid alpha base64")))?;
+        let beta_bytes = base64_decode(beta)
+            .ok_or_else(|| Error::Handshake(HandshakeError::new("invalid beta base64")))?;
+        let omega_bytes = base64_decode(omega)
+            .ok_or_else(|| Error::Handshake(HandshakeError::new("invalid omega base64")))?;
 
-        let server_pub = super::identity::import_public_key(&omega_bytes)?;
-        let shared_secret = self.get_shared_secret(&server_pub);
+        let server_pub = super::identity::import_public_key(&omega_bytes)
+            .map_err(|e| Error::Handshake(HandshakeError::new(format!("invalid server public key: {e}"))))?;
+        let shared_secret = self.get_shared_secret(&server_pub)?;
 
         self.set_shared_secret(&alpha_bytes, &beta_bytes, &shared_secret)?;
         Ok(())
@@ -114,21 +126,22 @@ impl Crypt {
         beta: &[u8],
         shared_key: &[u8],
     ) -> Result<(), Error> {
-        if alpha.len() != IV_ALPHA_SIZE || beta.is_empty() {
-            return Err(Error::Teamspeak("invalid alpha or beta length".into()));
+        if alpha.len() != IV_ALPHA_SIZE
+            || beta.is_empty()
+            || IV_ALPHA_SIZE + beta.len() > shared_key.len()
+        {
+            return Err(Error::Handshake(HandshakeError::new(
+                "alpha, beta and the shared secret do not fit together",
+            )));
         }
 
         self.cached_keys.clear();
         self.iv_struct = Vec::with_capacity(IV_ALPHA_SIZE + beta.len());
         for i in 0..IV_ALPHA_SIZE {
-            let a = shared_key.get(i).copied().unwrap_or(0);
-            let b = alpha[i];
-            self.iv_struct.push(a ^ b);
+            self.iv_struct.push(shared_key[i] ^ alpha[i]);
         }
         for i in 0..beta.len() {
-            let a = shared_key.get(IV_ALPHA_SIZE + i).copied().unwrap_or(0);
-            let b = beta[i];
-            self.iv_struct.push(a ^ b);
+            self.iv_struct.push(shared_key[IV_ALPHA_SIZE + i] ^ beta[i]);
         }
 
         let hash = Sha1::digest(&self.iv_struct);
@@ -144,9 +157,14 @@ impl Crypt {
         generation_id: u32,
         packet_type: u8,
         dummy: bool,
-    ) -> (Vec<u8>, Vec<u8>) {
+    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
         if dummy {
-            return (DUMMY_KEY.to_vec(), DUMMY_NONCE.to_vec());
+            return Ok((DUMMY_KEY.to_vec(), DUMMY_NONCE.to_vec()));
+        }
+        if !self.crypto_init_complete {
+            return Err(Error::Handshake(HandshakeError::new(
+                "no session key before crypto init completes",
+            )));
         }
 
         let cache_key = make_cache_key(from_server, packet_type, generation_id);
@@ -170,7 +188,7 @@ impl Crypt {
         key[0] ^= ((packet_id >> 8) & 0xff) as u8;
         key[1] ^= (packet_id & 0xff) as u8;
 
-        (key, kn.nonce.clone())
+        Ok((key, kn.nonce.clone()))
     }
 
     pub fn encrypt(
@@ -190,7 +208,7 @@ impl Crypt {
             return Ok((plaintext.to_vec(), self.fake_signature.clone()));
         }
 
-        let (key, nonce) = self.get_key_nonce(false, packet_id, generation_id, packet_type, dummy);
+        let (key, nonce) = self.get_key_nonce(false, packet_id, generation_id, packet_type, dummy)?;
         let eax = EAX::new(&key)?;
         Ok(eax.encrypt(&nonce, header, plaintext))
     }
@@ -217,20 +235,22 @@ impl Crypt {
             return Ok(ciphertext.to_vec());
         }
 
-        let (key, nonce) = self.get_key_nonce(true, packet_id, generation_id, packet_type, dummy);
+        let (key, nonce) = self.get_key_nonce(true, packet_id, generation_id, packet_type, dummy)?;
         let eax = EAX::new(&key)?;
         eax.decrypt(&nonce, header, ciphertext, tag)
     }
 
-    fn get_shared_secret(&self, server_pub: &[u8; 65]) -> Vec<u8> {
+    fn get_shared_secret(&self, server_pub: &[u8; 65]) -> Result<Vec<u8>, Error> {
         use p256::{PublicKey, SecretKey};
 
-        let secret = SecretKey::from_slice(&self.identity.private_key).unwrap();
-        let pub_key = PublicKey::from_sec1_bytes(server_pub).unwrap();
+        let secret = SecretKey::from_slice(&self.identity.private_key)
+            .map_err(|_| Error::Handshake(HandshakeError::new("invalid client private key")))?;
+        let pub_key = PublicKey::from_sec1_bytes(server_pub)
+            .map_err(|_| Error::Handshake(HandshakeError::new("invalid server public key point")))?;
         let shared_point =
             p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), pub_key.as_affine());
         let raw_secret = shared_point.raw_secret_bytes();
-        Sha1::digest(raw_secret).to_vec()
+        Ok(Sha1::digest(raw_secret).to_vec())
     }
 }
 
@@ -300,6 +320,12 @@ mod tests {
         );
         assert!(!crypt.crypto_init_complete);
 
+        assert!(matches!(
+            crypt.set_shared_secret(&[1u8; 10], &[2u8; 11], &[3u8; 20]),
+            Err(Error::Handshake(_))
+        ));
+        assert!(!crypt.crypto_init_complete);
+
         assert!(
             crypt
                 .set_shared_secret(&[1u8; 10], &[2u8; 1], &[3u8; 20])
@@ -309,12 +335,40 @@ mod tests {
     }
 
     #[test]
+    fn get_key_nonce_refuses_session_key_before_crypto_init_complete() {
+        let mut crypt = Crypt::new(generate_identity(0));
+        assert!(matches!(
+            crypt.get_key_nonce(true, 1, 0, 2, false),
+            Err(Error::Handshake(_))
+        ));
+        assert!(crypt.get_key_nonce(true, 1, 0, 2, true).is_ok());
+    }
+
+    #[test]
+    fn solve_rsa_challenge_enforces_max_level_and_returns_puzzle_too_hard() {
+        let crypt = Crypt::new(generate_identity(0));
+        let mut data = vec![0u8; 128];
+        data[63] = 3;
+        data[127] = 17;
+        let err = crypt
+            .solve_rsa_challenge(&data, 0, MAX_RSA_CHALLENGE_LEVEL + 1)
+            .expect_err("over-cap level must fail");
+        assert!(matches!(
+            err,
+            Error::PuzzleTooHard(PuzzleTooHardError {
+                level,
+                max_level: MAX_RSA_CHALLENGE_LEVEL,
+            }) if level == MAX_RSA_CHALLENGE_LEVEL + 1
+        ));
+    }
+
+    #[test]
     fn set_shared_secret_clears_cached_keys() {
         let mut crypt = Crypt::new(generate_identity(0));
         crypt
             .set_shared_secret(&[1u8; 10], &[2u8; 10], &[3u8; 20])
             .unwrap();
-        let first = crypt.get_key_nonce(true, 1, 0, 2, false);
+        let first = crypt.get_key_nonce(true, 1, 0, 2, false).unwrap();
 
         let alpha = [7u8; 10];
         let beta = [8u8; 10];
@@ -324,8 +378,8 @@ mod tests {
         let mut reference = Crypt::new(generate_identity(0));
         reference.set_shared_secret(&alpha, &beta, &secret).unwrap();
 
-        let second = crypt.get_key_nonce(true, 1, 0, 2, false);
+        let second = crypt.get_key_nonce(true, 1, 0, 2, false).unwrap();
         assert_ne!(second, first);
-        assert_eq!(second, reference.get_key_nonce(true, 1, 0, 2, false));
+        assert_eq!(second, reference.get_key_nonce(true, 1, 0, 2, false).unwrap());
     }
 }

@@ -597,6 +597,7 @@ pub struct PokeEvent {
 
 #[derive(Debug, Clone)]
 pub struct VoiceData {
+    pub session: u64,
     pub client_id: i32,
     pub codec: i32,
     pub data: Bytes,

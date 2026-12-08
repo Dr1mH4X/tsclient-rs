@@ -116,7 +116,18 @@ pub async fn send_text_message(
             ("msg", message),
         ],
     );
-    client.send_command_no_wait(&cmd).await
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+pub(crate) fn build_client_move_command(clid: i32, channel_id: u64, password: &str) -> String {
+    let clid_str = clid.to_string();
+    let cid_str = channel_id.to_string();
+    let hashed = helpers::hash_password(password);
+    let mut params = vec![("clid", clid_str.as_str()), ("cid", cid_str.as_str())];
+    if !hashed.is_empty() {
+        params.push(("cpw", hashed.as_str()));
+    }
+    build_command_ordered("clientmove", &params)
 }
 
 /// Move a client to a different channel.
@@ -126,17 +137,7 @@ pub async fn client_move(
     channel_id: u64,
     password: &str,
 ) -> Result<(), Error> {
-    let mut params = vec![("clid", clid.to_string()), ("cid", channel_id.to_string())];
-    if !password.is_empty() {
-        params.push(("cpw", password.to_string()));
-    }
-    let cmd = build_command_ordered(
-        "clientmove",
-        &params
-            .iter()
-            .map(|(k, v)| (*k, v.as_str()))
-            .collect::<Vec<_>>(),
-    );
+    let cmd = build_client_move_command(clid, channel_id, password);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
@@ -294,7 +295,9 @@ pub async fn list_clients(
         .await
     {
         Ok(rows) => rows,
-        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => return Ok(Vec::new()),
+        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
+            return Ok(Vec::new());
+        }
         Err(err) => return Err(err),
     };
     Ok(data.iter().filter_map(parse_client).collect())
@@ -767,6 +770,20 @@ mod icon_tests {
                 }
             ),
             "clientfind pattern=Bob -cid -chuid"
+        );
+    }
+
+    #[test]
+    fn client_move_omits_empty_cpw_and_hashes_non_empty_password() {
+        assert_eq!(build_client_move_command(7, 42, ""), "clientmove clid=7 cid=42");
+
+        // SHA-1("secret") base64 is "5en6G6MezRroT3XKqkdPOmY/BfQ="; '/' escapes as '\/'.
+        let cmd = build_client_move_command(7, 42, "secret");
+        assert_eq!(cmd, "clientmove clid=7 cid=42 cpw=5en6G6MezRroT3XKqkdPOmY\\/BfQ=");
+        let parsed = crate::command::parse_command(&cmd).expect("valid command");
+        assert_eq!(
+            parsed.params.get("cpw").map(String::as_str),
+            Some("5en6G6MezRroT3XKqkdPOmY/BfQ=")
         );
     }
 }

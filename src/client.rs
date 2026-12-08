@@ -18,10 +18,11 @@ use crate::commands::{self, CommandTracker};
 use crate::connection_info::build_set_connection_info;
 use crate::crypto::{Crypt, Identity};
 use crate::discovery::Resolver;
-use crate::errors::RemovedError;
+use crate::errors::{HandshakeError, RemovedError};
 use crate::events::{build_command_chain, build_event_chain};
 use crate::helpers::split_command_rows;
 use crate::notifications::{NotificationResult, handle_notification};
+use crate::server_info::{ServerCapabilities, unknown_server_capabilities};
 use crate::throttle::CommandThrottle;
 use crate::transfer::{self, FileTransferTracker, FtNotification};
 use crate::transport::{
@@ -56,6 +57,9 @@ const MAX_QUEUED_SERIAL_EVENTS: usize = 256;
 
 /// 插件命令串行队列容量上限。
 const MAX_QUEUED_PLUGIN_COMMANDS: usize = 1024;
+
+/// The only commands accepted before crypto init completes (when packets still use the public dummy key).
+const PRE_INIT_COMMANDS: &[&str] = &["clientinitiv", "initivexpand2", "error"];
 
 /// 统一有序串行队列容量上限：所有客户端事件、频道事件、视图事件与被踢事件共享此队列，
 /// 严格按收包先后顺序依次派发，且回调执行时不持有任何内部锁。
@@ -437,12 +441,14 @@ pub(crate) struct ClientInner {
     pub(crate) client_init_options: ClientInitOptions,
     pub(crate) status: ClientStatus,
     pub(crate) connection_epoch: u64,
+    pub(crate) session_count: u64,
+    pub(crate) capabilities: ServerCapabilities,
     pub(crate) cmd_track: CommandTracker,
     own_permissions: HashMap<u32, i32>,
     pub(crate) ft_track: FileTransferTracker,
     pub(crate) view: Arc<RwLock<ViewStore>>,
     server_properties: Option<HashMap<String, String>>,
-    pub(crate) connected_wakers: Vec<(u64, oneshot::Sender<()>)>,
+    pub(crate) connected_wakers: Vec<(u64, oneshot::Sender<Result<(), Error>>)>,
     next_waker_id: u64,
     event_handlers: EventHandlers,
     ordered_events: OrderedEventDispatcher,
@@ -495,6 +501,8 @@ impl ClientInner {
             client_init_options,
             status: ClientStatus::Disconnected,
             connection_epoch: 0,
+            session_count: 0,
+            capabilities: unknown_server_capabilities(),
             cmd_track: CommandTracker::new(),
             own_permissions: HashMap::new(),
             ft_track: FileTransferTracker::new(),
@@ -524,32 +532,38 @@ impl ClientInner {
     // ---- Packet processing -------------------------------------------------------
 
     fn process_packet(&mut self, sender: &PacketSender, p: Packet) {
-        let p_type = p.type_flagged & 0x0f;
-        if p_type == 8
-        /* Init1 */
-        {
-            if self.crypt.crypto_init_complete {
-                return;
-            }
-            match crate::handshake::process_init1(&mut self.crypt, Some(&p.data)) {
-                Ok(Some(response)) => {
-                    sender.set_crypt(self.crypt.clone());
-                    sender.send_packet(PacketType::Init1, response, 0);
+        let Some(p_type) = crate::transport::packet_type(&p) else {
+            return;
+        };
+        match p_type {
+            PacketType::Init1 => {
+                if self.crypt.crypto_init_complete {
+                    return;
                 }
-                _ => {}
+                match crate::handshake::process_init1(&mut self.crypt, Some(&p.data)) {
+                    Ok(Some(response)) => {
+                        sender.set_crypt(self.crypt.clone());
+                        sender.send_packet(PacketType::Init1, response, 0);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.fail_connection(err, Some(sender));
+                    }
+                }
             }
-            return;
-        }
-
-        if (p_type == 0 /* Voice */ || p_type == 1/* VoiceWhisper */) && p.data.len() >= 5 {
-            self.handle_voice_packet(&p.data, p_type == 1, p.received_at);
-            return;
-        }
-
-        if (p_type == 2 /* Command */ || p_type == 3/* CommandLow */) && !p.data.is_empty() {
-            if let Ok(s) = String::from_utf8(p.data) {
-                self.handle_command_lines(&s, sender);
+            PacketType::Voice | PacketType::VoiceWhisper if p.data.len() >= 5 => {
+                self.handle_voice_packet(
+                    &p.data,
+                    p_type == PacketType::VoiceWhisper,
+                    p.received_at,
+                );
             }
+            PacketType::Command | PacketType::CommandLow if !p.data.is_empty() => {
+                if let Ok(s) = String::from_utf8(p.data) {
+                    self.handle_command_lines(&s, sender);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -577,6 +591,7 @@ impl ClientInner {
         let data = bytes::Bytes::copy_from_slice(&payload[5..]);
 
         let voice_data = VoiceData {
+            session: self.session_count,
             client_id,
             codec,
             data,
@@ -609,6 +624,16 @@ impl ClientInner {
                 Some(c) => c,
                 None => continue,
             };
+
+            // Before crypto init completes, packets only authenticate under the public
+            // dummy key; accept only the handshake steps and server error lines.
+            if !self.crypt.crypto_init_complete && !PRE_INIT_COMMANDS.contains(&cmd.name.as_str()) {
+                self.logger.debug(
+                    "dropped a command that arrived before crypto init",
+                    &[&cmd.name],
+                );
+                continue;
+            }
 
             if cmd.name.starts_with("notify") {
                 self.cmd_track
@@ -678,14 +703,34 @@ impl ClientInner {
 
             match cmd.name.as_str() {
                 "clientinitiv" => {
-                    crate::handshake::handle_handshake_init_iv(self, sender, &cmd.params);
-                    sender.set_crypt(self.crypt.clone());
+                    if !self.crypt.crypto_init_complete {
+                        if let Err(err) =
+                            crate::handshake::handle_handshake_init_iv(self, sender, &cmd.params)
+                        {
+                            self.fail_connection(err, Some(sender));
+                            return;
+                        }
+                    }
                 }
                 "initivexpand2" => {
-                    crate::handshake::handle_handshake_expand2(self, sender, &cmd.params);
+                    if !self.crypt.crypto_init_complete {
+                        if let Err(err) =
+                            crate::handshake::handle_handshake_expand2(self, sender, &cmd.params)
+                        {
+                            self.fail_connection(err, Some(sender));
+                            return;
+                        }
+                    }
                 }
                 "initserver" => {
-                    crate::handshake::handle_init_server(self, sender, &cmd.params);
+                    if self.status == ClientStatus::Connecting && self.crypt.crypto_init_complete {
+                        if let Err(err) =
+                            crate::handshake::handle_init_server(self, sender, &cmd.params)
+                        {
+                            self.fail_connection(err, Some(sender));
+                            return;
+                        }
+                    }
                 }
                 "channellist" => {
                     if let Some(channel) = view::parse_channel(&cmd.params) {
@@ -703,7 +748,7 @@ impl ClientInner {
                     }
                 }
                 "error" => {
-                    self.handle_error(&cmd.params);
+                    self.handle_error(&cmd.params, sender);
                 }
                 _ => {
                     let params = if cmd.name.contains('=') {
@@ -729,18 +774,26 @@ impl ClientInner {
         }
     }
 
-    fn handle_error(&mut self, params: &HashMap<String, String>) {
+    fn handle_error(&mut self, params: &HashMap<String, String>, sender: &PacketSender) {
         let (err, rc) = commands::parse_server_error(params);
         let id = params.get("id").map(|s| s.as_str()).unwrap_or("0");
         let banned_error = (id == "3329").then(|| err.clone()).flatten();
         match rc {
-            Some(rc) => self.cmd_track.resolve(rc, err),
+            Some(rc) => self.cmd_track.resolve(rc, err.clone()),
             // Reply to a command sent without `return_code`: it contributed no
             // rows, so this must not drop a live command's rows.
             None => self.cmd_track.on_untracked_reply(),
         }
 
-        if id == "3329" {
+        // A server error before the handshake finishes fails the connection attempt immediately.
+        if let Some(connect_err) = err
+            && self.status == ClientStatus::Connecting
+        {
+            self.fail_connection(connect_err, Some(sender));
+            return;
+        }
+
+        if id == "3329" && self.status == ClientStatus::Connected {
             self.pending_disconnect_error = banned_error;
             // JS: `setImmediate(() => this.disconnect().catch(() => {}))`
             // Defer the disconnect to after process_packet returns and the
@@ -1172,8 +1225,19 @@ impl ClientInner {
         if self.status == ClientStatus::Disconnected {
             return;
         }
+        if self.status == ClientStatus::Connecting {
+            let cause = err.unwrap_or_else(|| {
+                Error::Handshake(HandshakeError::new(
+                    "connection closed before the TeamSpeak handshake completed",
+                ))
+            });
+            self.fail_connection(cause, None);
+            return;
+        }
         self.status = ClientStatus::Disconnected;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
+        let reset_err = err.clone().unwrap_or(Error::NotConnected);
+        self.cmd_track.reset(reset_err);
         {
             self.view.write().unwrap().end(err.clone());
         }
@@ -1182,10 +1246,35 @@ impl ClientInner {
         self.emit_disconnected(err);
     }
 
+    pub(crate) fn fail_connection(&mut self, err: Error, sender: Option<&PacketSender>) {
+        if self.status == ClientStatus::Connected {
+            return;
+        }
+        self.cmd_track.reset(err.clone());
+        for (_, waker) in self.connected_wakers.drain(..) {
+            let _ = waker.send(Err(err.clone()));
+        }
+        if self.status == ClientStatus::Disconnected {
+            return;
+        }
+        self.status = ClientStatus::Disconnected;
+        self.connection_epoch = self.connection_epoch.wrapping_add(1);
+        if let Some(sender) = sender {
+            sender.close();
+        }
+        {
+            self.view.write().unwrap().end(Some(err.clone()));
+        }
+        self.announce_view_changed();
+        self.reset_session_metadata();
+        self.emit_disconnected(Some(err));
+    }
+
     pub(crate) fn mark_connected(&mut self) {
         self.status = ClientStatus::Connected;
+        self.session_count = self.session_count.wrapping_add(1);
         for (_, waker) in self.connected_wakers.drain(..) {
-            let _ = waker.send(());
+            let _ = waker.send(Ok(()));
         }
         self.emit_connected();
     }
@@ -1233,12 +1322,49 @@ impl ClientInner {
         }
     }
 
-    fn register_connected_waker(&mut self) -> (u64, oneshot::Receiver<()>) {
+    fn register_connected_waker(&mut self) -> (u64, oneshot::Receiver<Result<(), Error>>) {
         let id = self.next_waker_id;
         self.next_waker_id += 1;
         let (tx, rx) = oneshot::channel();
         self.connected_wakers.push((id, tx));
         (id, rx)
+    }
+}
+
+struct ConnectAttemptGuard {
+    inner: Arc<Mutex<ClientInner>>,
+    final_event_handler: Arc<Mutex<EventHandler>>,
+    sender: PacketSender,
+    waker_id: u64,
+    armed: bool,
+}
+
+impl ConnectAttemptGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ConnectAttemptGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let need_flush = if let Ok(mut inner) = self.inner.lock() {
+            inner.connected_wakers.retain(|(id, _)| *id != self.waker_id);
+            if inner.status == ClientStatus::Connecting {
+                inner.defer_events = true;
+                inner.fail_connection(Error::NotConnected, Some(&self.sender));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if need_flush {
+            Client::flush_deferred_events(&self.inner, &self.final_event_handler);
+        }
     }
 }
 
@@ -1408,6 +1534,25 @@ impl Client {
         self.inner.lock().unwrap().clid
     }
 
+    /// Monotonic count of completed connection sessions (starts at 0 before first connect).
+    /// Matches `VoiceData.session` so jitter buffers can isolate streams across reconnects.
+    pub fn session(&self) -> u64 {
+        self.inner.lock().unwrap().session_count
+    }
+
+    /// Structured server capabilities learned from `initserver`.
+    /// Before connecting, `family` is `ServerFamily::Unknown` and `uid_algorithm` is `UidAlgorithm::Sha1`.
+    pub fn server_capabilities(&self) -> ServerCapabilities {
+        self.inner.lock().unwrap().capabilities.clone()
+    }
+
+    /// This client's own `client_unique_identifier` computed with the connected server's UID hash
+    /// (SHA-1 on TS3, SHA-256 on TS6).
+    pub fn uid(&self) -> String {
+        let inner = self.inner.lock().unwrap();
+        inner.identity.uid(inner.capabilities.uid_algorithm)
+    }
+
     /// 返回当前会话生效的昵称（包含服务端重命名后的结果）。
     pub fn current_nickname(&self) -> String {
         self.inner.lock().unwrap().nickname.clone()
@@ -1502,41 +1647,49 @@ impl Client {
             }
         }
 
-        {
+        let addr = {
             let inner = self.inner.lock().unwrap();
             if inner.status != ClientStatus::Disconnected {
                 return Err(Error::AlreadyConnected);
             }
-        }
+            inner.addr.clone()
+        };
+
+        crate::helpers::parse_connect_address(&addr)?;
 
         self.reset_for_connect();
 
-        {
+        let (waker_id, connect_rx) = {
             let mut inner = self.inner.lock().unwrap();
             inner.status = ClientStatus::Connecting;
-        }
-
-        let target_addr = {
-            let inner = self.inner.lock().unwrap();
-            resolve_addr_impl(&inner.addr, &*self.resolver).await
+            inner.register_connected_waker()
         };
+        let guard_sender = self.handler.lock().unwrap().create_packet_sender();
+        let mut attempt_guard = ConnectAttemptGuard {
+            inner: Arc::clone(&self.inner),
+            final_event_handler: Arc::clone(&self.final_event_handler),
+            sender: guard_sender,
+            waker_id,
+            armed: true,
+        };
+
+        let target_addr = resolve_addr_impl(&addr, &*self.resolver).await;
         self.logger
             .info(&format!("connecting to server: {target_addr}"), &[]);
-        let connect_result = {
-            let handler = self.handler.lock().unwrap();
-            handler.connect(&target_addr).await
-        };
-        if let Err(err) = connect_result {
-            {
-                let mut inner = self.inner.lock().unwrap();
-                inner.status = ClientStatus::Disconnected;
-                inner.defer_events = true;
-                inner.view.write().unwrap().end(Some(err.clone()));
-                inner.announce_view_changed();
+        let socket = match PacketHandler::bind_socket(&target_addr).await {
+            Ok(socket) => socket,
+            Err(err) => {
+                attempt_guard.disarm();
+                {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.defer_events = true;
+                    inner.fail_connection(err.clone(), None);
+                }
+                Self::flush_deferred_events(&self.inner, &self.final_event_handler);
+                return Err(err);
             }
-            Self::flush_deferred_events(&self.inner, &self.final_event_handler);
-            return Err(err);
-        }
+        };
+        self.handler.lock().unwrap().start_with_socket(socket);
 
         // Spawn background packet processing task
         let inner = Arc::clone(&self.inner);
@@ -1583,6 +1736,7 @@ impl Client {
                                     let was_connected = i.status == ClientStatus::Connected;
                                     i.status = ClientStatus::Disconnected;
                                     i.connection_epoch = i.connection_epoch.wrapping_add(1);
+                                    i.cmd_track.reset(cause.clone().unwrap_or(Error::NotConnected));
                                     i.defer_events = true;
                                     i.view.write().unwrap().end(cause.clone());
                                     i.announce_view_changed();
@@ -1618,7 +1772,19 @@ impl Client {
         });
         *self._bg_task.lock().unwrap() = Some(handle);
 
-        Ok(())
+        let handshake_result = connect_rx.await;
+        attempt_guard.disarm();
+        match handshake_result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.handler.lock().unwrap().close();
+                Err(err)
+            }
+            Err(_) => {
+                self.handler.lock().unwrap().close();
+                Err(Error::NotConnected)
+            }
+        }
     }
 
     pub async fn disconnect(&self) -> Result<(), Error> {
@@ -1630,6 +1796,9 @@ impl Client {
             let was_connected = inner.status == ClientStatus::Connected;
             inner.status = ClientStatus::Disconnected;
             inner.connection_epoch = inner.connection_epoch.wrapping_add(1);
+            for (_, waker) in inner.connected_wakers.drain(..) {
+                let _ = waker.send(Err(Error::NotConnected));
+            }
             inner.defer_events = true;
             inner.view.write().unwrap().end(None);
             inner.announce_view_changed();
@@ -1658,6 +1827,7 @@ impl Client {
 
         let done_rx = {
             let mut inner = self.inner.lock().unwrap();
+            inner.cmd_track.reset(Error::NotConnected);
             inner.emit_disconnected(None)
         };
         if let Some(mut rx) = done_rx {
@@ -1690,15 +1860,12 @@ impl Client {
                 let aborted = Error::Teamspeak("aborted".into());
                 tokio::select! {
                     r = &mut rx => r.map_err(|_| canceled)?,
-                    _ = sig.wait_for_abort() => return Err(aborted),
+                    _ = sig.wait_for_abort() => Err(aborted),
                 }
-                Ok(())
             }
-            None => {
-                rx.await
-                    .map_err(|_| Error::Teamspeak("connection cancelled".into()))?;
-                Ok(())
-            }
+            None => rx
+                .await
+                .map_err(|_| Error::Teamspeak("connection cancelled".into()))?,
         }
     }
 
@@ -2009,8 +2176,11 @@ impl Client {
 
     // ---- API shorthand --------------------------------------------------------
 
-    pub fn send_voice(&self, data: Vec<u8>, codec: i32) {
-        self.handler.lock().unwrap().send_voice_packet(data, codec);
+    pub fn send_voice(&self, data: Vec<u8>, codec: i32) -> Result<(), Error> {
+        if self.inner.lock().unwrap().status != ClientStatus::Connected {
+            return Err(Error::NotConnected);
+        }
+        self.handler.lock().unwrap().send_voice_packet(data, codec)
     }
 
     /// Fetch detailed configuration information for a channel via `channelinfo`.
@@ -2265,7 +2435,8 @@ impl Client {
             inner.connection_epoch = inner.connection_epoch.wrapping_add(1);
             inner.pending_disconnect_done = None;
             inner.crypt = new_crypt;
-            inner.cmd_track.reset();
+            inner.capabilities = unknown_server_capabilities();
+            inner.cmd_track.reset(Error::NotConnected);
             inner.ft_track.reset();
             inner.view.write().unwrap().reset();
             inner.reset_session_metadata();
@@ -2321,6 +2492,12 @@ impl Client {
             if inner.view.read().unwrap().status() == ViewStatus::Empty {
                 inner.view.write().unwrap().reset();
             }
+            inner.crypt.crypto_init_complete = true;
+            if line.trim_start().starts_with("initserver")
+                && inner.status == ClientStatus::Disconnected
+            {
+                inner.status = ClientStatus::Connecting;
+            }
             inner.clid = clid;
             inner.view.write().unwrap().set_self_id(clid);
             inner.defer_events = true;
@@ -2348,6 +2525,12 @@ impl Client {
             if inner.view.read().unwrap().status() == ViewStatus::Empty {
                 inner.view.write().unwrap().reset();
             }
+            inner.crypt.crypto_init_complete = true;
+            if line.trim_start().starts_with("initserver")
+                && inner.status == ClientStatus::Disconnected
+            {
+                inner.status = ClientStatus::Connecting;
+            }
             inner.clid = clid;
             inner.view.write().unwrap().set_self_id(clid);
             inner.defer_events = true;
@@ -2363,9 +2546,9 @@ impl Client {
             if inner.view.read().unwrap().status() == ViewStatus::Empty {
                 inner.view.write().unwrap().reset();
             }
+            inner.crypt.crypto_init_complete = true;
             inner.clid = clid;
             inner.view.write().unwrap().set_self_id(clid);
-            inner.status = ClientStatus::Connected;
             inner.cmd_track.signal_welcome_complete();
             inner.defer_events = true;
             inner.mark_connected();
@@ -2377,7 +2560,7 @@ impl Client {
     pub(crate) fn trigger_stream_test_disconnect(&self, err: Option<Error>) {
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.cmd_track.reset();
+            inner.cmd_track.reset(err.clone().unwrap_or(Error::NotConnected));
             inner.defer_events = true;
             inner.handle_connection_closed(err);
         }
@@ -2742,6 +2925,7 @@ mod tests {
         let sender = client.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
             inner.status = ClientStatus::Connected;
             let mut view = inner.view.write().unwrap();
             view.reset();
@@ -2803,7 +2987,11 @@ mod tests {
         assert_eq!(client.view_status(), ViewStatus::Loading);
         let client = Arc::new(client);
         let sender = client.handler.lock().unwrap().create_packet_sender();
-        client.inner.lock().unwrap().status = ClientStatus::Connected;
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
+            inner.status = ClientStatus::Connected;
+        }
 
         let waiter_client = Arc::clone(&client);
         let waiter = tokio::spawn(async move { waiter_client.wait_view_ready(None).await });
@@ -2848,7 +3036,10 @@ mod tests {
         fut.await.expect_err("aborted");
         assert_eq!(view_waiters(), 0);
         // 已取消的信号立即拒绝，且不改动 Empty 状态。
-        client.wait_view_ready(Some(&signal)).await.expect_err("already aborted");
+        client
+            .wait_view_ready(Some(&signal))
+            .await
+            .expect_err("already aborted");
         assert_eq!(client.view_status(), ViewStatus::Empty);
 
         let mut fut = Box::pin(client.wait_view_ready(None));
@@ -2887,6 +3078,7 @@ mod tests {
         let sender = client.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
             inner.status = ClientStatus::Connected;
             inner.view.write().unwrap().finish();
         }
@@ -2936,7 +3128,10 @@ mod tests {
             .unwrap();
         assert_eq!(sg.client_id, 7);
         assert_eq!(sg.group_id, 8);
-        assert_eq!(client.client(7).unwrap().server_groups.as_deref(), Some(&[6][..]));
+        assert_eq!(
+            client.client(7).unwrap().server_groups.as_deref(),
+            Some(&[6][..])
+        );
         assert_eq!(client.view_revision(), rev_before_sg);
 
         // 3. 未知客户端更新：不插入名册、不推进 revision，但照常派发 current=None 的事件。
@@ -2970,6 +3165,7 @@ mod tests {
         let sender = client.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
             inner.status = ClientStatus::Connected;
             inner.view.write().unwrap().finish();
         }
@@ -3002,7 +3198,10 @@ mod tests {
             .expect("avatar added event timeout")
             .unwrap();
         assert_eq!(ev1.changes.avatar_hash, Patch::Set("hash_one".to_string()));
-        assert_eq!(ev1.current.unwrap().avatar_hash.as_deref(), Some("hash_one"));
+        assert_eq!(
+            ev1.current.unwrap().avatar_hash.as_deref(),
+            Some("hash_one")
+        );
 
         // 2. 不带 client_flag_avatar 仅改昵称 -> Patch::Unchanged，保留原有 avatar_hash
         client
@@ -3029,7 +3228,10 @@ mod tests {
             .expect("avatar changed event timeout")
             .unwrap();
         assert_eq!(ev3.changes.avatar_hash, Patch::Set("hash_two".to_string()));
-        assert_eq!(ev3.current.unwrap().avatar_hash.as_deref(), Some("hash_two"));
+        assert_eq!(
+            ev3.current.unwrap().avatar_hash.as_deref(),
+            Some("hash_two")
+        );
 
         // 4. 空值 client_flag_avatar= 产出 Patch::Clear 并显式清空为 None
         client
@@ -3062,6 +3264,7 @@ mod tests {
         let sender = client.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
             inner.status = ClientStatus::Connected;
             inner.view.write().unwrap().finish();
         }
@@ -3085,7 +3288,8 @@ mod tests {
             }
         }));
 
-        let text = "notifytextmessage targetmode=2 msg=hi invokerid=30 invokername=n30 invokeruid=uid30";
+        let text =
+            "notifytextmessage targetmode=2 msg=hi invokerid=30 invokername=n30 invokeruid=uid30";
         client.inner.lock().unwrap().handle_command_lines(
             &format!(
                 "notifycliententerview cfid=0 ctid=2 reasonid=0 clid=30 client_unique_identifier=uid30 client_nickname=n30 client_servergroups=8\n{text}"
@@ -3107,7 +3311,10 @@ mod tests {
             &sender,
         );
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), sg_rx.recv()).await.unwrap().unwrap(),
+            tokio::time::timeout(Duration::from_secs(1), sg_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
             ("add", 6)
         );
         let g1 = tokio::time::timeout(Duration::from_secs(1), msg_rx.recv())
@@ -3115,7 +3322,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(g1.as_deref(), Some(&[6, 8][..]));
-        assert_eq!(client.client(30).unwrap().server_groups.as_deref(), Some(&[6, 8][..]));
+        assert_eq!(
+            client.client(30).unwrap().server_groups.as_deref(),
+            Some(&[6, 8][..])
+        );
 
         // 顺序 B：先 notifyclientupdated，再 notifyservergroupclientdeleted
         client.inner.lock().unwrap().handle_command_lines(
@@ -3126,7 +3336,10 @@ mod tests {
             &sender,
         );
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), sg_rx.recv()).await.unwrap().unwrap(),
+            tokio::time::timeout(Duration::from_secs(1), sg_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
             ("del", 6)
         );
         let g2 = tokio::time::timeout(Duration::from_secs(1), msg_rx.recv())
@@ -3134,7 +3347,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(g2.as_deref(), Some(&[8][..]));
-        assert_eq!(client.client(30).unwrap().server_groups.as_deref(), Some(&[8][..]));
+        assert_eq!(
+            client.client(30).unwrap().server_groups.as_deref(),
+            Some(&[8][..])
+        );
     }
 
     #[tokio::test]
@@ -3146,7 +3362,11 @@ mod tests {
             ClientOptions::default(),
         ));
         let sender = client.handler.lock().unwrap().create_packet_sender();
-        client.inner.lock().unwrap().status = ClientStatus::Connected;
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
+            inner.status = ClientStatus::Connected;
+        }
 
         client.inner.lock().unwrap().handle_command_lines(
             "notifycliententerview cfid=0 ctid=20 reasonid=2 clid=110 client_nickname=Alice|clid=111 client_nickname=Bob|clid=112 client_nickname=Carol",
@@ -3228,10 +3448,7 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), MAX_QUEUED_SERIAL_EVENTS);
         assert_eq!(seen[0], 44);
-        assert_eq!(
-            *seen.last().unwrap(),
-            MAX_QUEUED_SERIAL_EVENTS as i32 + 43
-        );
+        assert_eq!(*seen.last().unwrap(), MAX_QUEUED_SERIAL_EVENTS as i32 + 43);
     }
 
     #[tokio::test]
@@ -3247,6 +3464,7 @@ mod tests {
         let sender = client.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
             inner.status = ClientStatus::Connected;
             inner.clid = 1;
             inner.view.write().unwrap().set_self_id(1);
@@ -3278,7 +3496,9 @@ mod tests {
             client.on_channel_created(Arc::new(move |ev| {
                 if let Event::ChannelCreated(c) = ev {
                     let count = probe.channels().len();
-                    log.lock().unwrap().push(format!("ch_created:{}:{count}", c.channel_id));
+                    log.lock()
+                        .unwrap()
+                        .push(format!("ch_created:{}:{count}", c.channel_id));
                     if panic_once.fetch_add(1, Ordering::SeqCst) == 0 {
                         panic!("intentional panic inside ordered dispatcher");
                     }
@@ -3291,7 +3511,9 @@ mod tests {
             client.on_client_enter(Arc::new(move |ev| {
                 if let Event::ClientEnter(e) = ev {
                     let present = probe.client(e.client.id).is_some();
-                    log.lock().unwrap().push(format!("enter:{}:{present}", e.client.id));
+                    log.lock()
+                        .unwrap()
+                        .push(format!("enter:{}:{present}", e.client.id));
                 }
             }));
         }
@@ -3327,7 +3549,9 @@ mod tests {
             client.on_client_leave(Arc::new(move |ev| {
                 if let Event::ClientLeave(l) = ev {
                     let present = probe.client(l.id).is_some();
-                    log.lock().unwrap().push(format!("leave:{}:{present}", l.id));
+                    log.lock()
+                        .unwrap()
+                        .push(format!("leave:{}:{present}", l.id));
                 }
             }));
         }
@@ -3336,7 +3560,9 @@ mod tests {
             let done_tx = Arc::clone(&done_tx);
             client.on_view_changed(Arc::new(move |ev| {
                 if let Event::ViewChanged(v) = ev {
-                    log.lock().unwrap().push(format!("view_changed:{}", v.revision));
+                    log.lock()
+                        .unwrap()
+                        .push(format!("view_changed:{}", v.revision));
                     if let Some(tx) = done_tx.lock().unwrap().take() {
                         let _ = tx.send(());
                     }
@@ -3399,10 +3625,15 @@ mod tests {
 
         let sender = client.handler.lock().unwrap().create_packet_sender();
         // initserver -> Connected，建立 aclid=12。
-        client.inner.lock().unwrap().handle_command_lines(
-            "initserver aclid=12 acn=watcher virtualserver_name=Demo",
-            &sender,
-        );
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connecting;
+            inner.crypt.crypto_init_complete = true;
+            inner.handle_command_lines(
+                "initserver aclid=12 acn=watcher virtualserver_name=Demo",
+                &sender,
+            );
+        }
         assert_eq!(client.status(), ClientStatus::Connected);
         assert_eq!(client.client_id(), 12);
 
@@ -3451,7 +3682,11 @@ mod tests {
             vec![5, 6]
         );
         assert_eq!(
-            client.channel_path(6).iter().map(|c| c.id).collect::<Vec<_>>(),
+            client
+                .channel_path(6)
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
             vec![2, 6]
         );
         assert_eq!(client.self_client().unwrap().id, 12);
@@ -3496,13 +3731,18 @@ mod tests {
         assert!(client.clients().is_empty());
         assert!(client.self_client().is_none());
 
-        client.inner.lock().unwrap().handle_command_lines(
-            "initserver aclid=25 acn=watcher virtualserver_name=Demo2\n\
-             channellist cid=1 pid=0 channel_order=0 channel_name=NewLobby\n\
-             notifycliententerview cfid=0 ctid=1 reasonid=0 clid=25 client_nickname=watcher\n\
-             channellistfinished",
-            &sender,
-        );
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connecting;
+            inner.crypt.crypto_init_complete = true;
+            inner.handle_command_lines(
+                "initserver aclid=25 acn=watcher virtualserver_name=Demo2\n\
+                 channellist cid=1 pid=0 channel_order=0 channel_name=NewLobby\n\
+                 notifycliententerview cfid=0 ctid=1 reasonid=0 clid=25 client_nickname=watcher\n\
+                 channellistfinished",
+                &sender,
+            );
+        }
         let (kind, second_ready_rev) =
             tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
                 .await
@@ -3525,7 +3765,11 @@ mod tests {
         client.reset_for_connect();
         let client = Arc::new(client);
         let sender = client.handler.lock().unwrap().create_packet_sender();
-        client.inner.lock().unwrap().status = ClientStatus::Connecting;
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connecting;
+            inner.crypt.crypto_init_complete = true;
+        }
 
         let ready_count = Arc::new(AtomicUsize::new(0));
         let ready_count_cb = Arc::clone(&ready_count);
@@ -3563,12 +3807,14 @@ mod tests {
             ClientOptions::default(),
         );
         let sender0 = no_aclid.handler.lock().unwrap().create_packet_sender();
-        no_aclid
-            .inner
-            .lock()
-            .unwrap()
-            .handle_command_lines("initserver clid=99 virtualserver_name=NoAclid", &sender0);
+        {
+            let mut inner = no_aclid.inner.lock().unwrap();
+            inner.status = ClientStatus::Connecting;
+            inner.crypt.crypto_init_complete = true;
+            inner.handle_command_lines("initserver clid=99 virtualserver_name=NoAclid", &sender0);
+        }
         assert_eq!(no_aclid.client_id(), 0);
+        assert_eq!(no_aclid.status(), ClientStatus::Disconnected);
 
         // 2. 合法 aclid=7：其他客户端使用 bot1 昵称绝不能覆盖本端 clid；本端 enter/update 同步昵称。
         let mut client = Client::new(
@@ -3579,11 +3825,12 @@ mod tests {
         );
         client.reset_for_connect();
         let sender = client.handler.lock().unwrap().create_packet_sender();
-        client
-            .inner
-            .lock()
-            .unwrap()
-            .handle_command_lines("initserver aclid=7 virtualserver_name=Srv", &sender);
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connecting;
+            inner.crypt.crypto_init_complete = true;
+            inner.handle_command_lines("initserver aclid=7 virtualserver_name=Srv", &sender);
+        }
         assert_eq!(client.client_id(), 7);
         assert_eq!(client.current_nickname(), "bot");
 
@@ -3636,12 +3883,17 @@ mod tests {
             }
         }));
 
-        client.inner.lock().unwrap().handle_command_lines(
-            "initserver aclid=7\n\
-             notifycliententerview cfid=0 ctid=2 reasonid=0 clid=7 client_nickname=bot\n\
-             channellistfinished",
-            &sender,
-        );
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connecting;
+            inner.crypt.crypto_init_complete = true;
+            inner.handle_command_lines(
+                "initserver aclid=7\n\
+                 notifycliententerview cfid=0 ctid=2 reasonid=0 clid=7 client_nickname=bot\n\
+                 channellistfinished",
+                &sender,
+            );
+        }
 
         // 频道踢（reasonid=4）
         client.inner.lock().unwrap().handle_command_lines(
@@ -3701,10 +3953,15 @@ mod tests {
                 let _ = ban_kicked_tx.send(k);
             }
         }));
-        banned_client.inner.lock().unwrap().handle_command_lines(
-            "initserver aclid=9\nnotifycliententerview cfid=0 ctid=1 reasonid=0 clid=9 client_nickname=bot",
-            &ban_sender,
-        );
+        {
+            let mut inner = banned_client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connecting;
+            inner.crypt.crypto_init_complete = true;
+            inner.handle_command_lines(
+                "initserver aclid=9\nnotifycliententerview cfid=0 ctid=1 reasonid=0 clid=9 client_nickname=bot",
+                &ban_sender,
+            );
+        }
         let waiter_client = Arc::clone(&banned_client);
         let waiter = tokio::spawn(async move { waiter_client.wait_view_ready(None).await });
         tokio::task::yield_now().await;
@@ -3742,6 +3999,7 @@ mod tests {
         let sender = client.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
             inner.status = ClientStatus::Connected;
             inner.view.write().unwrap().finish();
         }
@@ -3773,7 +4031,11 @@ mod tests {
             "notifyclientmoved clid=0 ctid=2 reasonid=0",
             "notifyclientupdated clid=0 client_nickname=zero2",
         ] {
-            client.inner.lock().unwrap().handle_command_lines(line, &sender);
+            client
+                .inner
+                .lock()
+                .unwrap()
+                .handle_command_lines(line, &sender);
         }
         for expected in [
             "notifycliententerview",
@@ -3819,7 +4081,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!((cg1.client_id, cg1.channel_id, cg1.channel_group_id), (40, 99, 8));
+        assert_eq!(
+            (cg1.client_id, cg1.channel_id, cg1.channel_group_id),
+            (40, 99, 8)
+        );
         assert_eq!(client.client(40).unwrap().channel_group_id, None);
 
         client.inner.lock().unwrap().handle_command_lines(
@@ -3830,7 +4095,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!((cg2.client_id, cg2.channel_id, cg2.channel_group_id), (40, 3, 8));
+        assert_eq!(
+            (cg2.client_id, cg2.channel_id, cg2.channel_group_id),
+            (40, 3, 8)
+        );
         assert_eq!(client.client(40).unwrap().channel_group_id, Some(8));
     }
 
@@ -3935,16 +4203,27 @@ mod tests {
 
         // 1. 欢迎完成不自动发订阅命令。
         let sender = client.handler.lock().unwrap().create_packet_sender();
-        client.inner.lock().unwrap().handle_command_lines(
-            "initserver aclid=1\nchannellist cid=1 pid=0 channel_order=0 channel_name=Lobby\nchannellistfinished",
-            &sender,
-        );
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connecting;
+            inner.crypt.crypto_init_complete = true;
+            inner.handle_command_lines(
+                "initserver aclid=1\nchannellist cid=1 pid=0 channel_order=0 channel_name=Lobby\nchannellistfinished",
+                &sender,
+            );
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(sent.lock().unwrap().is_empty());
 
         // 2. 频道订阅/退订命令及报错原样透传。
         client.subscribe_channel(5).await.unwrap();
-        assert!(sent.lock().unwrap().last().unwrap().starts_with("channelsubscribe cid=5 "));
+        assert!(
+            sent.lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .starts_with("channelsubscribe cid=5 ")
+        );
         client.unsubscribe_channel(5).await.unwrap();
         assert!(
             sent.lock()
@@ -4079,6 +4358,7 @@ mod tests {
         let sender = client.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
             inner.status = ClientStatus::Connected;
             inner.cmd_track.signal_welcome_complete();
             let (rc, mut result) = inner.cmd_track.register_command("servergrouplist");
@@ -4266,6 +4546,7 @@ mod tests {
         let sender = client.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
             inner.status = ClientStatus::Connected;
             inner.own_permissions.insert(42, 75);
             inner.status = ClientStatus::Disconnected;
@@ -4298,12 +4579,11 @@ mod tests {
             ClientOptions::default(),
         );
         let sender = client.handler.lock().unwrap().create_packet_sender();
-        client
-            .inner
-            .lock()
-            .unwrap()
-            .cmd_track
-            .signal_welcome_complete();
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
+            inner.cmd_track.signal_welcome_complete();
+        }
         let seen_cmd = Arc::new(Mutex::new(String::new()));
         let recorded = Arc::clone(&seen_cmd);
         let inner = Arc::clone(&client.inner);
@@ -4352,6 +4632,7 @@ mod tests {
         let sender = client.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
             inner.status = ClientStatus::Connected;
             inner.cmd_track.signal_welcome_complete();
             let mut view = inner.view.write().unwrap();
@@ -4429,6 +4710,7 @@ mod tests {
             ClientOptions::default(),
         ));
         let sender = client.handler.lock().unwrap().create_packet_sender();
+        client.inner.lock().unwrap().crypt.crypto_init_complete = true;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         client.on_plugin_command(Arc::new(move |event| {
             if let Event::PluginCommand(ref ev) = event {
@@ -4464,6 +4746,7 @@ mod tests {
         let sender = client.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
             inner.status = ClientStatus::Connected;
             inner.clid = 1;
             {
@@ -4509,14 +4792,19 @@ mod tests {
             "bot".to_string(),
             ClientOptions::default(),
         );
+        let sender = client.handler.lock().unwrap().create_packet_sender();
         let mut inner = client.inner.lock().unwrap();
-        inner.handle_error(&HashMap::from([
-            ("id".to_string(), "3329".to_string()),
-            (
-                "msg".to_string(),
-                "connection failed, you are banned".to_string(),
-            ),
-        ]));
+        inner.status = ClientStatus::Connected;
+        inner.handle_error(
+            &HashMap::from([
+                ("id".to_string(), "3329".to_string()),
+                (
+                    "msg".to_string(),
+                    "connection failed, you are banned".to_string(),
+                ),
+            ]),
+            &sender,
+        );
         assert!(inner.pending_disconnect);
         match inner.pending_disconnect_error.take() {
             Some(Error::ServerError { id, .. }) => assert_eq!(id, "3329"),
@@ -4535,6 +4823,7 @@ mod tests {
         let sender = client.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
             inner.status = ClientStatus::Connected;
             let mut view = inner.view.write().unwrap();
             view.reset();
@@ -4777,6 +5066,7 @@ mod tests {
             ClientOptions::default(),
         ));
         let sender = client.handler.lock().unwrap().create_packet_sender();
+        client.inner.lock().unwrap().crypt.crypto_init_complete = true;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         client.on_raw_notification(Arc::new(move |event| {
             if let Event::RawNotification { name, items } = event {
@@ -5063,12 +5353,12 @@ mod tests {
         }));
 
         let sender = client.handler.lock().unwrap().create_packet_sender();
-        client.inner.lock().unwrap().status = ClientStatus::Connected;
-        client
-            .inner
-            .lock()
-            .unwrap()
-            .handle_command_str("notifyconnectioninforequest", &sender);
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
+            inner.status = ClientStatus::Connected;
+            inner.handle_command_str("notifyconnectioninforequest", &sender);
+        }
 
         let sent = tokio::time::timeout(Duration::from_secs(1), cmd_rx.recv())
             .await
@@ -5127,13 +5417,18 @@ mod tests {
         let sender = client.handler.lock().unwrap().create_packet_sender();
 
         // 1. initserver 写入初始快照（不含 unique_identifier），且在 on_connected 之前可读
-        client.inner.lock().unwrap().handle_command_str(
-            "initserver aclid=7 client_nickname=bot virtualserver_name=Alpha\\sServer \
-             virtualserver_welcomemessage=Hello\\nWorld virtualserver_icon_id=-1528016466 \
-             virtualserver_maxclients=32 virtualserver_hostbanner_gfx_url=\\shttps:\\/\\/example.com\\/b.png\\s \
-             virtualserver_platform=Linux virtualserver_version=3.13.8\\s[Build:\\s1]",
-            &sender,
-        );
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connecting;
+            inner.crypt.crypto_init_complete = true;
+            inner.handle_command_str(
+                "initserver aclid=7 client_nickname=bot virtualserver_name=Alpha\\sServer \
+                 virtualserver_welcomemessage=Hello\\nWorld virtualserver_icon_id=-1528016466 \
+                 virtualserver_maxclients=32 virtualserver_hostbanner_gfx_url=\\shttps:\\/\\/example.com\\/b.png\\s \
+                 virtualserver_platform=Linux virtualserver_version=3.13.8\\s[Build:\\s1]",
+                &sender,
+            );
+        }
 
         let connected_info =
             tokio::time::timeout(Duration::from_secs(1), connected_seen_info_rx.recv())
@@ -5327,11 +5622,11 @@ mod tests {
         });
 
         let sender = client.handler.lock().unwrap().create_packet_sender();
-        client
-            .inner
-            .lock()
-            .unwrap()
-            .handle_command_str("notifyconnectioninforequest", &sender);
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
+            inner.handle_command_str("notifyconnectioninforequest", &sender);
+        }
 
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(cmd_rx.try_recv().is_err());
@@ -5727,12 +6022,11 @@ mod tests {
             "bot".to_string(),
             ClientOptions::default(),
         );
-        client
-            .inner
-            .lock()
-            .unwrap()
-            .cmd_track
-            .signal_welcome_complete();
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
+            inner.cmd_track.signal_welcome_complete();
+        }
         let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (unsent_gate_tx, unsent_gate_rx) = tokio::sync::oneshot::channel::<()>();
         let unsent_gate_rx = Arc::new(tokio::sync::Mutex::new(Some(unsent_gate_rx)));
@@ -5868,5 +6162,764 @@ mod tests {
         let inner = client.inner.lock().unwrap();
         assert!(!inner.cmd_track.is_pending(rc));
         assert!(!inner.cmd_track.has_correlated_spec(rc));
+    }
+
+    fn build_s2c_init1_step3_datagram(level: u32) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(11 + 233);
+        pkt.extend_from_slice(b"TS3INIT1");
+        pkt.extend_from_slice(&101u16.to_be_bytes());
+        pkt.push((PacketType::Init1 as u8) | crate::transport::PacketFlags::Unencrypted);
+        let mut payload = vec![0u8; 233];
+        payload[0] = 0x03;
+        payload[64] = 2; // x = 2
+        payload[128] = 7; // n = 7
+        payload[129..133].copy_from_slice(&level.to_be_bytes());
+        pkt.extend_from_slice(&payload);
+        pkt
+    }
+
+    fn build_s2c_encrypted_datagram(
+        server_crypt: &mut Crypt,
+        packet_type: PacketType,
+        packet_id: u16,
+        generation_id: u32,
+        plaintext: &[u8],
+        dummy: bool,
+    ) -> Vec<u8> {
+        let mut header = [0u8; 3];
+        header[0..2].copy_from_slice(&packet_id.to_be_bytes());
+        header[2] = packet_type as u8;
+        let (key, nonce) = server_crypt
+            .get_key_nonce(true, packet_id, generation_id, packet_type as u8, dummy)
+            .expect("server key/nonce");
+        let eax = crate::crypto::eax::EAX::new(&key).expect("eax");
+        let (ciphertext, tag) = eax.encrypt(&nonce, &header, plaintext);
+        let mut out = Vec::with_capacity(8 + 3 + ciphertext.len());
+        out.extend_from_slice(&tag[..8]);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&ciphertext);
+        out
+    }
+
+    fn decrypt_c2s_command_datagram(server_crypt: &mut Crypt, datagram: &[u8]) -> (u16, String) {
+        assert!(datagram.len() >= 13);
+        let tag = &datagram[..8];
+        let header = &datagram[8..13];
+        let ciphertext = &datagram[13..];
+        let packet_id = u16::from_be_bytes([header[0], header[1]]);
+        let ptype = header[4] & 0x0f;
+        let (key, nonce) = server_crypt
+            .get_key_nonce(false, packet_id, 0, ptype, false)
+            .expect("c2s key/nonce");
+        let eax = crate::crypto::eax::EAX::new(&key).expect("eax");
+        let plaintext = eax
+            .decrypt(&nonce, header, ciphertext, tag)
+            .expect("decrypt c2s packet");
+        (
+            packet_id,
+            String::from_utf8(plaintext).expect("utf8 command"),
+        )
+    }
+
+    #[tokio::test]
+    async fn send_text_message_waits_for_server_error_acknowledgement() {
+        let client = Arc::new(Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        ));
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.crypt.crypto_init_complete = true;
+            inner.cmd_track.signal_welcome_complete();
+        }
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+            let sent_tx = sent_tx.clone();
+            Box::pin(async move {
+                let _ = sent_tx.send(line);
+                Ok(())
+            })
+        });
+
+        let c1 = Arc::clone(&client);
+        let ok_task =
+            tokio::spawn(async move { crate::api::send_text_message(&c1, 1, 0, "hello world").await });
+        let line1 = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(line1.starts_with("sendtextmessage targetmode=1 target=0 msg=hello\\sworld "));
+        let rc1: i32 = line1
+            .split_whitespace()
+            .find_map(|p| p.strip_prefix("return_code="))
+            .expect("send_text_message must attach return_code")
+            .parse()
+            .unwrap();
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .handle_command_str(&format!("error id=0 msg=ok return_code={rc1}"), &sender);
+        ok_task.await.unwrap().expect("ok ack resolves Ok");
+
+        let c2 = Arc::clone(&client);
+        let err_task =
+            tokio::spawn(async move { crate::api::send_text_message(&c2, 2, 5, "denied").await });
+        let line2 = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let rc2: i32 = line2
+            .split_whitespace()
+            .find_map(|p| p.strip_prefix("return_code="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        client.inner.lock().unwrap().handle_command_str(
+            &format!(
+                "error id=2568 msg=insufficient\\sclient\\spermissions return_code={rc2}"
+            ),
+            &sender,
+        );
+        match err_task.await.unwrap() {
+            Err(Error::ServerError { id, .. }) => assert_eq!(id, "2568"),
+            other => panic!("expected ServerError 2568, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_voice_validates_connected_state_and_484_byte_frame_limit() {
+        let client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        );
+
+        assert!(matches!(
+            client.send_voice(vec![1, 2, 3], 4),
+            Err(Error::NotConnected)
+        ));
+
+        client.inner.lock().unwrap().status = ClientStatus::Connecting;
+        assert!(matches!(
+            client.send_voice(vec![1, 2, 3], 4),
+            Err(Error::NotConnected)
+        ));
+
+        // Bind a real loopback UDP socket so PacketHandler has a live send_tx.
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap().to_string();
+        client.handler.lock().unwrap().connect(&sink_addr).await.unwrap();
+        client.inner.lock().unwrap().status = ClientStatus::Connected;
+
+        let oversize = vec![0xabu8; crate::transport::MAX_VOICE_FRAME_SIZE + 1];
+        assert!(matches!(
+            client.send_voice(oversize, 4),
+            Err(Error::VoiceFrameTooLarge {
+                size: 485,
+                max_size: 484
+            })
+        ));
+        assert!(client.send_voice(Vec::new(), 4).is_ok());
+        let max_frame = vec![0xcdu8; crate::transport::MAX_VOICE_FRAME_SIZE];
+        assert!(client.send_voice(max_frame, 4).is_ok());
+
+        client.handler.lock().unwrap().close();
+    }
+
+    #[tokio::test]
+    async fn voice_data_session_increments_across_reconnects() {
+        let client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        );
+        assert_eq!(client.session(), 0);
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.on_voice_data(Arc::new(move |ev| {
+            if let Event::VoiceData(vd) = ev {
+                let _ = tx.send((vd.session, vd.client_id, vd.seq));
+            }
+        }));
+
+        client.mark_connected();
+        assert_eq!(client.session(), 1);
+        client.process_packet_for_test(
+            &sender,
+            make_voice_packet(PacketType::Voice, 10, 7, 4, &[1, 2], std::time::Instant::now()),
+        );
+        let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, (1, 7, 10));
+
+        client.inner.lock().unwrap().handle_connection_closed(None);
+        client.mark_connected();
+        assert_eq!(client.session(), 2);
+        client.process_packet_for_test(
+            &sender,
+            make_voice_packet(PacketType::Voice, 10, 7, 4, &[3, 4], std::time::Instant::now()),
+        );
+        let second = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, (2, 7, 10));
+    }
+
+    #[tokio::test]
+    async fn pre_init_commands_drop_forged_notifications_and_initserver_before_crypto_init() {
+        let client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        client.on_text_message(Arc::new(move |ev| {
+            if let Event::TextMessage(m) = ev {
+                let _ = tx.send(m.message);
+            }
+        }));
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+
+        let (waker_id, connect_rx) = {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connecting;
+            assert!(!inner.crypt.crypto_init_complete);
+            inner.handle_command_str(
+                "notifytextmessage targetmode=2 msg=forged invokerid=5 invokername=Evil invokeruid=u=",
+                &sender,
+            );
+            inner.handle_command_str("initserver aclid=7 acn=bot", &sender);
+            inner.handle_command_str("channel_name=Forged", &sender);
+            assert_eq!(inner.status, ClientStatus::Connecting);
+            assert_eq!(inner.clid, 0);
+            inner.register_connected_waker()
+        };
+        let _ = waker_id;
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(rx.try_recv().is_err());
+
+        // `error` IS allowed pre-init and fails the connecting attempt immediately.
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.handle_command_str(
+                "error id=3329 msg=connection\\sfailed,\\syou\\sare\\sbanned",
+                &sender,
+            );
+            assert_eq!(inner.status, ClientStatus::Disconnected);
+            assert!(!inner.pending_disconnect);
+        }
+        match connect_rx.await.unwrap() {
+            Err(Error::ServerError { id, .. }) => assert_eq!(id, "3329"),
+            other => panic!("expected ServerError 3329, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_invalid_address_without_mutating_state_or_emitting_disconnected() {
+        for bad in [
+            "",
+            "   ",
+            "127.0.0.1:0",
+            "127.0.0.1:70000",
+            "[::1]:99999",
+            "bad host:9987",
+            "127.0.0.1:abc",
+        ] {
+            let mut client = Client::new(
+                crate::crypto::generate_identity(0),
+                bad.to_string(),
+                "bot".to_string(),
+                ClientOptions::default(),
+            );
+            let disconnected = Arc::new(AtomicBool::new(false));
+            let d = Arc::clone(&disconnected);
+            client.on_disconnected(Arc::new(move |_| {
+                d.store(true, Ordering::SeqCst);
+            }));
+
+            let err = client.connect().await.expect_err("invalid address must fail");
+            assert!(
+                matches!(err, Error::InvalidAddress(_)),
+                "expected InvalidAddress for {bad:?}, got {err:?}"
+            );
+            assert_eq!(client.status(), ClientStatus::Disconnected);
+            assert_eq!(client.session(), 0);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!disconnected.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_over_loopback_udp() {
+        // 1. PuzzleTooHard when init1 step 3 level exceeds MAX_RSA_CHALLENGE_LEVEL.
+        {
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr().unwrap().to_string();
+            let server_task = tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let (_, peer) = server.recv_from(&mut buf).await.unwrap();
+                let step3 = build_s2c_init1_step3_datagram(
+                    crate::crypto::MAX_RSA_CHALLENGE_LEVEL + 1,
+                );
+                let _ = server.send_to(&step3, peer).await;
+            });
+
+            let mut client = Client::new(
+                crate::crypto::generate_identity(0),
+                addr,
+                "bot".to_string(),
+                ClientOptions::default(),
+            );
+            let res = tokio::time::timeout(Duration::from_secs(3), client.connect())
+                .await
+                .expect("connect timed out");
+            server_task.await.unwrap();
+            assert!(matches!(res, Err(Error::PuzzleTooHard(_))));
+            assert_eq!(client.status(), ClientStatus::Disconnected);
+            assert_eq!(client.session(), 0);
+        }
+
+        // 2. Malformed clientinitiv omega -> HandshakeError.
+        {
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr().unwrap().to_string();
+            let server_task = tokio::spawn(async move {
+                let mut server_crypt = Crypt::new(crate::crypto::generate_identity(0));
+                let mut buf = [0u8; 2048];
+                let (_, peer) = server.recv_from(&mut buf).await.unwrap();
+                let step3 = build_s2c_init1_step3_datagram(1);
+                server.send_to(&step3, peer).await.unwrap();
+                // Receive step 4
+                let _ = server.recv_from(&mut buf).await.unwrap();
+                // Reply with bad clientinitiv (dummy-encrypted S2C Command)
+                let bad_iv = build_s2c_encrypted_datagram(
+                    &mut server_crypt,
+                    PacketType::Command,
+                    0,
+                    0,
+                    b"clientinitiv alpha=AAAAAAAAAAAAAA== beta=AAAAAAAAAAAAAA== omega=not-valid!!!",
+                    true,
+                );
+                server.send_to(&bad_iv, peer).await.unwrap();
+            });
+
+            let mut client = Client::new(
+                crate::crypto::generate_identity(0),
+                addr,
+                "bot".to_string(),
+                ClientOptions::default(),
+            );
+            let res = tokio::time::timeout(Duration::from_secs(3), client.connect())
+                .await
+                .expect("connect timed out");
+            server_task.await.unwrap();
+            assert!(matches!(res, Err(Error::Handshake(_))));
+            assert_eq!(client.status(), ClientStatus::Disconnected);
+        }
+
+        // 3. Server error during handshake (e.g., invalid server password) -> ServerError.
+        {
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr().unwrap().to_string();
+            let server_task = tokio::spawn(async move {
+                let mut server_crypt = Crypt::new(crate::crypto::generate_identity(0));
+                let mut buf = [0u8; 2048];
+                let (_, peer) = server.recv_from(&mut buf).await.unwrap();
+                let step3 = build_s2c_init1_step3_datagram(1);
+                server.send_to(&step3, peer).await.unwrap();
+                let _ = server.recv_from(&mut buf).await.unwrap();
+                let err_pkt = build_s2c_encrypted_datagram(
+                    &mut server_crypt,
+                    PacketType::Command,
+                    0,
+                    0,
+                    b"error id=1028 msg=invalid\\sserver\\spassword",
+                    true,
+                );
+                server.send_to(&err_pkt, peer).await.unwrap();
+            });
+
+            let mut client = Client::new(
+                crate::crypto::generate_identity(0),
+                addr,
+                "bot".to_string(),
+                ClientOptions::default(),
+            );
+            let res = tokio::time::timeout(Duration::from_secs(3), client.connect())
+                .await
+                .expect("connect timed out");
+            server_task.await.unwrap();
+            match res {
+                Err(Error::ServerError { id, .. }) => assert_eq!(id, "1028"),
+                other => panic!("expected ServerError 1028, got {other:?}"),
+            }
+            assert_eq!(client.status(), ClientStatus::Disconnected);
+        }
+
+        // 4. Malformed initserver missing aclid -> HandshakeError.
+        {
+            use base64::Engine;
+
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr().unwrap().to_string();
+            let server_task = tokio::spawn(async move {
+                let server_id = crate::crypto::generate_identity(0);
+                let server_omega = server_id.public_key_base64().to_string();
+                let mut server_crypt = Crypt::new(server_id);
+                let mut buf = [0u8; 2048];
+
+                let (_, peer) = server.recv_from(&mut buf).await.unwrap();
+                let step3 = build_s2c_init1_step3_datagram(1);
+                server.send_to(&step3, peer).await.unwrap();
+
+                let (n, _) = loop {
+                    let (n, p) = server.recv_from(&mut buf).await.unwrap();
+                    if n > 13 + 301 && buf[13 + 4] == 0x04 {
+                        break (n, p);
+                    }
+                };
+                let cmd_str = std::str::from_utf8(&buf[13 + 301..n]).unwrap();
+                let parsed = crate::command::parse_command(cmd_str).unwrap();
+                let alpha_b64 = parsed.params["alpha"].clone();
+                let client_omega_b64 = parsed.params["omega"].clone();
+                let alpha_bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&alpha_b64)
+                    .unwrap();
+                let beta_b64 = base64::engine::general_purpose::STANDARD.encode([0x24u8; 10]);
+
+                let iv_cmd = format!(
+                    "clientinitiv alpha={alpha_b64} beta={beta_b64} omega={server_omega}"
+                );
+                let iv_pkt = build_s2c_encrypted_datagram(
+                    &mut server_crypt,
+                    PacketType::Command,
+                    0,
+                    0,
+                    iv_cmd.as_bytes(),
+                    true,
+                );
+                server.send_to(&iv_pkt, peer).await.unwrap();
+
+                server_crypt.alpha_tmp = alpha_bytes;
+                server_crypt
+                    .init_crypto(&alpha_b64, &beta_b64, &client_omega_b64)
+                    .unwrap();
+
+                // Wait for encrypted C2S clientinit
+                loop {
+                    let (n, _) = server.recv_from(&mut buf).await.unwrap();
+                    if n >= 13 && (buf[12] & 0x0f) == PacketType::Command as u8 {
+                        break;
+                    }
+                }
+                let bad_initserver = build_s2c_encrypted_datagram(
+                    &mut server_crypt,
+                    PacketType::Command,
+                    1,
+                    0,
+                    b"initserver virtualserver_version=6.0.0 acn=bot",
+                    false,
+                );
+                server.send_to(&bad_initserver, peer).await.unwrap();
+            });
+
+            let mut client = Client::new(
+                crate::crypto::generate_identity(0),
+                addr,
+                "bot".to_string(),
+                ClientOptions::default(),
+            );
+            let res = tokio::time::timeout(Duration::from_secs(3), client.connect())
+                .await
+                .expect("connect timed out");
+            server_task.await.unwrap();
+            assert!(matches!(res, Err(Error::Handshake(_))));
+            assert_eq!(client.status(), ClientStatus::Disconnected);
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_sends_no_auto_clientupdate() {
+        use base64::Engine;
+
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let (client_init_tx, client_init_rx) = oneshot::channel::<String>();
+        let (extra_cmd_tx, mut extra_cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+        let server_task = tokio::spawn(async move {
+            let server_id = crate::crypto::generate_identity(0);
+            let server_omega = server_id.public_key_base64().to_string();
+            let mut server_crypt = Crypt::new(server_id);
+            let mut buf = [0u8; 2048];
+
+            // Receive Init1 step 0 and reply with step 3 (level=1).
+            let (_, peer) = server.recv_from(&mut buf).await.unwrap();
+            let step3 = build_s2c_init1_step3_datagram(1);
+            server.send_to(&step3, peer).await.unwrap();
+
+            // Receive Init1 step 4 carrying clientinitiv alpha=... omega=...
+            let (n, _) = loop {
+                let (n, p) = server.recv_from(&mut buf).await.unwrap();
+                if n > 13 + 301 && buf[13 + 4] == 0x04 {
+                    break (n, p);
+                }
+            };
+            let cmd_str = std::str::from_utf8(&buf[13 + 301..n]).unwrap();
+            let parsed = crate::command::parse_command(cmd_str).unwrap();
+            let alpha_b64 = parsed.params["alpha"].clone();
+            let client_omega_b64 = parsed.params["omega"].clone();
+            let alpha_bytes = base64::engine::general_purpose::STANDARD
+                .decode(&alpha_b64)
+                .unwrap();
+            let beta_bytes = [0x42u8; 10];
+            let beta_b64 = base64::engine::general_purpose::STANDARD.encode(beta_bytes);
+
+            // Send dummy-encrypted S2C clientinitiv (pid=0).
+            let iv_cmd = format!(
+                "clientinitiv alpha={alpha_b64} beta={beta_b64} omega={server_omega}"
+            );
+            let iv_pkt = build_s2c_encrypted_datagram(
+                &mut server_crypt,
+                PacketType::Command,
+                0,
+                0,
+                iv_cmd.as_bytes(),
+                true,
+            );
+            server.send_to(&iv_pkt, peer).await.unwrap();
+
+            // Complete ECDH on server side to establish identical session keys.
+            server_crypt.alpha_tmp = alpha_bytes;
+            server_crypt
+                .init_crypto(&alpha_b64, &beta_b64, &client_omega_b64)
+                .unwrap();
+
+            // Wait for encrypted C2S clientinit (reassembling fragmented packets if needed).
+            let mut client_init_cmd = String::new();
+            let mut ack_seq: u16 = 0;
+            let mut in_fragment = false;
+            loop {
+                let (n, _) = server.recv_from(&mut buf).await.unwrap();
+                if n < 13 {
+                    continue;
+                }
+                let ptype = buf[12] & 0x0f;
+                if ptype != PacketType::Command as u8 {
+                    continue;
+                }
+                let is_fragmented = (buf[12] & crate::transport::PacketFlags::Fragmented) != 0;
+                let (pid, chunk) = decrypt_c2s_command_datagram(&mut server_crypt, &buf[..n]);
+                let ack_pkt = build_s2c_encrypted_datagram(
+                    &mut server_crypt,
+                    PacketType::Ack,
+                    ack_seq,
+                    0,
+                    &pid.to_be_bytes(),
+                    false,
+                );
+                ack_seq = ack_seq.wrapping_add(1);
+                server.send_to(&ack_pkt, peer).await.unwrap();
+                client_init_cmd.push_str(&chunk);
+                if !is_fragmented && !in_fragment {
+                    break;
+                } else if is_fragmented && !in_fragment {
+                    in_fragment = true;
+                } else if is_fragmented && in_fragment {
+                    break;
+                }
+            }
+            let _ = client_init_tx.send(client_init_cmd);
+
+            // Send TS6 initserver (pid=1).
+            let initserver = "initserver virtualserver_version=6.0.0-beta3\\s[Build:\\s1750000000] \
+                virtualserver_unique_identifier=serverUidTs6= virtualserver_id=1 \
+                virtualserver_welcomemessage=Welcome\\sTS6 \
+                virtualserver_hostmessage=Notice \
+                virtualserver_hostmessage_mode=2 \
+                virtualserver_capability_extensions=STREAM_P2P,extra \
+                aclid=7 acn=bot";
+            let init_pkt = build_s2c_encrypted_datagram(
+                &mut server_crypt,
+                PacketType::Command,
+                1,
+                0,
+                initserver.as_bytes(),
+                false,
+            );
+            server.send_to(&init_pkt, peer).await.unwrap();
+
+            // Observe any further C2S Command packets for 150ms to verify no auto clientupdate.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+            while let Ok(Ok((n, _))) =
+                tokio::time::timeout_at(deadline, server.recv_from(&mut buf)).await
+            {
+                if n >= 13 && (buf[12] & 0x0f) == PacketType::Command as u8 {
+                    let (_, cmd) = decrypt_c2s_command_datagram(&mut server_crypt, &buf[..n]);
+                    let _ = extra_cmd_tx.send(cmd);
+                }
+            }
+        });
+
+        let identity = crate::crypto::generate_identity(0);
+        let expected_sha1_uid = identity.uid(crate::crypto::UidAlgorithm::Sha1);
+        let expected_sha256_uid = identity.uid(crate::crypto::UidAlgorithm::Sha256);
+        assert_ne!(expected_sha1_uid, expected_sha256_uid);
+
+        let mut client = Client::new(
+            identity,
+            addr,
+            "bot".to_string(),
+            ClientOptions {
+                server_password: Some("secret".to_string()),
+                default_channel_password: Some("chanpass".to_string()),
+                ..ClientOptions::default()
+            },
+        );
+        // Before connect: unknown capabilities and SHA-1 fallback UID.
+        assert_eq!(client.server_capabilities().family, crate::server_info::ServerFamily::Unknown);
+        assert_eq!(client.uid(), expected_sha1_uid);
+
+        // Ensure Client::connect() future is Send (can be spawned on multi-threaded runtime).
+        fn assert_send<F: Future + Send>(f: F) -> F {
+            f
+        }
+        tokio::time::timeout(Duration::from_secs(3), assert_send(client.connect()))
+            .await
+            .expect("connect timed out")
+            .expect("TS6 handshake should succeed");
+
+        // wait_connected returns immediately once connect() has resolved.
+        client.wait_connected(None).await.unwrap();
+        assert_eq!(client.status(), ClientStatus::Connected);
+        assert_eq!(client.client_id(), 7);
+        assert_eq!(client.session(), 1);
+
+        let caps = client.server_capabilities();
+        assert_eq!(caps.family, crate::server_info::ServerFamily::Ts6);
+        assert_eq!(caps.major, 6);
+        assert_eq!(caps.uid_algorithm, crate::crypto::UidAlgorithm::Sha256);
+        assert_eq!(caps.server_id, 1);
+        assert_eq!(caps.server_uid, "serverUidTs6=");
+        assert_eq!(caps.welcome_message, "Welcome TS6");
+        assert_eq!(caps.host_message, "Notice");
+        assert_eq!(caps.host_message_mode, 2);
+        assert!(caps.has_extension(crate::server_info::STREAM_P2P_EXTENSION));
+        assert!(caps.supports_stream_p2p());
+        assert_eq!(client.uid(), expected_sha256_uid);
+
+        let sent_init = client_init_rx.await.unwrap();
+        let parsed_init = crate::command::parse_command(&sent_init).unwrap();
+        assert_eq!(parsed_init.name, "clientinit");
+        assert_eq!(
+            parsed_init.params.get("client_server_password").map(String::as_str),
+            Some(crate::helpers::hash_password("secret").as_str())
+        );
+        assert_eq!(
+            parsed_init
+                .params
+                .get("client_default_channel_password")
+                .map(String::as_str),
+            Some(crate::helpers::hash_password("chanpass").as_str())
+        );
+
+        server_task.await.unwrap();
+        assert_eq!(
+            extra_cmd_rx.try_recv().ok(),
+            None,
+            "client must not auto-send clientupdate after initserver"
+        );
+
+        client.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
+        let client = Arc::new(Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        ));
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connected;
+            inner.crypt.crypto_init_complete = true;
+            inner.cmd_track.signal_welcome_complete();
+        }
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+            let sent_tx = sent_tx.clone();
+            Box::pin(async move {
+                let _ = sent_tx.send(line);
+                Ok(())
+            })
+        });
+
+        let c1 = Arc::clone(&client);
+        let pending = tokio::spawn(async move { c1.exec_command_with_response("banlist", 5_000).await });
+        let sent_line = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let rc1: i32 = sent_line
+            .split_whitespace()
+            .find_map(|p| p.strip_prefix("return_code="))
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .handle_connection_closed(Some(Error::ConnectionStalled));
+
+        let err = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("pending command must wake immediately on disconnect")
+            .unwrap()
+            .expect_err("expected ConnectionStalled error");
+        assert!(matches!(err, Error::ConnectionStalled));
+
+        // Re-open command tracker and verify return_code remains strictly monotonic.
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .cmd_track
+            .signal_welcome_complete();
+        let c2 = Arc::clone(&client);
+        let next_task =
+            tokio::spawn(async move { c2.exec_command_with_response("servergrouplist", 5_000).await });
+        let sent_line2 = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let rc2: i32 = sent_line2
+            .split_whitespace()
+            .find_map(|p| p.strip_prefix("return_code="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(rc2 > rc1, "return_code must stay strictly monotonic after reset");
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .cmd_track
+            .resolve(rc2, None);
+        assert!(next_task.await.unwrap().is_ok());
     }
 }

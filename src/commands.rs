@@ -311,9 +311,17 @@ impl CommandTracker {
     /// rows.
     pub fn on_untracked_reply(&mut self) {}
 
-    pub fn reset(&mut self) {
+    /// Forget every pending command and fail it with `err`.
+    /// `next_rc` stays monotonic across resets so late replies from an earlier
+    /// connection can never collide with new commands.
+    pub fn reset(&mut self, err: Error) {
         self.notifications.clear();
-        self.pending.clear();
+        for (_, sender) in self.pending.drain() {
+            let _ = sender.send(CommandResult {
+                err: Some(err.clone()),
+                data: Vec::new(),
+            });
+        }
         self.order.clear();
         self.rows.clear();
         self.abandoned.clear();
@@ -321,7 +329,6 @@ impl CommandTracker {
         self.correlated_rows.clear();
         self.settled_ok.clear();
         self.welcome_complete = false;
-        self.next_rc = 0;
     }
 
     #[cfg(test)]
@@ -621,5 +628,27 @@ mod tests {
         );
         let res = rx.try_recv().expect("error resolved immediately");
         assert!(res.err.is_some());
+    }
+
+    #[test]
+    fn reset_wakes_all_pending_commands_with_error_and_keeps_next_rc_monotonic() {
+        let mut tracker = tracker_past_welcome();
+        let (rc1, mut rx1) = tracker.register_command("clientinfo clid=1");
+        let (rc2, mut rx2) = tracker.register_command("setupstream name=Demo");
+
+        tracker.reset(crate::Error::ConnectionStalled);
+
+        let r1 = rx1.try_recv().expect("normal command woken on reset");
+        assert!(matches!(r1.err, Some(crate::Error::ConnectionStalled)));
+        assert!(r1.data.is_empty());
+
+        let r2 = rx2.try_recv().expect("correlated command woken on reset");
+        assert!(matches!(r2.err, Some(crate::Error::ConnectionStalled)));
+        assert!(r2.data.is_empty());
+
+        // `next_rc` must keep advancing after reset rather than restarting at 1.
+        let (rc3, _rx3) = tracker.register();
+        assert!(rc3 > rc2);
+        assert!(rc2 > rc1);
     }
 }

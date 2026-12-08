@@ -17,7 +17,7 @@ pub enum PacketType {
 }
 
 impl PacketType {
-    pub(crate) fn from_u8(v: u8) -> Option<Self> {
+    pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::Voice),
             1 => Some(Self::VoiceWhisper),
@@ -52,12 +52,15 @@ pub struct Packet {
     pub received_at: std::time::Instant,
 }
 
-/// 与 JS `(p.typeFlagged & 0x0f) as PacketType` 对应：直接 transmute 保留原值，
-/// 不做 catch-all 映射。
-pub fn packet_type(p: &Packet) -> PacketType {
-    // SAFETY: PacketType 为 #[repr(u8)]，低 4 位值域 0-8 均有对应变体。
-    // TS3 协议保证 type 字段不会超出已定义的变体范围。
-    unsafe { std::mem::transmute(p.type_flagged & 0x0f) }
+/// Extract the [`PacketType`] from the low nibble of a wire type byte.
+/// Returns `None` for undefined nibble values `9..=15`.
+pub const fn packet_type_of_byte(type_byte: u8) -> Option<PacketType> {
+    PacketType::from_u8(type_byte & 0x0f)
+}
+
+/// Extract the [`PacketType`] from a packet's `type_flagged` byte.
+pub const fn packet_type(p: &Packet) -> Option<PacketType> {
+    packet_type_of_byte(p.type_flagged)
 }
 
 pub fn packet_flags(p: &Packet) -> u8 {
@@ -88,4 +91,49 @@ pub fn parse_c2s_header(raw: &[u8]) -> (u16, u16, u8) {
     let client_id = u16::from_be_bytes([raw[2], raw[3]]);
     let type_flagged = raw[4];
     (id, client_id, type_flagged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_packet(type_flagged: u8) -> Packet {
+        Packet {
+            type_flagged,
+            id: 1,
+            client_id: 0,
+            generation_id: 0,
+            data: Vec::new(),
+            received_at: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn packet_type_safely_maps_valid_nibbles_and_rejects_9_to_15() {
+        let valid = [
+            (0u8, PacketType::Voice),
+            (1, PacketType::VoiceWhisper),
+            (2, PacketType::Command),
+            (3, PacketType::CommandLow),
+            (4, PacketType::Ping),
+            (5, PacketType::Pong),
+            (6, PacketType::Ack),
+            (7, PacketType::AckLow),
+            (8, PacketType::Init1),
+        ];
+        for (nibble, expected) in valid {
+            for flags in [0x00u8, 0x10, 0x20, 0x40, 0x80, 0xf0] {
+                let b = flags | nibble;
+                assert_eq!(packet_type_of_byte(b), Some(expected));
+                assert_eq!(packet_type(&make_packet(b)), Some(expected));
+            }
+        }
+        for invalid_nibble in 9u8..=15 {
+            for flags in [0x00u8, 0x20, 0x80, 0xf0] {
+                let b = flags | invalid_nibble;
+                assert_eq!(packet_type_of_byte(b), None);
+                assert_eq!(packet_type(&make_packet(b)), None);
+            }
+        }
+    }
 }

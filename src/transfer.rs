@@ -203,7 +203,7 @@ pub fn build_ft_init_upload(
     let mut params = HashMap::new();
     params.insert("cid".to_string(), channel_id.to_string());
     params.insert("name".to_string(), target_path);
-    params.insert("cpw".to_string(), password.to_string());
+    params.insert("cpw".to_string(), crate::helpers::hash_password(password));
     params.insert("size".to_string(), size.to_string());
     params.insert("clientftfid".to_string(), cftid.to_string());
     params.insert(
@@ -224,7 +224,7 @@ pub fn build_ft_init_download(channel_id: u64, path: &str, password: &str, cftid
     let mut params = HashMap::new();
     params.insert("cid".to_string(), channel_id.to_string());
     params.insert("name".to_string(), target_path);
-    params.insert("cpw".to_string(), password.to_string());
+    params.insert("cpw".to_string(), crate::helpers::hash_password(password));
     params.insert("clientftfid".to_string(), cftid.to_string());
     params.insert("seekpos".to_string(), "0".to_string());
     params.insert("proto".to_string(), "0".to_string());
@@ -344,6 +344,45 @@ mod tests {
         let download = build_ft_init_download(0, "/avatar_test", "", 1);
         assert!(download.starts_with("ftinitdownload "));
         assert!(download.contains("proto=0"));
+        assert_eq!(
+            crate::command::parse_command(&download)
+                .unwrap()
+                .params
+                .get("cpw")
+                .map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            crate::command::parse_command(&upload)
+                .unwrap()
+                .params
+                .get("cpw")
+                .map(String::as_str),
+            Some("")
+        );
+
+        let upload_pw = build_ft_init_upload(2, "doc.txt", "secret", 10, 3, false);
+        let download_pw = build_ft_init_download(2, "doc.txt", "secret", 4);
+        let expected_hash = crate::helpers::hash_password("secret");
+        assert_eq!(expected_hash, "5en6G6MezRroT3XKqkdPOmY/BfQ=");
+        assert!(!upload_pw.contains("cpw=secret"));
+        assert!(!download_pw.contains("cpw=secret"));
+        assert_eq!(
+            crate::command::parse_command(&upload_pw)
+                .unwrap()
+                .params
+                .get("cpw")
+                .map(String::as_str),
+            Some(expected_hash.as_str())
+        );
+        assert_eq!(
+            crate::command::parse_command(&download_pw)
+                .unwrap()
+                .params
+                .get("cpw")
+                .map(String::as_str),
+            Some(expected_hash.as_str())
+        );
     }
 
     #[tokio::test]

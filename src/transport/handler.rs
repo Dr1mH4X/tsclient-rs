@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use crate::types::Logger;
 use super::generation_window::GenerationWindow;
 use super::packet::{
     Packet, PacketFlags, PacketType, build_c2s_header, is_unencrypted, packet_flags, packet_type,
+    packet_type_of_byte,
 };
 use super::quicklz::Qlz;
 use super::traffic::{
@@ -32,6 +33,31 @@ const VOICE_HEADER_SIZE: usize = 3;
 const RESEND_BASE_INTERVAL_MS: u64 = 500;
 const RESEND_LOOP_INTERVAL_MS: u64 = 100;
 const MAX_PENDING_PINGS: usize = 16;
+const COMMAND_HOLE_TIMEOUT_MS: u64 = 5_000;
+
+/// Largest audio payload a voice packet carries (`500 - 8 tag - 5 header - 3 voice header`).
+pub const MAX_VOICE_FRAME_SIZE: usize = 484;
+/// Largest incoming UDP datagram accepted before decryption or queueing.
+pub const MAX_DATAGRAM_SIZE: usize = 4096;
+/// Maximum total payload bytes buffered across both command receive queues.
+pub const MAX_QUEUED_BYTES: usize = 1 << 20;
+/// Maximum reassembled command payload size across fragments.
+pub const MAX_REASSEMBLED_SIZE: usize = 1 << 20;
+
+/// Packet types the server may legitimately send with `PacketFlags::Unencrypted`.
+/// `Command` and `CommandLow` must always be authenticated/encrypted.
+const fn is_unencrypted_allowed(p_type: PacketType) -> bool {
+    matches!(
+        p_type,
+        PacketType::Voice
+            | PacketType::VoiceWhisper
+            | PacketType::Ping
+            | PacketType::Pong
+            | PacketType::Ack
+            | PacketType::AckLow
+            | PacketType::Init1
+    )
+}
 
 pub type OnPacket = Box<dyn FnMut(Packet) + Send>;
 pub type OnClose = Box<dyn FnMut(Option<Error>) + Send>;
@@ -56,10 +82,14 @@ struct HandlerCore {
     recv_window_command_low: GenerationWindow,
     recv_window_voice: GenerationWindow,
     recv_window_voice_whisper: GenerationWindow,
+    recv_window_ping: GenerationWindow,
+    recv_window_pong: GenerationWindow,
     send_window_command: GenerationWindow,
     send_window_command_low: GenerationWindow,
     command_queue: HashMap<u16, Packet>,
     command_low_queue: HashMap<u16, Packet>,
+    queued_bytes: usize,
+    dummy_command_ids: HashSet<u16>,
     ack_manager: HashMap<i64, ResendPacket>,
     init_packet_check: Option<ResendPacket>,
     next_command_id: u16,
@@ -131,13 +161,17 @@ impl HandlerCore {
         final_bytes.extend_from_slice(&header);
         final_bytes.extend_from_slice(&ciphertext);
 
+        if dummy && p_type == PacketType::Command {
+            self.dummy_command_ids.insert(p_id);
+        }
+
         let rp = ResendPacket {
             packet: p,
             first_send: Instant::now(),
             last_send: Instant::now(),
             retry_count: 0,
             next_interval: RESEND_BASE_INTERVAL_MS,
-            dummy: !self.crypt.crypto_init_complete,
+            dummy,
         };
 
         if p_type == PacketType::Init1 {
@@ -179,6 +213,28 @@ impl HandlerCore {
     fn packet_loss(&mut self) -> Option<PacketLoss> {
         let now_ms = self.elapsed_ms(Instant::now());
         self.packet_loss.snapshot(now_ms)
+    }
+
+    fn hold_packet(&mut self, is_command: bool, p: Packet) {
+        self.release_packet(is_command, p.id);
+        self.queued_bytes += p.data.len();
+        let queue = if is_command {
+            &mut self.command_queue
+        } else {
+            &mut self.command_low_queue
+        };
+        queue.insert(p.id, p);
+    }
+
+    fn release_packet(&mut self, is_command: bool, id: u16) -> Option<Packet> {
+        let queue = if is_command {
+            &mut self.command_queue
+        } else {
+            &mut self.command_low_queue
+        };
+        let held = queue.remove(&id)?;
+        self.queued_bytes = self.queued_bytes.saturating_sub(held.data.len());
+        Some(held)
     }
 }
 
@@ -247,15 +303,21 @@ fn send_voice(
     send_tx: &Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
     data: Vec<u8>,
     codec: i32,
-) {
+) -> Result<(), Error> {
+    if data.len() > MAX_VOICE_FRAME_SIZE {
+        return Err(Error::VoiceFrameTooLarge {
+            size: data.len(),
+            max_size: MAX_VOICE_FRAME_SIZE,
+        });
+    }
     let Some(tx) = send_tx.lock().unwrap().clone() else {
-        return;
+        return Err(Error::NotConnected);
     };
 
     let final_bytes = {
         let mut core = core.lock().unwrap();
         if core.closed {
-            return;
+            return Err(Error::NotConnected);
         }
 
         let p_id = core.packet_counter[PacketType::Voice as usize];
@@ -281,7 +343,8 @@ fn send_voice(
         final_bytes
     };
 
-    let _ = tx.send(final_bytes);
+    tx.send(final_bytes).map_err(|_| Error::NotConnected)?;
+    Ok(())
 }
 
 // ---- PacketSender (lightweight handle for bg tasks) --------------------------
@@ -303,8 +366,8 @@ impl PacketSender {
         send_fragmented(&self.core, &self.send_tx, p_type, data, flags);
     }
 
-    pub fn send_voice_packet(&self, data: Vec<u8>, codec: i32) {
-        send_voice(&self.core, &self.send_tx, data, codec);
+    pub fn send_voice_packet(&self, data: Vec<u8>, codec: i32) -> Result<(), Error> {
+        send_voice(&self.core, &self.send_tx, data, codec)
     }
 
     pub fn set_client_id(&self, id: i32) {
@@ -402,10 +465,14 @@ impl PacketHandler {
                     1 << 16,
                     UNACKED_RECEIVE_WINDOW_SIZE,
                 ),
+                recv_window_ping: GenerationWindow::new(1 << 16, UNACKED_RECEIVE_WINDOW_SIZE),
+                recv_window_pong: GenerationWindow::new(1 << 16, UNACKED_RECEIVE_WINDOW_SIZE),
                 send_window_command: GenerationWindow::new(1 << 16, RECEIVE_PACKET_WINDOW_SIZE),
                 send_window_command_low: GenerationWindow::new(1 << 16, RECEIVE_PACKET_WINDOW_SIZE),
                 command_queue: HashMap::new(),
                 command_low_queue: HashMap::new(),
+                queued_bytes: 0,
+                dummy_command_ids: HashSet::new(),
                 ack_manager: HashMap::new(),
                 init_packet_check: None,
                 next_command_id: 0,
@@ -458,12 +525,25 @@ impl PacketHandler {
         self.bg_handle.lock().unwrap().take()
     }
 
-    pub async fn connect(&self, addr: &str) -> Result<(), crate::Error> {
-        let (host, port) = parse_addr(addr);
+    pub(crate) async fn bind_socket(addr: &str) -> Result<Arc<UdpSocket>, crate::Error> {
+        let (host, port) = crate::helpers::parse_connect_address(addr)?;
+        let resolved = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| Error::Teamspeak(format!("could not resolve {host}: {e}")))?
+            .next()
+            .ok_or_else(|| Error::Teamspeak(format!("could not resolve {host}")))?;
 
-        let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
-        socket.connect(format!("{}:{}", host, port)).await?;
+        let bind_addr = if resolved.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
+        socket.connect(resolved).await?;
+        Ok(socket)
+    }
 
+    pub(crate) fn start_with_socket(&self, socket: Arc<UdpSocket>) {
         let (send_tx, send_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -480,7 +560,11 @@ impl PacketHandler {
         *self.bg_handle.lock().unwrap() = Some(handle);
         *self.send_tx.lock().unwrap() = Some(send_tx);
         *self.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
+    }
 
+    pub async fn connect(&self, addr: &str) -> Result<(), crate::Error> {
+        let socket = Self::bind_socket(addr).await?;
+        self.start_with_socket(socket);
         Ok(())
     }
 
@@ -488,8 +572,8 @@ impl PacketHandler {
         send_fragmented(&self.core, &self.send_tx, p_type, data, flags);
     }
 
-    pub fn send_voice_packet(&self, data: Vec<u8>, codec: i32) {
-        send_voice(&self.core, &self.send_tx, data, codec);
+    pub fn send_voice_packet(&self, data: Vec<u8>, codec: i32) -> Result<(), Error> {
+        send_voice(&self.core, &self.send_tx, data, codec)
     }
 
     pub fn create_command_sender(&self) -> Arc<dyn Fn(Vec<u8>) + Send + Sync> {
@@ -608,7 +692,6 @@ async fn bg_task(
                     if c.closed {
                         break;
                     }
-                    c.last_message_received = received_at;
 
                     handle_raw_packet(&mut c, &recv_buf[..n], received_at, &on_packet);
 
@@ -651,26 +734,27 @@ async fn bg_task(
                 }
             }
             _ = resend_interval.tick() => {
-                let pending: Vec<Vec<u8>> = {
+                let (pending, was_closed) = {
                     let mut c = core.lock().unwrap();
                     if c.closed { break; }
                     let now = Instant::now();
                     check_resends_sync(&mut c, now, &on_close);
                     let now_ms = c.elapsed_ms(now);
                     c.packet_loss.flush(now_ms);
-                    std::mem::take(&mut c.pending_sends)
+                    (std::mem::take(&mut c.pending_sends), c.closed)
                 };
                 for bytes in pending {
                     let _ = send_datagram(&core, &socket, &bytes).await;
+                }
+                if was_closed {
+                    break;
                 }
             }
         }
     }
 
-    let mut cb = on_close.lock().unwrap();
-    if let Some(ref mut f) = *cb {
-        f(None);
-    }
+    let mut c = core.lock().unwrap();
+    trigger_close(&mut c, &on_close, None);
 }
 
 // ---- Packet processing -------------------------------------------------------
@@ -684,18 +768,28 @@ fn handle_raw_packet(
     if raw.len() < 11 {
         return;
     }
+    if raw.len() > MAX_DATAGRAM_SIZE {
+        c.logger.debug("dropped an oversized datagram", &[&raw.len()]);
+        return;
+    }
 
     let tag = &raw[..TAG_SIZE];
     let header = &raw[TAG_SIZE..TAG_SIZE + 3];
     let ciphertext = &raw[TAG_SIZE + 3..];
 
     let (parsed_id, parsed_type_flagged) = super::packet::parse_s2c_header(header);
-    let p_type_val = parsed_type_flagged & 0x0f;
-    if p_type_val == PacketType::Init1 as u8 && c.crypt.crypto_init_complete {
+    let Some(p_type) = packet_type_of_byte(parsed_type_flagged) else {
+        c.logger.debug(
+            "dropped a packet with unknown type nibble",
+            &[&(parsed_type_flagged & 0x0f)],
+        );
+        return;
+    };
+    if p_type == PacketType::Init1 && c.crypt.crypto_init_complete {
         return;
     }
 
-    let generation_id = resolve_generation(c, parsed_id, p_type_val);
+    let generation_id = resolve_generation(c, parsed_id, p_type);
 
     let mut p = Packet {
         type_flagged: parsed_type_flagged,
@@ -706,14 +800,15 @@ fn handle_raw_packet(
         received_at,
     };
 
-    let decrypted = decrypt_packet_data(c, &p, header, ciphertext, tag);
+    let decrypted = decrypt_packet_data(c, &p, p_type, header, ciphertext, tag);
     let (plaintext, dummy_used) = match decrypted {
         Some(v) => v,
         None => return,
     };
     p.data = plaintext;
 
-    let p_type = packet_type(&p);
+    // Only authenticated packets prove the server is still alive.
+    c.last_message_received = received_at;
     advance_receive_generation(c, p_type, p.id);
     let now_ms = c.elapsed_ms(p.received_at);
     c.traffic.record_received(p_type, raw.len(), now_ms);
@@ -742,23 +837,25 @@ fn handle_raw_packet(
         return;
     }
 
-    if !handle_command_window_and_ack(c, &p, dummy_used) {
+    if !handle_command_window_and_ack(c, &p, p_type, dummy_used) {
         return;
     }
 
-    handle_packet_queue(c, p.clone(), on_packet);
-    update_post_receive_state(c, &p);
+    handle_packet_queue(c, p.clone(), p_type, on_packet);
+    update_post_receive_state(c, &p, p_type);
 }
 
-fn resolve_generation(c: &HandlerCore, id: u16, p_type: u8) -> u32 {
+fn resolve_generation(c: &HandlerCore, id: u16, p_type: PacketType) -> u32 {
     match p_type {
-        0 => c.recv_window_voice.get_generation(id as u32),
-        1 => c.recv_window_voice_whisper.get_generation(id as u32),
-        2 => c.recv_window_command.get_generation(id as u32),
-        3 => c.recv_window_command_low.get_generation(id as u32),
-        6 => c.send_window_command.get_generation(id as u32),
-        7 => c.send_window_command_low.get_generation(id as u32),
-        _ => 0,
+        PacketType::Voice => c.recv_window_voice.get_generation(id as u32),
+        PacketType::VoiceWhisper => c.recv_window_voice_whisper.get_generation(id as u32),
+        PacketType::Command => c.recv_window_command.get_generation(id as u32),
+        PacketType::CommandLow => c.recv_window_command_low.get_generation(id as u32),
+        PacketType::Ping => c.recv_window_ping.get_generation(id as u32),
+        PacketType::Pong => c.recv_window_pong.get_generation(id as u32),
+        PacketType::Ack => c.send_window_command.get_generation(id as u32),
+        PacketType::AckLow => c.send_window_command_low.get_generation(id as u32),
+        PacketType::Init1 => 0,
     }
 }
 
@@ -766,6 +863,8 @@ fn advance_receive_generation(c: &mut HandlerCore, p_type: PacketType, id: u16) 
     match p_type {
         PacketType::Voice => c.recv_window_voice.advance_after(id as u32),
         PacketType::VoiceWhisper => c.recv_window_voice_whisper.advance_after(id as u32),
+        PacketType::Ping => c.recv_window_ping.advance_after(id as u32),
+        PacketType::Pong => c.recv_window_pong.advance_after(id as u32),
         _ => {}
     }
 }
@@ -773,18 +872,25 @@ fn advance_receive_generation(c: &mut HandlerCore, p_type: PacketType, id: u16) 
 fn decrypt_packet_data(
     c: &mut HandlerCore,
     p: &Packet,
+    p_type: PacketType,
     header: &[u8],
     ciphertext: &[u8],
     tag: &[u8],
 ) -> Option<(Vec<u8>, bool)> {
     let unencrypted = is_unencrypted(p);
     let dummy = !c.crypt.crypto_init_complete;
-    let dummy_used = dummy;
-    let p_type = packet_type(p);
     let p_type_val = p_type as u8;
     let generation = p.generation_id;
 
-    let r = c.crypt.decrypt(
+    if unencrypted && !is_unencrypted_allowed(p_type) {
+        c.logger.debug(
+            "dropped an unencrypted packet of a type that must be encrypted",
+            &[&p_type_val, &p.id],
+        );
+        return None;
+    }
+
+    if let Ok(plaintext) = c.crypt.decrypt(
         p_type_val,
         p.id,
         generation,
@@ -793,71 +899,93 @@ fn decrypt_packet_data(
         tag,
         dummy,
         unencrypted,
-    );
-    if let Ok(plaintext) = r {
-        return Some((plaintext, dummy_used));
+    ) {
+        return Some((plaintext, dummy));
     }
 
-    if dummy || unencrypted {
+    if dummy {
         return None;
     }
 
-    if !matches!(p_type, PacketType::Voice | PacketType::VoiceWhisper) {
-        for &offset in &[-1i32, 1i32] {
-            let guess_gen = (generation as i32).wrapping_add(offset);
-            if guess_gen < 0 {
-                continue;
+    // Only the acknowledgement of a command sent under the dummy key (clientek)
+    // may still arrive encrypted with the dummy key after crypto init completes.
+    if p_type == PacketType::Ack && !unencrypted {
+        if let Ok(plaintext) = c.crypt.decrypt(
+            p_type_val, p.id, generation, header, ciphertext, tag, true, false,
+        ) {
+            if plaintext.len() >= 2 {
+                let acked = u16::from_be_bytes([plaintext[0], plaintext[1]]);
+                if c.dummy_command_ids.remove(&acked) {
+                    return Some((plaintext, true));
+                }
             }
-            let guess_gen = guess_gen as u32;
-            let r = c.crypt.decrypt(
-                p_type_val, p.id, guess_gen, header, ciphertext, tag, false, false,
-            );
-            if let Ok(plaintext) = r {
-                return Some((plaintext, false));
-            }
-        }
-    }
-
-    if matches!(
-        p_type,
-        PacketType::Command | PacketType::CommandLow | PacketType::Ack
-    ) {
-        let r = c.crypt.decrypt(
-            p_type_val,
-            p.id,
-            generation,
-            header,
-            ciphertext,
-            tag,
-            true,
-            unencrypted,
-        );
-        if let Ok(plaintext) = r {
-            return Some((plaintext, true));
         }
     }
 
     None
 }
 
-fn handle_command_window_and_ack(c: &mut HandlerCore, p: &Packet, dummy_used: bool) -> bool {
-    let p_type = packet_type(p);
+fn handle_command_window_and_ack(
+    c: &mut HandlerCore,
+    p: &Packet,
+    p_type: PacketType,
+    dummy_used: bool,
+) -> bool {
     if p_type != PacketType::Command && p_type != PacketType::CommandLow {
         return true;
     }
 
-    let (win, ack_type): (&mut GenerationWindow, PacketType) = if p_type == PacketType::Command {
-        (&mut c.recv_window_command, PacketType::Ack)
+    let is_command = p_type == PacketType::Command;
+    let ack_type = if is_command {
+        PacketType::Ack
     } else {
-        (&mut c.recv_window_command_low, PacketType::AckLow)
+        PacketType::AckLow
+    };
+    let (in_window, old_packet) = {
+        let win = if is_command {
+            &c.recv_window_command
+        } else {
+            &c.recv_window_command_low
+        };
+        (win.is_in_window(p.id as u32), win.is_old_packet(p.id as u32))
     };
 
-    if !win.is_in_window(p.id as u32) {
-        if win.is_old_packet(p.id as u32) {
+    if !in_window {
+        if old_packet {
             send_ack(c, p.id, ack_type, dummy_used);
         }
         return false;
     }
+
+    let (held, needed) = {
+        let queue = if is_command {
+            &c.command_queue
+        } else {
+            &c.command_low_queue
+        };
+        let held = queue.get(&p.id).map_or(0, |existing| existing.data.len());
+        let mut needed = if is_command {
+            c.next_command_id
+        } else {
+            c.next_command_low_id
+        };
+        for _ in 0..queue.len() {
+            if !queue.contains_key(&needed) {
+                break;
+            }
+            needed = needed.wrapping_add(1);
+        }
+        (held, needed)
+    };
+
+    if p.id != needed && c.queued_bytes.saturating_sub(held) + p.data.len() > MAX_QUEUED_BYTES {
+        c.logger.debug(
+            "dropped a command packet: the receive queues are full",
+            &[&p.id],
+        );
+        return false;
+    }
+
     send_ack(c, p.id, ack_type, dummy_used);
     true
 }
@@ -881,8 +1009,12 @@ fn send_pong(c: &mut HandlerCore, p_id: u16, dummy_used: bool) {
     c.queue_send(bytes);
 }
 
-fn handle_packet_queue(c: &mut HandlerCore, p: Packet, on_packet: &Arc<Mutex<Option<OnPacket>>>) {
-    let p_type = packet_type(&p);
+fn handle_packet_queue(
+    c: &mut HandlerCore,
+    p: Packet,
+    p_type: PacketType,
+    on_packet: &Arc<Mutex<Option<OnPacket>>>,
+) {
     if p_type != PacketType::Command && p_type != PacketType::CommandLow {
         let mut cb = on_packet.lock().unwrap();
         if let Some(ref mut f) = *cb {
@@ -892,45 +1024,40 @@ fn handle_packet_queue(c: &mut HandlerCore, p: Packet, on_packet: &Arc<Mutex<Opt
     }
 
     let is_command = p_type == PacketType::Command;
-    let queue = if is_command {
-        &mut c.command_queue
-    } else {
-        &mut c.command_low_queue
-    };
-    let win = if is_command {
-        &mut c.recv_window_command
-    } else {
-        &mut c.recv_window_command_low
-    };
-    let next_id = if is_command {
-        &mut c.next_command_id
-    } else {
-        &mut c.next_command_low_id
-    };
-
-    let p_id = p.id;
-    queue.insert(p_id, p);
-
-    fast_forward_missing_packets(queue, win, next_id);
+    c.hold_packet(is_command, p);
 
     loop {
-        let current = *next_id;
+        let current = if is_command {
+            c.next_command_id
+        } else {
+            c.next_command_low_id
+        };
+        let has_current = if is_command {
+            c.command_queue.contains_key(&current)
+        } else {
+            c.command_low_queue.contains_key(&current)
+        };
+        if !has_current {
+            break;
+        }
 
-        let _packet = match queue.get(&current) {
-            Some(p) => p,
-            None => break,
+        let Some((reassembled, new_next)) = try_reassemble(c, is_command, current) else {
+            break;
         };
 
-        let result = try_reassemble(queue, win, current);
-        let (reassembled, new_next) = match result {
-            Some(v) => v,
-            None => break,
+        if is_command {
+            c.next_command_id = new_next;
+        } else {
+            c.next_command_low_id = new_next;
+        }
+
+        let Some(mut assembled) = reassembled else {
+            c.logger.debug("dropped a command over the reassembly limit", &[&current]);
+            continue;
         };
-
-        *next_id = new_next;
-
-        let mut assembled = reassembled;
-        try_decompress(&c.logger, &mut assembled);
+        if !try_decompress(&c.logger, &mut assembled) {
+            continue;
+        }
 
         let mut cb = on_packet.lock().unwrap();
         if let Some(ref mut f) = *cb {
@@ -939,69 +1066,100 @@ fn handle_packet_queue(c: &mut HandlerCore, p: Packet, on_packet: &Arc<Mutex<Opt
     }
 }
 
-fn fast_forward_missing_packets(
-    queue: &HashMap<u16, Packet>,
-    win: &mut GenerationWindow,
-    next_id: &mut u16,
-) {
-    while !queue.contains_key(next_id) && has_old_newer_packet(queue, *next_id) {
-        *next_id = next_id.wrapping_add(1);
-        win.advance(1);
-    }
-}
-
 fn try_reassemble(
-    queue: &mut HashMap<u16, Packet>,
-    win: &mut GenerationWindow,
+    c: &mut HandlerCore,
+    is_command: bool,
     next_id: u16,
-) -> Option<(Packet, u16)> {
-    // Standalone (non-fragmented) packet — matches JS #tryReassemble fast path.
-    let is_standalone = queue
-        .get(&next_id)
-        .map(|p| packet_flags(p) & PacketFlags::Fragmented == 0)
-        .unwrap_or(false);
+) -> Option<(Option<Packet>, u16)> {
+    let is_standalone = {
+        let queue = if is_command {
+            &c.command_queue
+        } else {
+            &c.command_low_queue
+        };
+        queue
+            .get(&next_id)
+            .map(|p| packet_flags(p) & PacketFlags::Fragmented == 0)
+            .unwrap_or(false)
+    };
     if is_standalone {
-        let pkt = queue.remove(&next_id)?;
+        let pkt = c.release_packet(is_command, next_id)?;
+        let win = if is_command {
+            &mut c.recv_window_command
+        } else {
+            &mut c.recv_window_command_low
+        };
         win.advance(1);
-        return Some((pkt, next_id.wrapping_add(1)));
+        return Some((Some(pkt), next_id.wrapping_add(1)));
     }
 
-    // Fragmented sequence — collect fragment IDs until we find the terminator.
-    let mut fragment_ids: Vec<u16> = Vec::new();
-    let mut total_size = 0;
-    let mut curr_id = next_id;
-    let mut start_seen = false;
-
-    loop {
-        let frag = match queue.get(&curr_id) {
-            Some(f) => f,
-            None => return None,
+    // Fragmented sequence — collect fragment IDs until we find the closing terminator.
+    let (fragment_ids, total_size) = {
+        let queue = if is_command {
+            &c.command_queue
+        } else {
+            &c.command_low_queue
         };
-        fragment_ids.push(curr_id);
-        total_size += frag.data.len();
+        let mut fragment_ids: Vec<u16> = Vec::new();
+        let mut total_size: usize = 0;
+        let mut curr_id = next_id;
+        let mut start_seen = false;
 
-        let fragmented = packet_flags(frag) & PacketFlags::Fragmented != 0;
-        if !start_seen {
-            start_seen = true;
-            if !fragmented {
+        loop {
+            let frag = queue.get(&curr_id)?;
+            fragment_ids.push(curr_id);
+            total_size = total_size.saturating_add(frag.data.len());
+
+            let fragmented = packet_flags(frag) & PacketFlags::Fragmented != 0;
+            if !start_seen {
+                start_seen = true;
+                if !fragmented {
+                    break;
+                }
+            } else if fragmented {
                 break;
             }
-        } else if fragmented {
-            break;
+            curr_id = curr_id.wrapping_add(1);
         }
-        curr_id = curr_id.wrapping_add(1);
+        (fragment_ids, total_size)
+    };
+
+    if total_size > MAX_REASSEMBLED_SIZE {
+        let mut new_next = next_id;
+        for frag_id in fragment_ids {
+            c.release_packet(is_command, frag_id);
+            let win = if is_command {
+                &mut c.recv_window_command
+            } else {
+                &mut c.recv_window_command_low
+            };
+            win.advance(1);
+            new_next = frag_id.wrapping_add(1);
+        }
+        return Some((None, new_next));
     }
 
     let mut combined = Vec::with_capacity(total_size);
-
-    let first_frag = queue.remove(&next_id)?;
+    let first_frag = c.release_packet(is_command, next_id)?;
     combined.extend_from_slice(&first_frag.data);
-    win.advance(1);
+    {
+        let win = if is_command {
+            &mut c.recv_window_command
+        } else {
+            &mut c.recv_window_command_low
+        };
+        win.advance(1);
+    }
     let mut new_next = next_id.wrapping_add(1);
 
     for &frag_id in &fragment_ids[1..] {
-        if let Some(frag) = queue.remove(&frag_id) {
+        if let Some(frag) = c.release_packet(is_command, frag_id) {
             combined.extend_from_slice(&frag.data);
+            let win = if is_command {
+                &mut c.recv_window_command
+            } else {
+                &mut c.recv_window_command_low
+            };
             win.advance(1);
             new_next = frag_id.wrapping_add(1);
         }
@@ -1011,28 +1169,28 @@ fn try_reassemble(
     reassembled.data = combined;
     reassembled.type_flagged &= !PacketFlags::Fragmented;
 
-    Some((reassembled, new_next))
+    Some((Some(reassembled), new_next))
 }
 
-fn try_decompress(logger: &Arc<dyn Logger>, packet: &mut Packet) {
+fn try_decompress(logger: &Arc<dyn Logger>, packet: &mut Packet) -> bool {
     if packet_flags(packet) & PacketFlags::Compressed == 0 {
-        return;
+        return true;
     }
     let mut qlz = Qlz::new();
     match qlz.decompress(&packet.data) {
         Ok(data) => {
             packet.data = data;
             packet.type_flagged &= !PacketFlags::Compressed;
+            true
         }
         Err(err) => {
             logger.debug("decompression failed", &[&packet.id, &format!("{err:?}")]);
+            false
         }
     }
 }
 
-fn update_post_receive_state(c: &mut HandlerCore, p: &Packet) {
-    let p_type = packet_type(p);
-
+fn update_post_receive_state(c: &mut HandlerCore, p: &Packet, p_type: PacketType) {
     if (p_type == PacketType::Ack || p_type == PacketType::AckLow) && p.data.len() >= 2 {
         let ack_id = u16::from_be_bytes([p.data[0], p.data[1]]);
         let target_type = if p_type == PacketType::Ack {
@@ -1048,9 +1206,21 @@ fn update_post_receive_state(c: &mut HandlerCore, p: &Packet) {
 // ---- Resend logic ------------------------------------------------------------
 
 fn check_resends_sync(c: &mut HandlerCore, now: Instant, on_close: &Arc<Mutex<Option<OnClose>>>) {
-    if now.duration_since(c.last_message_received).as_millis() as u64 > PACKET_TIMEOUT_MS {
+    if now
+        .saturating_duration_since(c.last_message_received)
+        .as_millis() as u64
+        > PACKET_TIMEOUT_MS
+    {
         c.logger.warn("idle timeout", &[]);
-        trigger_close(c, on_close, Some(Error::from("idle timeout")));
+        trigger_close(c, on_close, Some(Error::ConnectionTimeout));
+        return;
+    }
+
+    if has_stalled_hole(&c.command_queue, c.next_command_id, now)
+        || has_stalled_hole(&c.command_low_queue, c.next_command_low_id, now)
+    {
+        c.logger.warn("a command from the server never arrived", &[]);
+        trigger_close(c, on_close, Some(Error::ConnectionStalled));
         return;
     }
 
@@ -1067,8 +1237,8 @@ fn check_resends_sync(c: &mut HandlerCore, now: Instant, on_close: &Arc<Mutex<Op
             None => continue,
         };
 
-        if now.duration_since(rp.first_send).as_millis() as u64 > PACKET_TIMEOUT_MS {
-            trigger_close(c, on_close, Some(Error::from("packet ack timeout")));
+        if now.saturating_duration_since(rp.first_send).as_millis() as u64 > PACKET_TIMEOUT_MS {
+            trigger_close(c, on_close, Some(Error::ConnectionTimeout));
             return;
         }
 
@@ -1084,7 +1254,7 @@ fn do_resend_sync(
     pending_sends: &mut Vec<Vec<u8>>,
     logger: &Arc<dyn Logger>,
 ) {
-    if (now.duration_since(rp.last_send).as_millis() as u64) < rp.next_interval {
+    if (now.saturating_duration_since(rp.last_send).as_millis() as u64) < rp.next_interval {
         return;
     }
 
@@ -1095,7 +1265,9 @@ fn do_resend_sync(
     let dummy = rp.dummy;
     let unencrypted = (packet_flags(&rp.packet) & PacketFlags::Unencrypted) != 0;
     let header = build_c2s_header(&rp.packet);
-    let p_type = packet_type(&rp.packet);
+    let Some(p_type) = packet_type(&rp.packet) else {
+        return;
+    };
 
     logger.debug(
         "resending packet",
@@ -1143,27 +1315,20 @@ fn apply_protocol_flags(p_type: PacketType, flags: u8) -> u8 {
     }
 }
 
-fn has_old_newer_packet(queue: &HashMap<u16, Packet>, next_id: u16) -> bool {
-    let now = Instant::now();
-    for (id, pkg) in queue {
-        let id_val = *id;
-        let diff = id_val.wrapping_sub(next_id) as u64;
-        if diff < 0x8000 && now.duration_since(pkg.received_at).as_millis() > 5000 {
+fn has_stalled_hole(queue: &HashMap<u16, Packet>, next_id: u16, now: Instant) -> bool {
+    if queue.contains_key(&next_id) {
+        return false;
+    }
+    for (&id, pkg) in queue {
+        let diff = id.wrapping_sub(next_id);
+        if diff < 0x8000
+            && now.saturating_duration_since(pkg.received_at).as_millis() as u64
+                > COMMAND_HOLE_TIMEOUT_MS
+        {
             return true;
         }
     }
     false
-}
-
-fn parse_addr(addr: &str) -> (String, u16) {
-    if let Some(pos) = addr.rfind(':') {
-        if pos > 0 {
-            let host = addr[..pos].to_string();
-            let port: u16 = addr[pos + 1..].parse().unwrap_or(9987);
-            return (host, port);
-        }
-    }
-    (addr.to_string(), 9987)
 }
 
 fn build_c2s_header_raw(id: u16, client_id: u16, type_flagged: u8) -> Vec<u8> {
@@ -1271,8 +1436,8 @@ mod tests {
 
     #[test]
     fn handler_isolates_sequences_and_tracks_control_retransmits() {
-        let crypt = Crypt::new(crate::crypto::generate_identity(0));
-        let handler = PacketHandler::new(crypt, Arc::new(crate::types::NoopLogger));
+        let mut server_crypt = crypt_with_session_secret();
+        let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::types::NoopLogger));
         let on_packet: Arc<Mutex<Option<OnPacket>>> = Arc::new(Mutex::new(None));
 
         let send_unencrypted =
@@ -1282,6 +1447,11 @@ mod tests {
                 raw[TAG_SIZE..TAG_SIZE + 2].copy_from_slice(&id.to_be_bytes());
                 raw[TAG_SIZE + 2] = (p_type as u8) | PacketFlags::Unencrypted;
                 raw[TAG_SIZE + 3..].copy_from_slice(data);
+                handle_raw_packet(core, &raw, Instant::now(), &on_packet);
+            };
+        let mut send_encrypted_cmd =
+            |core: &mut HandlerCore, p_type: PacketType, id: u16, data: &[u8]| {
+                let raw = build_encrypted_s2c_packet(&mut server_crypt, p_type, id, 0, data);
                 handle_raw_packet(core, &raw, Instant::now(), &on_packet);
             };
 
@@ -1295,16 +1465,16 @@ mod tests {
             send_unencrypted(&mut core, PacketType::VoiceWhisper, 201, b"w1");
 
             // Command gap (id=1 missed) + CommandLow unrelated id=90.
-            send_unencrypted(&mut core, PacketType::Command, 0, b"c0");
-            send_unencrypted(&mut core, PacketType::CommandLow, 90, b"l0");
-            send_unencrypted(&mut core, PacketType::Command, 2, b"c2");
+            send_encrypted_cmd(&mut core, PacketType::Command, 0, b"c0");
+            send_encrypted_cmd(&mut core, PacketType::CommandLow, 90, b"l0");
+            send_encrypted_cmd(&mut core, PacketType::Command, 2, b"c2");
 
             // Advance elapsed clock by forcing started_at back 100ms, then deliver RTO retransmit of Command id=1.
             core.started_at -= Duration::from_millis(100);
-            send_unencrypted(&mut core, PacketType::Command, 1, b"c1");
+            send_encrypted_cmd(&mut core, PacketType::Command, 1, b"c1");
             // Duplicate of Command id=1 must not double-count.
             core.started_at -= Duration::from_millis(100);
-            send_unencrypted(&mut core, PacketType::Command, 1, b"c1");
+            send_encrypted_cmd(&mut core, PacketType::Command, 1, b"c1");
         }
 
         let loss = handler.packet_loss().expect("packet loss tracked");
@@ -1328,7 +1498,7 @@ mod tests {
         }
 
         for expected_id in [65534u16, 65535u16, 0u16] {
-            handler.send_voice_packet(vec![0xaa, 0xbb], 5);
+            handler.send_voice_packet(vec![0xaa, 0xbb], 5).unwrap();
             let datagram = rx.try_recv().expect("voice datagram queued");
             let header_id = u16::from_be_bytes([datagram[TAG_SIZE], datagram[TAG_SIZE + 1]]);
             let payload_id = u16::from_be_bytes([
@@ -1350,11 +1520,73 @@ mod tests {
         let crypt = Crypt::new(crate::crypto::generate_identity(0));
         let handler = PacketHandler::new(crypt, Arc::new(crate::types::NoopLogger));
 
-        handler.send_voice_packet(vec![1, 2, 3], 4);
+        assert!(matches!(
+            handler.send_voice_packet(vec![1, 2, 3], 4),
+            Err(Error::NotConnected)
+        ));
 
         let core = handler.core.lock().unwrap();
         assert_eq!(core.packet_counter[PacketType::Voice as usize], 0);
         assert_eq!(core.generation_counter[PacketType::Voice as usize], 0);
+    }
+
+    #[test]
+    fn send_voice_packet_enforces_484_byte_limit_without_consuming_voice_id() {
+        let crypt = Crypt::new(crate::crypto::generate_identity(0));
+        let handler = PacketHandler::new(crypt, Arc::new(crate::types::NoopLogger));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *handler.send_tx.lock().unwrap() = Some(tx);
+
+        // 484-byte frame fits in a 500-byte datagram.
+        handler
+            .send_voice_packet(vec![0x11; MAX_VOICE_FRAME_SIZE], 5)
+            .unwrap();
+        let max_datagram = rx.try_recv().expect("484B voice datagram");
+        assert_eq!(max_datagram.len(), MAX_OUT_PACKET_SIZE);
+
+        // 485-byte frame is rejected without advancing the voice packet id.
+        let err = handler
+            .send_voice_packet(vec![0x22; MAX_VOICE_FRAME_SIZE + 1], 5)
+            .expect_err("oversize voice frame must fail");
+        assert!(matches!(
+            err,
+            Error::VoiceFrameTooLarge {
+                size: 485,
+                max_size: 484
+            }
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Next valid frame gets id 1 (not 2), and 0-byte end-of-speech frame is accepted.
+        handler.send_voice_packet(vec![], 5).unwrap();
+        let tail = rx.try_recv().expect("empty tail frame");
+        let tail_id = u16::from_be_bytes([tail[TAG_SIZE], tail[TAG_SIZE + 1]]);
+        assert_eq!(tail_id, 1);
+    }
+
+    fn build_encrypted_s2c_packet_with_flags(
+        crypt: &mut Crypt,
+        p_type: PacketType,
+        flags: u8,
+        id: u16,
+        generation: u32,
+        payload: &[u8],
+        dummy: bool,
+    ) -> Vec<u8> {
+        let mut header = [0u8; 3];
+        header[..2].copy_from_slice(&id.to_be_bytes());
+        header[2] = (p_type as u8) | flags;
+        let (key, nonce) = crypt
+            .get_key_nonce(true, id, generation, p_type as u8, dummy)
+            .expect("key nonce");
+        let eax = crate::crypto::EAX::new(&key).expect("eax");
+        let (ciphertext, tag) = eax.encrypt(&nonce, &header, payload);
+
+        let mut raw = Vec::with_capacity(TAG_SIZE + 3 + ciphertext.len());
+        raw.extend_from_slice(&tag[..TAG_SIZE]);
+        raw.extend_from_slice(&header);
+        raw.extend_from_slice(&ciphertext);
+        raw
     }
 
     fn build_encrypted_s2c_packet(
@@ -1364,18 +1596,7 @@ mod tests {
         generation: u32,
         payload: &[u8],
     ) -> Vec<u8> {
-        let mut header = [0u8; 3];
-        header[..2].copy_from_slice(&id.to_be_bytes());
-        header[2] = p_type as u8;
-        let (key, nonce) = crypt.get_key_nonce(true, id, generation, p_type as u8, false);
-        let eax = crate::crypto::EAX::new(&key).expect("eax");
-        let (ciphertext, tag) = eax.encrypt(&nonce, &header, payload);
-
-        let mut raw = Vec::with_capacity(TAG_SIZE + 3 + ciphertext.len());
-        raw.extend_from_slice(&tag[..TAG_SIZE]);
-        raw.extend_from_slice(&header);
-        raw.extend_from_slice(&ciphertext);
-        raw
+        build_encrypted_s2c_packet_with_flags(crypt, p_type, 0, id, generation, payload, false)
     }
 
     fn crypt_with_session_secret() -> Crypt {
@@ -1593,7 +1814,8 @@ mod tests {
             let p_id = u16::from_be_bytes([header[0], header[1]]);
             let p_type = header[4] & 0x0f;
 
-            let (dummy_key, dummy_nonce) = core.crypt.get_key_nonce(false, p_id, 0, p_type, true);
+            let (dummy_key, dummy_nonce) =
+                core.crypt.get_key_nonce(false, p_id, 0, p_type, true).unwrap();
             let decrypted = crate::crypto::EAX::new(&dummy_key)
                 .unwrap()
                 .decrypt(&dummy_nonce, header, ciphertext, tag)
@@ -1601,7 +1823,8 @@ mod tests {
             assert_eq!(decrypted, payload);
 
             // Session key must fail to decrypt the resent clientek.
-            let (sess_key, sess_nonce) = core.crypt.get_key_nonce(false, p_id, 0, p_type, false);
+            let (sess_key, sess_nonce) =
+                core.crypt.get_key_nonce(false, p_id, 0, p_type, false).unwrap();
             assert!(
                 crate::crypto::EAX::new(&sess_key)
                     .unwrap()
@@ -1609,5 +1832,268 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn drops_invalid_packet_type_bytes_oversized_datagrams_and_unencrypted_commands() {
+        let mut server_crypt = crypt_with_session_secret();
+        let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::types::NoopLogger));
+        let delivered = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let delivered_cb = Arc::clone(&delivered);
+        let on_packet: Arc<Mutex<Option<OnPacket>>> =
+            Arc::new(Mutex::new(Some(Box::new(move |p| {
+                delivered_cb.lock().unwrap().push(p.data);
+            }))));
+
+        {
+            let mut core = handler.core.lock().unwrap();
+            let before_last_msg = core.last_message_received;
+            let later = before_last_msg + Duration::from_secs(1);
+
+            // 1. Invalid packet type nibbles 9..=15 must be safely dropped (no UB, no delivery).
+            for nibble in 9u8..=15 {
+                let mut raw = vec![0u8; TAG_SIZE + 3 + 8];
+                raw[..TAG_SIZE].copy_from_slice(&core.crypt.fake_signature);
+                raw[TAG_SIZE + 2] = PacketFlags::Unencrypted | nibble;
+                handle_raw_packet(&mut core, &raw, later, &on_packet);
+            }
+
+            // 2. Oversized datagram (> MAX_DATAGRAM_SIZE) must be dropped.
+            let oversized = vec![0u8; MAX_DATAGRAM_SIZE + 1];
+            handle_raw_packet(&mut core, &oversized, later, &on_packet);
+
+            // 3. Unencrypted Command and CommandLow (even with valid fake_signature) must be dropped.
+            for cmd_type in [PacketType::Command, PacketType::CommandLow] {
+                let mut raw = vec![0u8; TAG_SIZE + 3 + 10];
+                raw[..TAG_SIZE].copy_from_slice(&core.crypt.fake_signature);
+                raw[TAG_SIZE + 2] = (cmd_type as u8) | PacketFlags::Unencrypted;
+                raw[TAG_SIZE + 3..].copy_from_slice(b"forged_cmd");
+                handle_raw_packet(&mut core, &raw, later, &on_packet);
+            }
+
+            // 4. Dummy-keyed Command after crypto_init_complete must be dropped.
+            let dummy_cmd = build_encrypted_s2c_packet_with_flags(
+                &mut server_crypt,
+                PacketType::Command,
+                PacketFlags::NewProtocol,
+                0,
+                0,
+                b"dummy_forged",
+                true,
+            );
+            handle_raw_packet(&mut core, &dummy_cmd, later, &on_packet);
+
+            // None of the dropped packets may advance last_message_received or send ACKs.
+            assert_eq!(core.last_message_received, before_last_msg);
+            assert!(core.pending_sends.is_empty());
+        }
+
+        assert!(delivered.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dummy_keyed_ack_is_only_accepted_for_tracked_dummy_command_id() {
+        let mut server_crypt = Crypt::new(crate::crypto::generate_identity(0));
+        let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::types::NoopLogger));
+        let on_packet: Arc<Mutex<Option<OnPacket>>> = Arc::new(Mutex::new(None));
+
+        let clientek_id = {
+            let mut core = handler.core.lock().unwrap();
+            let _ = core.build_and_track_packet(
+                PacketType::Command,
+                b"clientek ek=x proof=y".to_vec(),
+                0,
+                true,
+            );
+            // First Command id is 1.
+            1u16
+        };
+
+        // Complete crypto init on both sides.
+        server_crypt
+            .set_shared_secret(&[4u8; 10], &[5u8; 20], &[6u8; 30])
+            .unwrap();
+        {
+            let mut core = handler.core.lock().unwrap();
+            core.crypt
+                .set_shared_secret(&[4u8; 10], &[5u8; 20], &[6u8; 30])
+                .unwrap();
+
+            // Unrelated dummy-keyed Ack (for id=99) must be ignored.
+            let wrong_ack = build_encrypted_s2c_packet_with_flags(
+                &mut server_crypt,
+                PacketType::Ack,
+                0,
+                0,
+                0,
+                &99u16.to_be_bytes(),
+                true,
+            );
+            handle_raw_packet(&mut core, &wrong_ack, Instant::now(), &on_packet);
+            assert!(core.dummy_command_ids.contains(&clientek_id));
+
+            // Dummy-keyed Ack for clientek_id must be accepted and clear ack_manager & dummy_command_ids.
+            let clientek_ack = build_encrypted_s2c_packet_with_flags(
+                &mut server_crypt,
+                PacketType::Ack,
+                0,
+                1,
+                0,
+                &clientek_id.to_be_bytes(),
+                true,
+            );
+            handle_raw_packet(&mut core, &clientek_ack, Instant::now(), &on_packet);
+            assert!(!core.dummy_command_ids.contains(&clientek_id));
+            let key = ((PacketType::Command as i64) << 16) | clientek_id as i64;
+            assert!(!core.ack_manager.contains_key(&key));
+        }
+    }
+
+    #[test]
+    fn oversize_fragmented_command_is_dropped_whole_and_stream_stays_in_step() {
+        let mut server_crypt = crypt_with_session_secret();
+        let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::types::NoopLogger));
+        let delivered = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let delivered_cb = Arc::clone(&delivered);
+        let on_packet: Arc<Mutex<Option<OnPacket>>> =
+            Arc::new(Mutex::new(Some(Box::new(move |p| {
+                delivered_cb.lock().unwrap().push(p.data);
+            }))));
+
+        let chunk = vec![0x61u8; 3_900];
+        let count: u16 = 300; // 1.17 MiB > MAX_REASSEMBLED_SIZE (1 MiB)
+        {
+            let mut core = handler.core.lock().unwrap();
+            for i in 0..count {
+                let flags = if i == 0 || i == count - 1 {
+                    PacketFlags::Fragmented
+                } else {
+                    0
+                };
+                let raw = build_encrypted_s2c_packet_with_flags(
+                    &mut server_crypt,
+                    PacketType::Command,
+                    flags,
+                    i,
+                    0,
+                    &chunk,
+                    false,
+                );
+                handle_raw_packet(&mut core, &raw, Instant::now(), &on_packet);
+            }
+
+            // A normal command right after must arrive intact.
+            let follow = build_encrypted_s2c_packet_with_flags(
+                &mut server_crypt,
+                PacketType::Command,
+                0,
+                count,
+                0,
+                b"AB",
+                false,
+            );
+            handle_raw_packet(&mut core, &follow, Instant::now(), &on_packet);
+            assert_eq!(core.queued_bytes, 0);
+        }
+
+        let got = delivered.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0], b"AB");
+    }
+
+    #[test]
+    fn receive_queue_caps_buffered_bytes_but_still_accepts_needed_drain_packet() {
+        let mut server_crypt = crypt_with_session_secret();
+        let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::types::NoopLogger));
+        let delivered = Arc::new(Mutex::new(Vec::<u16>::new()));
+        let delivered_cb = Arc::clone(&delivered);
+        let on_packet: Arc<Mutex<Option<OnPacket>>> =
+            Arc::new(Mutex::new(Some(Box::new(move |p| {
+                delivered_cb.lock().unwrap().push(p.id);
+            }))));
+
+        let payload = vec![0x61u8; MAX_DATAGRAM_SIZE - 64]; // 4032 bytes
+        {
+            let mut core = handler.core.lock().unwrap();
+            // Hold id=0 back and flood ids 1..300 (> 1 MiB).
+            for id in 1u16..=300 {
+                let raw = build_encrypted_s2c_packet_with_flags(
+                    &mut server_crypt,
+                    PacketType::Command,
+                    0,
+                    id,
+                    0,
+                    &payload,
+                    false,
+                );
+                handle_raw_packet(&mut core, &raw, Instant::now(), &on_packet);
+            }
+            assert!(core.queued_bytes <= MAX_QUEUED_BYTES);
+            let taken = core.command_queue.len();
+            assert!(taken * payload.len() <= MAX_QUEUED_BYTES);
+            assert!((taken + 1) * payload.len() > MAX_QUEUED_BYTES);
+
+            // Packet id=0 (the needed drain packet) MUST still be accepted even at the byte cap.
+            let drain = build_encrypted_s2c_packet_with_flags(
+                &mut server_crypt,
+                PacketType::Command,
+                0,
+                0,
+                0,
+                &payload,
+                false,
+            );
+            handle_raw_packet(&mut core, &drain, Instant::now(), &on_packet);
+            assert_eq!(core.queued_bytes, 0);
+            assert_eq!(delivered.lock().unwrap().len(), taken + 1);
+        }
+    }
+
+    #[test]
+    fn stalled_command_hole_closes_connection_with_connection_stalled_error() {
+        let mut server_crypt = crypt_with_session_secret();
+        let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::types::NoopLogger));
+        let delivered = Arc::new(Mutex::new(Vec::<u16>::new()));
+        let delivered_cb = Arc::clone(&delivered);
+        let on_packet: Arc<Mutex<Option<OnPacket>>> =
+            Arc::new(Mutex::new(Some(Box::new(move |p| {
+                delivered_cb.lock().unwrap().push(p.id);
+            }))));
+        let closed = Arc::new(Mutex::new(Vec::<Option<Error>>::new()));
+        let closed_cb = Arc::clone(&closed);
+        let on_close: Arc<Mutex<Option<OnClose>>> =
+            Arc::new(Mutex::new(Some(Box::new(move |err| {
+                closed_cb.lock().unwrap().push(err);
+            }))));
+
+        let t0 = Instant::now();
+        {
+            let mut core = handler.core.lock().unwrap();
+            // Deliver id=1 while id=0 is missing.
+            let raw = build_encrypted_s2c_packet_with_flags(
+                &mut server_crypt,
+                PacketType::Command,
+                0,
+                1,
+                0,
+                b"later",
+                false,
+            );
+            handle_raw_packet(&mut core, &raw, t0, &on_packet);
+
+            // At 4s: still waiting, not closed, and id=1 is NOT fast-forwarded past id=0.
+            check_resends_sync(&mut core, t0 + Duration::from_millis(4_000), &on_close);
+            assert!(!core.closed);
+            assert!(delivered.lock().unwrap().is_empty());
+
+            // Past 5s: connection closes with ConnectionStalled.
+            check_resends_sync(&mut core, t0 + Duration::from_millis(5_001), &on_close);
+            assert!(core.closed);
+        }
+
+        assert!(delivered.lock().unwrap().is_empty());
+        let closed_errors = closed.lock().unwrap();
+        assert_eq!(closed_errors.len(), 1);
+        assert!(matches!(closed_errors[0], Some(Error::ConnectionStalled)));
     }
 }

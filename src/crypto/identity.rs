@@ -1,13 +1,33 @@
 //! P-256 identity management — mirrors `teamspeak-js/src/crypto/identity.ts`
 
 use sha1::Sha1;
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::Error;
+use crate::helpers::parse_major_version;
 use crate::types::AbortSignal;
 
 const P256_SCALAR_SIZE: usize = 32;
 const P256_UNCOMPRESSED_KEY_SIZE: usize = 65;
+
+/// Hash algorithm a server uses for `client_unique_identifier`.
+///
+/// TeamSpeak 3 hashes the canonical public key with SHA-1 (20 bytes);
+/// TeamSpeak 6 hashes it with SHA-256 (32 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UidAlgorithm {
+    #[default]
+    Sha1,
+    Sha256,
+}
+
+/// Pick the UID hash algorithm from a `virtualserver_version` string (e.g. `"6.0.0-beta13.1"`).
+pub fn uid_algorithm_for_version(version: &str) -> UidAlgorithm {
+    match parse_major_version(version) {
+        Some(major) if major >= 6 => UidAlgorithm::Sha256,
+        _ => UidAlgorithm::Sha1,
+    }
+}
 
 /// A TS3 client identity backed by a P-256 key pair.
 pub struct Identity {
@@ -59,6 +79,12 @@ impl Identity {
 
     pub fn public_key_bytes(&self) -> &[u8; P256_UNCOMPRESSED_KEY_SIZE] {
         &self.compute_cache().public_key_bytes
+    }
+
+    /// Compute this identity's `client_unique_identifier` using `algorithm`
+    /// (`UidAlgorithm::Sha1` for TS3, `UidAlgorithm::Sha256` for TS6).
+    pub fn uid(&self, algorithm: UidAlgorithm) -> String {
+        uid_from_public_key(self.public_key_base64(), algorithm)
     }
 
     pub fn to_string(&self) -> String {
@@ -133,9 +159,17 @@ pub fn generate_identity(target_level: i32) -> Identity {
     }
 }
 
+/// Compute a client UID from a canonical public key using the given [`UidAlgorithm`].
+pub fn uid_from_public_key(public_key: &str, algorithm: UidAlgorithm) -> String {
+    match algorithm {
+        UidAlgorithm::Sha1 => base64_encode(&sha1_hash(public_key.to_string())),
+        UidAlgorithm::Sha256 => base64_encode(&Sha256::digest(public_key.as_bytes())),
+    }
+}
+
+/// Compute a TS3 (SHA-1) client UID from a canonical public key.
 pub fn get_uid_from_public_key(public_key: &str) -> String {
-    let hash = sha1_hash(public_key.to_string());
-    base64_encode(&hash)
+    uid_from_public_key(public_key, UidAlgorithm::Sha1)
 }
 
 pub fn hash512(data: &[u8]) -> Vec<u8> {
@@ -366,4 +400,53 @@ fn sha1_hash(s: String) -> Vec<u8> {
     let mut hasher = Sha1::new();
     hasher.update(s.as_bytes());
     hasher.finalize().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uid_algorithm_for_version_matches_ts3_and_ts6_rules() {
+        assert_eq!(
+            uid_algorithm_for_version("3.13.8 [Build: 1779874471]"),
+            UidAlgorithm::Sha1
+        );
+        assert_eq!(uid_algorithm_for_version("3.0.11"), UidAlgorithm::Sha1);
+        assert_eq!(uid_algorithm_for_version("5.0.0"), UidAlgorithm::Sha1);
+        assert_eq!(uid_algorithm_for_version(""), UidAlgorithm::Sha1);
+        assert_eq!(uid_algorithm_for_version("unknown"), UidAlgorithm::Sha1);
+        assert_eq!(
+            uid_algorithm_for_version("6.0.0-beta13.1 [Build: 1790080330]"),
+            UidAlgorithm::Sha256
+        );
+        assert_eq!(uid_algorithm_for_version("6.1.0"), UidAlgorithm::Sha256);
+        assert_eq!(uid_algorithm_for_version("7.0.0"), UidAlgorithm::Sha256);
+    }
+
+    #[test]
+    fn uid_from_public_key_computes_sha1_and_sha256_base64() {
+        let identity = generate_identity(0);
+        let pub_key = identity.public_key_base64();
+
+        let sha1_uid = identity.uid(UidAlgorithm::Sha1);
+        let sha256_uid = identity.uid(UidAlgorithm::Sha256);
+
+        assert_eq!(sha1_uid, get_uid_from_public_key(pub_key));
+        assert_eq!(sha1_uid, uid_from_public_key(pub_key, UidAlgorithm::Sha1));
+        assert_eq!(
+            sha256_uid,
+            uid_from_public_key(pub_key, UidAlgorithm::Sha256)
+        );
+        assert_ne!(sha1_uid, sha256_uid);
+
+        let sha1_bytes = base64_decode(&sha1_uid).expect("valid sha1 uid base64");
+        let sha256_bytes = base64_decode(&sha256_uid).expect("valid sha256 uid base64");
+        assert_eq!(sha1_bytes.len(), 20);
+        assert_eq!(sha256_bytes.len(), 32);
+
+        // Both TS3 (20B) and TS6 (32B) UIDs produce valid avatar file names.
+        assert!(crate::api::avatar_file_name(&sha1_uid).is_ok());
+        assert!(crate::api::avatar_file_name(&sha256_uid).is_ok());
+    }
 }

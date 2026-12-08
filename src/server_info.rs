@@ -2,8 +2,123 @@
 
 use std::collections::HashMap;
 
-use crate::view::parse_icon_id;
+use crate::crypto::{UidAlgorithm, uid_algorithm_for_version};
+use crate::helpers::{parse_major_version, parse_u64};
 use crate::types::ServerInfo;
+use crate::view::parse_icon_id;
+
+/// Server generation inferred from `virtualserver_version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ServerFamily {
+    Ts3,
+    Ts6,
+    #[default]
+    Unknown,
+}
+
+/// Infer the server generation from `virtualserver_version`.
+/// Major version 3 is TS3, 6 and later is TS6, anything else is Unknown.
+pub fn server_family_for_version(version: &str) -> ServerFamily {
+    match parse_major_version(version) {
+        Some(3) => ServerFamily::Ts3,
+        Some(major) if major >= 6 => ServerFamily::Ts6,
+        _ => ServerFamily::Unknown,
+    }
+}
+
+/// Structured server capabilities reported in `initserver` — mirrors `teamspeak-js/src/client/capabilities.ts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerCapabilities {
+    pub version: String,
+    pub major: u32,
+    pub family: ServerFamily,
+    pub uid_algorithm: UidAlgorithm,
+    pub extensions: Vec<String>,
+    pub welcome_message: String,
+    pub server_id: u64,
+    pub server_uid: String,
+    pub host_message: String,
+    pub host_message_mode: i32,
+}
+
+impl Default for ServerCapabilities {
+    fn default() -> Self {
+        unknown_server_capabilities()
+    }
+}
+
+impl ServerCapabilities {
+    /// Check whether the server advertised the exact capability extension `name`.
+    pub fn has_extension(&self, name: &str) -> bool {
+        self.extensions.iter().any(|ext| ext == name)
+    }
+
+    /// Check whether the server advertised `STREAM_P2P`.
+    pub fn supports_stream_p2p(&self) -> bool {
+        self.has_extension(STREAM_P2P_EXTENSION)
+    }
+}
+
+/// Parse [`ServerCapabilities`] from `initserver` parameters.
+pub fn parse_server_capabilities(params: &HashMap<String, String>) -> ServerCapabilities {
+    let version = params
+        .get("virtualserver_version")
+        .cloned()
+        .unwrap_or_default();
+    let major = parse_major_version(&version).unwrap_or(0);
+    let family = server_family_for_version(&version);
+    let uid_algorithm = uid_algorithm_for_version(&version);
+    let extensions = parse_capability_extensions(
+        params
+            .get("virtualserver_capability_extensions")
+            .map(String::as_str),
+    );
+    let welcome_message = params
+        .get("virtualserver_welcomemessage")
+        .cloned()
+        .unwrap_or_default();
+    let server_id = params
+        .get("virtualserver_id")
+        .map(|v| parse_u64(v))
+        .unwrap_or(0);
+    let server_uid = params
+        .get("virtualserver_unique_identifier")
+        .cloned()
+        .unwrap_or_default();
+    let host_message = params
+        .get("virtualserver_hostmessage")
+        .cloned()
+        .unwrap_or_default();
+    let host_message_mode = params
+        .get("virtualserver_hostmessage_mode")
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+
+    ServerCapabilities {
+        version,
+        major,
+        family,
+        uid_algorithm,
+        extensions,
+        welcome_message,
+        server_id,
+        server_uid,
+        host_message,
+        host_message_mode,
+    }
+}
+
+/// Parse [`ServerCapabilities`] from a `virtualserver_version` string alone.
+pub fn parse_server_capabilities_from_version(version: &str) -> ServerCapabilities {
+    let mut params = HashMap::new();
+    params.insert("virtualserver_version".to_string(), version.to_string());
+    parse_server_capabilities(&params)
+}
+
+/// Capabilities before connecting: `ServerFamily::Unknown` with TS3's `UidAlgorithm::Sha1` default.
+pub fn unknown_server_capabilities() -> ServerCapabilities {
+    parse_server_capabilities(&HashMap::new())
+}
 
 const SERVER_PROPERTY_PREFIX: &str = "virtualserver_";
 
@@ -262,5 +377,56 @@ mod tests {
         let legacy = build_server_info(&params(&[("virtualserver_version", "3.13.8")]));
         assert!(legacy.capability_extensions().is_empty());
         assert!(!legacy.supports_stream_p2p());
+    }
+
+    #[test]
+    fn parse_server_capabilities_identifies_ts3_ts6_and_unknown_fields() {
+        let ts3 = parse_server_capabilities(&params(&[
+            ("virtualserver_version", "3.13.8 [Build: 1779874471]"),
+            ("virtualserver_welcomemessage", "Welcome!"),
+            ("virtualserver_id", "1"),
+            ("virtualserver_unique_identifier", "ts3srv="),
+            ("virtualserver_hostmessage", "Notice"),
+            ("virtualserver_hostmessage_mode", "2"),
+        ]));
+        assert_eq!(ts3.family, ServerFamily::Ts3);
+        assert_eq!(ts3.major, 3);
+        assert_eq!(ts3.uid_algorithm, UidAlgorithm::Sha1);
+        assert!(ts3.extensions.is_empty());
+        assert_eq!(ts3.welcome_message, "Welcome!");
+        assert_eq!(ts3.server_id, 1);
+        assert_eq!(ts3.server_uid, "ts3srv=");
+        assert_eq!(ts3.host_message, "Notice");
+        assert_eq!(ts3.host_message_mode, 2);
+
+        let ts6 = parse_server_capabilities(&params(&[
+            ("virtualserver_version", "6.0.0-beta13.1 [Build: 1790080330]"),
+            (
+                "virtualserver_capability_extensions",
+                "FILETIME, STREAM_P2P, FILETIME, s3",
+            ),
+            ("virtualserver_hostmessage_mode", "9"),
+        ]));
+        assert_eq!(ts6.family, ServerFamily::Ts6);
+        assert_eq!(ts6.major, 6);
+        assert_eq!(ts6.uid_algorithm, UidAlgorithm::Sha256);
+        assert_eq!(ts6.extensions, vec!["FILETIME", "STREAM_P2P", "s3"]);
+        assert!(ts6.supports_stream_p2p());
+        assert!(ts6.has_extension("s3"));
+        assert_eq!(ts6.host_message_mode, 9);
+
+        for ver in ["", "unknown", "beta", "4.0.0", "5.0.0"] {
+            let caps = parse_server_capabilities_from_version(ver);
+            assert_eq!(caps.family, ServerFamily::Unknown);
+            assert_eq!(caps.uid_algorithm, UidAlgorithm::Sha1);
+        }
+
+        let unknown = unknown_server_capabilities();
+        assert_eq!(unknown.family, ServerFamily::Unknown);
+        assert_eq!(unknown.major, 0);
+        assert_eq!(unknown.uid_algorithm, UidAlgorithm::Sha1);
+        assert_eq!(unknown.server_id, 0);
+        assert_eq!(unknown.host_message_mode, 0);
+        assert!(unknown.extensions.is_empty());
     }
 }

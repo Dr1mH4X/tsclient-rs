@@ -56,7 +56,8 @@ pub mod stream;
 
 pub use client::{Client, ClientStatus};
 pub use transport::{
-    PacketLoss, RoundTrip, TrafficClass, TrafficCounters, TrafficFigures, TrafficSnapshot,
+    MAX_DATAGRAM_SIZE, MAX_QUEUED_BYTES, MAX_REASSEMBLED_SIZE, MAX_VOICE_FRAME_SIZE, PacketLoss,
+    RoundTrip, TrafficClass, TrafficCounters, TrafficFigures, TrafficSnapshot,
 };
 pub use types::ClientState;
 
@@ -86,12 +87,19 @@ pub use view::{apply_client_changes, apply_client_changes as applyClientChanges}
 pub use errors::Error;
 
 pub use errors::{
-    AlreadyConnectedError, CommandTimeoutError, CryptoInitError, EAXTagMismatchError, ErrorCode,
-    FakeSignatureMismatchError, FileTransferError, FileTransferTimeoutError, InvalidIdentityError,
-    NotConnectedError, RemovedError, ServerError, TeamspeakError,
+    AlreadyConnectedError, CommandTimeoutError, ConnectionStalledError, ConnectionTimeoutError,
+    CryptoInitError, EAXTagMismatchError, ErrorCode, FakeSignatureMismatchError, FileTransferError,
+    FileTransferTimeoutError, HandshakeError, InvalidAddressError, InvalidIdentityError,
+    NotConnectedError, PuzzleTooHardError, RemovedError, ServerError, TeamspeakError,
 };
 
-pub use server_info::{STREAM_P2P_EXTENSION, parse_capability_extensions};
+pub use server_info::{
+    STREAM_P2P_EXTENSION, ServerCapabilities, ServerFamily, parse_capability_extensions,
+    parse_server_capabilities, parse_server_capabilities as parseServerCapabilities,
+    parse_server_capabilities_from_version, server_family_for_version,
+    server_family_for_version as serverFamilyForVersion, unknown_server_capabilities,
+    unknown_server_capabilities as unknownServerCapabilities,
+};
 
 // ---- High-level API helpers ----------------------------------------------------
 
@@ -117,6 +125,7 @@ pub use api::{
 };
 
 pub use command::escape;
+pub use helpers::{hash_password, hash_password as hashPassword};
 
 // ---- File transfer -------------------------------------------------------------
 
@@ -128,6 +137,8 @@ pub use transfer::{
 // ---- Crypto (identity management) ---------------------------------------------
 
 pub use crypto::{
-    Identity, generate_identity as generateIdentity,
+    Identity, MAX_RSA_CHALLENGE_LEVEL, UidAlgorithm, generate_identity as generateIdentity,
     get_uid_from_public_key as getUidFromPublicKey, identity_from_string as identityFromString,
+    uid_algorithm_for_version, uid_algorithm_for_version as uidAlgorithmForVersion,
+    uid_from_public_key, uid_from_public_key as uidFromPublicKey,
 };

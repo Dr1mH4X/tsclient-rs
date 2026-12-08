@@ -5,8 +5,11 @@
 | Method                                     | Description                              |
 | ------------------------------------------ | ---------------------------------------- |
 | `Client::new(identity, addr, name, opts?)` | Create a new client                      |
-| `client.connect()`                         | Initiate connection to the server        |
-| `client.wait_connected(signal?)`           | Block until the handshake completes      |
+| `client.connect()`                         | Validate address, establish UDP transport, and await handshake (`initserver`) completion |
+| `client.wait_connected(signal?)`           | Return immediately if connected, or block until the handshake completes or fails |
+| `client.session()`                         | Monotonic count of completed connection sessions (`u64`, matches `VoiceData.session`) |
+| `client.server_capabilities()`             | Structured `ServerCapabilities` learned from `initserver` (`family`, `uid_algorithm`, `extensions`, etc.) |
+| `client.uid()`                             | This client's `client_unique_identifier` using the connected server's UID hash (SHA-1 on TS3, SHA-256 on TS6) |
 | `client.wait_view_ready(signal?)`          | Block until `channellistfinished` completes the view (`ViewStatus::Live`) |
 | `client.view_status()`                     | Get view lifecycle state (`ViewStatus::{Empty, Loading, Live, Stale}`) |
 | `client.view_revision()`                   | Get monotonic view revision (`u64`, never resets across reconnects) |
@@ -56,7 +59,7 @@
 | `client.on_channel_unsubscribed(handler)` | Fires on `notifychannelunsubscribed` (`Event::ChannelUnsubscribed`); the channel's clients (except self) are dropped first |
 | `client.on_kicked(handler)`               | Fires on self channel kick (`reason_id=4`), server kick (`reason_id=5`), or server ban (`reason_id=6`) (`Event::Kicked(KickedEvent)`) |
 | `client.on_poked(handler)`                | Fires when poked by a client       |
-| `client.on_voice_data(handler)`           | Fires serially with `Event::VoiceData(VoiceData)` (incl. `seq`, `whisper`, `received_at`, and 0-byte end-of-speech tail frames) |
+| `client.on_voice_data(handler)`           | Fires serially with `Event::VoiceData(VoiceData)` (incl. `session`, `seq`, `whisper`, `received_at`, and 0-byte end-of-speech tail frames) |
 | `client.on_plugin_command(handler)`       | Fires on a plugin command (`send_plugin_command`) |
 | `client.on_raw_notification(handler)`     | Fires on unmodeled `notify*` messages (`Event::RawNotification`) |
 
@@ -125,11 +128,11 @@ When the server ends an established session with error 3329 (banned), the
 
 | Function                                               | Description                                |
 | ------------------------------------------------------ | ------------------------------------------ |
-| `sendTextMessage(client, targetMode, targetId, msg)`   | Send a text message                        |
-| `clientMove(client, clid, channelId, password?)`       | Move a client to a channel                 |
+| `sendTextMessage(client, targetMode, targetId, msg)`   | Send a text message and await server acknowledgement |
+| `clientMove(client, clid, channelId, password?)`       | Move a client to a channel (non-empty `password` is hashed via `hash_password`) |
 | `poke(client, clid, message)`                          | Poke a client                              |
 | `sendPluginCommand(client, name, data, target, targetId?)` / `send_plugin_command(...)` | Send a plugin command to channel (0), server (1), or a client (2) |
-| `client.send_voice(data, codec)`                       | Send Opus voice data                       |
+| `client.send_voice(data, codec)`                       | Send Opus voice data (`Result<(), Error>`; enforces connected state and `MAX_VOICE_FRAME_SIZE` = 484 bytes) |
 | `listChannels(client)`                                 | List all channels                          |
 | `getChannelInfo(client, channelId)` / `client.get_channel_info(channel_id)` | Get detailed channel configuration and description |
 | `getChannelDescription(client, channelId)` / `client.get_channel_description(channel_id)` | Fetch a channel's description via `channelgetdescription` |
@@ -153,8 +156,8 @@ When the server ends an established session with error 3329 (banned), the
 
 | Function                                  | Description                       |
 | ----------------------------------------- | --------------------------------- |
-| `client.file_transfer_init_upload(...)`   | Initialize a file upload; sends `proto=0` |
-| `client.file_transfer_init_download(...)` | Initialize a file download; sends `proto=0` |
+| `client.file_transfer_init_upload(...)`   | Initialize a file upload; sends `proto=0` and hashes non-empty channel password via `hash_password` |
+| `client.file_transfer_init_download(...)` | Initialize a file download; sends `proto=0` and hashes non-empty channel password via `hash_password` |
 | `fileTransferDeleteFile(client, ...)`     | Delete one or more files; each path is a separate `name=` row (`name=/a|name=/b`) |
 | `uploadFileData(host, info, reader)`      | Transfer file data to the server  |
 | `downloadFileData(host, info, writer)`    | Receive file data from the server |
@@ -203,6 +206,12 @@ When the server ends an established session with error 3329 (banned), the
 文件传输协商中的 `notifystatusfiletransfer` 拒绝结果以 `Error::ServerError` 返回，保留数字错误码与服务器文案，调用方可通过 `ErrorCode`（包含 `FileNotFound` / `2051`、`FileInvalidPath` / `2054`、`PermissionsClientInsufficient` / `2568`、`Permissions` / `2572` 等）区分文件不存在、频道密码错误和权限不足。
 
 命令错误保留服务端 `extra_msg`。只有错误 524 携带明确等待时间时才在原调用时限内重试，最多三次；节流等待计入调用超时。
+
+## 传输层安全边界、结构化错误与 TS6 UID
+
+- **纯 Safe Rust 传输边界**：传输层不包含任何 `unsafe` 代码，并按 `teamspeak-js` 对齐强制校验 `MAX_DATAGRAM_SIZE`（4096 B）、`MAX_QUEUED_BYTES`（1 MiB，保留缺口队头包以允许排水）、`MAX_REASSEMBLED_SIZE`（1 MiB）、`MAX_VOICE_FRAME_SIZE`（484 B）以及 `MAX_RSA_CHALLENGE_LEVEL`（4,000,000）。非法包类型（`9..=15`）、未加密命令包（`Command` / `CommandLow`）及握手完成前的非白名单命令（仅放行 `clientinitiv`、`initivexpand2`、`error`）均直接丢弃；命令序列空洞持续超过 5 秒时主动断开并报告 `Error::ConnectionStalled`。
+- **结构化连接错误**：`client.connect()` 与 `client.wait_connected()` 直接传播握手与连接失败原因，包含 `Error::InvalidAddress(InvalidAddressError)`、`Error::Handshake(HandshakeError)`、`Error::PuzzleTooHard(PuzzleTooHardError)`、`Error::ConnectionTimeout`、`Error::ConnectionStalled`、`Error::VoiceFrameTooLarge { size, max_size }` 及 `Error::ServerError`。连接重置时 `CommandTracker` 保持 `return_code` 单调递增，并以真实断连错误立即唤醒所有在途命令。
+- **ServerCapabilities 与 TS6 UID**：`initserver` 解析结构化 `ServerCapabilities`（`ServerFamily::{Ts3, Ts6, Unknown}`、`UidAlgorithm::{Sha1, Sha256}`、`extensions` 等），握手后不自动发送 `clientupdate` 覆盖客户端静音状态。`client.uid()`、`Identity::uid(algorithm)` 与 `uid_from_public_key(public_key, algorithm)`（兼容别名 `uidFromPublicKey`、`uidAlgorithmForVersion`、`parseServerCapabilities`、`hashPassword`）支持 TS3（SHA-1）与 TS6（SHA-256）公钥 UID 计算；`get_uid_from_public_key` 保持 SHA-1 默认兼容。
 
 ## 传输层流量统计与连接信息上报
 

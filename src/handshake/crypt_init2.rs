@@ -3,6 +3,7 @@
 use crate::Error;
 use crate::crypto::primitives::{get_shared_secret2, verify_sign};
 use crate::crypto::{Crypt, import_public_key};
+use crate::errors::HandshakeError;
 
 use super::license::parse_licenses;
 
@@ -16,28 +17,44 @@ pub fn crypto_init2(
     private_key: &[u8],
 ) -> Result<(), Error> {
     if crypt.alpha_tmp.is_empty() {
-        return Err(Error::Teamspeak("alpha is not initialized".into()));
+        return Err(Error::Handshake(HandshakeError::new(
+            "initivexpand2 arrived before clientinitiv was sent",
+        )));
     }
 
-    let license_bytes =
-        base64_decode(license).ok_or_else(|| Error::Teamspeak("invalid license base64".into()))?;
-    let omega_bytes =
-        base64_decode(omega).ok_or_else(|| Error::Teamspeak("invalid omega base64".into()))?;
-    let proof_bytes =
-        base64_decode(proof).ok_or_else(|| Error::Teamspeak("invalid proof base64".into()))?;
-    let beta_bytes =
-        base64_decode(beta).ok_or_else(|| Error::Teamspeak("invalid beta base64".into()))?;
+    let license_bytes = base64_decode(license)
+        .ok_or_else(|| Error::Handshake(HandshakeError::new("invalid license base64")))?;
+    let omega_bytes = base64_decode(omega)
+        .ok_or_else(|| Error::Handshake(HandshakeError::new("invalid omega base64")))?;
+    let proof_bytes = base64_decode(proof)
+        .ok_or_else(|| Error::Handshake(HandshakeError::new("invalid proof base64")))?;
+    let beta_bytes = base64_decode(beta)
+        .ok_or_else(|| Error::Handshake(HandshakeError::new("invalid beta base64")))?;
 
-    let server_pub_key = import_public_key(&omega_bytes)?;
+    let server_pub_key = import_public_key(&omega_bytes).map_err(|e| {
+        Error::Handshake(HandshakeError::new(format!(
+            "the server's public key is invalid: {e}"
+        )))
+    })?;
 
     if !verify_sign(&server_pub_key, &license_bytes, &proof_bytes) {
-        return Err(Error::Teamspeak("init proof is not valid".into()));
+        return Err(Error::Handshake(HandshakeError::new(
+            "the server's license proof is not valid",
+        )));
     }
 
-    let licenses = parse_licenses(&license_bytes)?;
+    let licenses = parse_licenses(&license_bytes).map_err(|e| {
+        Error::Handshake(HandshakeError::new(format!(
+            "the server's license is invalid: {e}"
+        )))
+    })?;
     let key = licenses.derive_key();
 
-    let shared_secret = get_shared_secret2(&key, private_key)?;
+    let shared_secret = get_shared_secret2(&key, private_key).map_err(|e| {
+        Error::Handshake(HandshakeError::new(format!(
+            "the server's license is invalid: {e}"
+        )))
+    })?;
 
     let alpha_tmp = crypt.alpha_tmp.clone();
     crypt.set_shared_secret(&alpha_tmp, &beta_bytes, &shared_secret)?;
