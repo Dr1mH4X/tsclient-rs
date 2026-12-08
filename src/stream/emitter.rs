@@ -3,21 +3,21 @@ use std::sync::Mutex;
 
 use tokio::sync::mpsc;
 
-/// 每个事件桶在未接入任何订阅者期间最多保留的事件条数（与参考实现 `MAX_KEPT = 256` 对齐）。
+/// Maximum events kept per bucket while no subscriber is attached (aligned with the reference `MAX_KEPT = 256`).
 pub(crate) const MAX_KEPT: usize = 256;
 
-/// 类型化事件订阅接收端。
+/// Typed event subscription receiver.
 pub struct StreamSubscription<E> {
     rx: mpsc::UnboundedReceiver<E>,
 }
 
 impl<E> StreamSubscription<E> {
-    /// 异步等待下一条事件；发布端释放后返回 `None`。
+    /// Await the next event asynchronously; returns `None` once the publisher is dropped.
     pub async fn recv(&mut self) -> Option<E> {
         self.rx.recv().await
     }
 
-    /// 非阻塞尝试读取下一条事件。
+    /// Try to read the next event without blocking.
     pub fn try_recv(&mut self) -> Result<E, mpsc::error::TryRecvError> {
         self.rx.try_recv()
     }
@@ -29,7 +29,7 @@ struct EventHubInner<E> {
     subscribers: Vec<mpsc::UnboundedSender<E>>,
 }
 
-/// 支持首订阅者重放（按事件分类各保留最多 [`MAX_KEPT`] 条）的多播事件分发器。
+/// Multicast event dispatcher that replays to the first subscriber (up to [`MAX_KEPT`] per event class).
 pub(crate) struct EventHub<E> {
     inner: Mutex<EventHubInner<E>>,
     bucket_of: fn(&E) -> Option<usize>,
@@ -47,7 +47,7 @@ impl<E: Clone> EventHub<E> {
         }
     }
 
-    /// 发送一条事件；若因无人订阅且缓存溢出而丢弃最旧条目，返回被溢出的桶编号。
+    /// Send one event; returns the index of the bucket that dropped its oldest entry because nobody was subscribed and the buffer was full.
     pub(crate) fn emit(&self, event: E) -> Option<usize> {
         let mut inner = self.inner.lock().unwrap();
         inner.subscribers.retain(|tx| !tx.is_closed());
@@ -69,7 +69,7 @@ impl<E: Clone> EventHub<E> {
         None
     }
 
-    /// 订阅事件流；若这是当前第一个活跃订阅者，将按入队顺序重放已缓存在桶中的历史事件。
+    /// Subscribe to the event stream; if this is the first active subscriber, replay the buffered history in enqueue order.
     pub(crate) fn subscribe(&self) -> StreamSubscription<E> {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut inner = self.inner.lock().unwrap();

@@ -284,7 +284,7 @@ impl ClientInner {
                     self.dispatch_event(Event::OwnPermissionsChanged);
                 }
 
-                // 写锁仅覆盖 ViewStore 状态变更，在进入事件派发队列前立即释放，防止回调同步读视图死锁。
+                // The write lock covers only the ViewStore state change and is released before the event queue, so a callback can read the view without deadlocking.
                 let result = {
                     let mut view = self.view.write().unwrap();
                     handle_notification(&cmd.name, &cmd.params, self.clid, &mut view)

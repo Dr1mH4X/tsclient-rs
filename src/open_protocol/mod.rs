@@ -1,8 +1,8 @@
-//! OpenProtocol (`v1`) 支持模块（需启用 `open-protocol` feature）。
+//! OpenProtocol (`v1`) support module (requires the `open-protocol` feature).
 //!
-//! 提供两层接口：
-//! - 无 IO 核心层（[`OpenProtocolEngine`]、编解码与限流器），适合嵌入单线程 Actor；
-//! - 异步托管层（[`OpenProtocolHandle`]），一行挂载到 `Client` 自动处理收发、防刷限流与跨频道发现。
+//! Two layers:
+//! - An IO-free core ([`OpenProtocolEngine`], codec, and limiter) that fits a single-threaded actor;
+//! - An async managed layer ([`OpenProtocolHandle`]) that mounts on a `Client` in one line and handles send/receive, flood control, and cross-channel discovery.
 
 mod codec;
 mod engine;

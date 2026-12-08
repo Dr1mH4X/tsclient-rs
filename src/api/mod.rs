@@ -31,12 +31,12 @@ pub use channels::{
     unsubscribe_all_channels, unsubscribe_channel, verify_channel_password,
 };
 pub use client_db::{
-    ClientDatabaseEditOptions, ClientDatabaseEntry, ClientDatabasePageOptions,
-    ClientDatabasePager, CustomProperty, CustomPropertyMatch, DEFAULT_CLIENT_DB_PAGE_SIZE,
-    PagingOptions, delete_client_database, delete_custom_property, edit_client_database,
-    find_client_database, find_client_database_by_uid, find_custom_property,
-    get_client_database_info, get_custom_properties, iterate_client_database,
-    list_all_client_database, list_client_database, list_custom_properties, set_custom_property,
+    ClientDatabaseEditOptions, ClientDatabaseEntry, ClientDatabasePageOptions, ClientDatabasePager,
+    CustomProperty, CustomPropertyMatch, DEFAULT_CLIENT_DB_PAGE_SIZE, PagingOptions,
+    delete_client_database, delete_custom_property, edit_client_database, find_client_database,
+    find_client_database_by_uid, find_custom_property, get_client_database_info,
+    get_custom_properties, iterate_client_database, list_all_client_database, list_client_database,
+    list_custom_properties, set_custom_property,
 };
 pub use clients::{
     client_kick, client_move, client_update, close_private_chat, edit_client, find_clients,

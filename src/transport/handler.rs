@@ -244,11 +244,11 @@ impl HandlerCore {
     }
 }
 
-/// 出站分包计划：`(offset, len, 是否带 Fragmented 标志)`。
+/// Outbound fragmentation plan: `(offset, len, carries the Fragmented flag)`.
 ///
-/// 语音不分片（实时媒体，单帧必然装得下）。其余类型一律切到
-/// `MAX_OUT_PACKET_SIZE` 以内：超长数据报服务端会直接丢弃，被丢的命令包
-/// 拿不到 ack，60 秒后就会把整条连接按 ack 超时掐掉。
+/// Voice is never fragmented (real-time media; one frame always fits). Every other type is split to
+/// `MAX_OUT_PACKET_SIZE`: the server drops oversized datagrams, and a dropped command packet
+/// never gets its ack, so the whole connection times out after 60 seconds.
 fn plan_fragments(
     p_type: PacketType,
     data_len: usize,
@@ -944,7 +944,8 @@ fn handle_raw_packet(
         return;
     }
     if raw.len() > MAX_DATAGRAM_SIZE {
-        c.logger.debug("dropped an oversized datagram", &[&raw.len()]);
+        c.logger
+            .debug("dropped an oversized datagram", &[&raw.len()]);
         return;
     }
 
@@ -1122,7 +1123,10 @@ fn handle_command_window_and_ack(
         } else {
             &c.recv_window_command_low
         };
-        (win.is_in_window(p.id as u32), win.is_old_packet(p.id as u32))
+        (
+            win.is_in_window(p.id as u32),
+            win.is_old_packet(p.id as u32),
+        )
     };
 
     if !in_window {
@@ -1227,7 +1231,8 @@ fn handle_packet_queue(
         }
 
         let Some(mut assembled) = reassembled else {
-            c.logger.debug("dropped a command over the reassembly limit", &[&current]);
+            c.logger
+                .debug("dropped a command over the reassembly limit", &[&current]);
             continue;
         };
         if !try_decompress(&c.logger, &mut assembled) {
@@ -1394,7 +1399,8 @@ fn check_resends_sync(c: &mut HandlerCore, now: Instant, on_close: &Arc<Mutex<Op
     if has_stalled_hole(&c.command_queue, c.next_command_id, now)
         || has_stalled_hole(&c.command_low_queue, c.next_command_low_id, now)
     {
-        c.logger.warn("a command from the server never arrived", &[]);
+        c.logger
+            .warn("a command from the server never arrived", &[]);
         trigger_close(c, on_close, Some(Error::ConnectionStalled));
         return;
     }
@@ -1989,8 +1995,10 @@ mod tests {
             let p_id = u16::from_be_bytes([header[0], header[1]]);
             let p_type = header[4] & 0x0f;
 
-            let (dummy_key, dummy_nonce) =
-                core.crypt.get_key_nonce(false, p_id, 0, p_type, true).unwrap();
+            let (dummy_key, dummy_nonce) = core
+                .crypt
+                .get_key_nonce(false, p_id, 0, p_type, true)
+                .unwrap();
             let decrypted = crate::crypto::EAX::new(&dummy_key)
                 .unwrap()
                 .decrypt(&dummy_nonce, header, ciphertext, tag)
@@ -1998,8 +2006,10 @@ mod tests {
             assert_eq!(decrypted, payload);
 
             // Session key must fail to decrypt the resent clientek.
-            let (sess_key, sess_nonce) =
-                core.crypt.get_key_nonce(false, p_id, 0, p_type, false).unwrap();
+            let (sess_key, sess_nonce) = core
+                .crypt
+                .get_key_nonce(false, p_id, 0, p_type, false)
+                .unwrap();
             assert!(
                 crate::crypto::EAX::new(&sess_key)
                     .unwrap()
@@ -2389,15 +2399,22 @@ mod tests {
         );
 
         // Oversized group whisper or invalid codec is rejected without consuming id 2.
-        let max_group_frame = MAX_DATAGRAM_SIZE - (TAG_SIZE + HEADER_SIZE + GROUP_WHISPER_HEADER_SIZE);
+        let max_group_frame =
+            MAX_DATAGRAM_SIZE - (TAG_SIZE + HEADER_SIZE + GROUP_WHISPER_HEADER_SIZE);
         assert!(matches!(
             handler.send_group_whisper_packet(&vec![0u8; max_group_frame + 1], 3, 0, 0, 5),
             Err(Error::VoiceFrameTooLarge { .. })
         ));
-        assert!(handler.send_group_whisper_packet(&[1], 3, 0, 0, 256).is_err());
+        assert!(
+            handler
+                .send_group_whisper_packet(&[1], 3, 0, 0, 256)
+                .is_err()
+        );
         assert!(rx.try_recv().is_err());
 
-        handler.send_group_whisper_packet(&[0xcc], 3, 0, 0, 5).unwrap();
+        handler
+            .send_group_whisper_packet(&[0xcc], 3, 0, 0, 5)
+            .unwrap();
         let next = rx.try_recv().unwrap();
         assert_eq!(
             u16::from_be_bytes([

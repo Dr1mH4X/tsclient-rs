@@ -69,7 +69,7 @@ fn has_group_answer(rows: &[HashMap<String, String>], id_key: &str) -> bool {
 
 // ---- Server groups ----------------------------------------------------------
 
-/// 列出服务器上全部服务器组（`servergrouplist`）；空结果（1281）返回空列表。
+/// List every server group (`servergrouplist`); an empty result (1281) returns an empty list.
 pub async fn list_server_groups(client: &Client) -> Result<Vec<ServerGroup>, Error> {
     let data = match client
         .exec_command_with_response("servergrouplist", QUERY_TIMEOUT_MS)
@@ -89,7 +89,7 @@ pub(crate) fn build_create_server_group_command(name: &str, group_type: GroupTyp
     build_command_ordered("servergroupadd", &[("name", name), ("type", t.as_str())])
 }
 
-/// 创建服务器组并返回新组 `sgid`（`servergroupadd`）；兼容语音协议全量列表回包与空回包查询兜底。
+/// Create a server group and return its `sgid` (`servergroupadd`); handles both the full-list reply and the empty-reply fallback query.
 pub async fn create_server_group(
     client: &Client,
     name: &str,
@@ -124,27 +124,22 @@ pub(crate) fn build_delete_server_group_command(group_id: u64, force: bool) -> S
     )
 }
 
-/// 删除服务器组（`servergroupdel`）。
-pub async fn delete_server_group(
-    client: &Client,
-    group_id: u64,
-    force: bool,
-) -> Result<(), Error> {
+/// Delete a server group (`servergroupdel`).
+pub async fn delete_server_group(client: &Client, group_id: u64, force: bool) -> Result<(), Error> {
     let cmd = build_delete_server_group_command(group_id, force);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
 pub(crate) fn build_rename_server_group_command(group_id: u64, name: &str) -> String {
     let sgid = group_id.to_string();
-    build_command_ordered("servergrouprename", &[("sgid", sgid.as_str()), ("name", name)])
+    build_command_ordered(
+        "servergrouprename",
+        &[("sgid", sgid.as_str()), ("name", name)],
+    )
 }
 
-/// 重命名服务器组（`servergrouprename`）。
-pub async fn rename_server_group(
-    client: &Client,
-    group_id: u64,
-    name: &str,
-) -> Result<(), Error> {
+/// Rename a server group (`servergrouprename`).
+pub async fn rename_server_group(client: &Client, group_id: u64, name: &str) -> Result<(), Error> {
     let cmd = build_rename_server_group_command(group_id, name);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
@@ -169,7 +164,7 @@ pub(crate) fn build_copy_server_group_command(
     )
 }
 
-/// 复制服务器组权限到目标组（`target_group_id != 0` 覆盖现有组并返回目标 id；`0` 创建新组并返回新 id）。
+/// Copy server group permissions to a target group (`target_group_id != 0` overwrites it and returns its id; `0` creates a new group and returns the new id).
 pub async fn copy_server_group(
     client: &Client,
     source_group_id: u64,
@@ -210,7 +205,7 @@ pub(crate) fn build_server_group_member_command(
     build_command_ordered(cmd, &[("sgid", sgid.as_str()), ("cldbid", cldbid.as_str())])
 }
 
-/// 将单个客户端加入服务器组（`servergroupaddclient`）。
+/// Add one client to a server group (`servergroupaddclient`).
 pub async fn add_client_to_server_group(
     client: &Client,
     group_id: u64,
@@ -241,7 +236,7 @@ pub(crate) fn build_server_group_members_batch_command(
     build_command_rows(cmd, &common, &rows)
 }
 
-/// 批量将多个客户端加入服务器组（`servergroupaddclient`）；空列表不发包直接返回 `Ok(())`。
+/// Add several clients to a server group (`servergroupaddclient`); an empty list returns `Ok(())` without sending.
 pub async fn add_clients_to_server_group(
     client: &Client,
     group_id: u64,
@@ -259,7 +254,7 @@ pub async fn add_clients_to_server_group(
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
-/// 将单个客户端移出服务器组（`servergroupdelclient`）。
+/// Remove one client from a server group (`servergroupdelclient`).
 pub async fn remove_client_from_server_group(
     client: &Client,
     group_id: u64,
@@ -269,7 +264,7 @@ pub async fn remove_client_from_server_group(
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
-/// 批量将多个客户端移出服务器组（`servergroupdelclient`）；空列表不发包直接返回 `Ok(())`。
+/// Remove several clients from a server group (`servergroupdelclient`); an empty list returns `Ok(())` without sending.
 pub async fn remove_clients_from_server_group(
     client: &Client,
     group_id: u64,
@@ -310,7 +305,7 @@ pub(crate) fn parse_server_group_members(
         .collect()
 }
 
-/// 列出服务器组成员（`servergroupclientlist`，可选 `-names`）；空结果（1281）返回空列表。
+/// List server group members (`servergroupclientlist`, optional `-names`); an empty result (1281) returns an empty list.
 pub async fn list_server_group_clients(
     client: &Client,
     group_id: u64,
@@ -339,7 +334,7 @@ pub(crate) fn parse_server_group_refs(rows: &[HashMap<String, String>]) -> Vec<S
         .collect()
 }
 
-/// 查询指定数据库客户端所属的全部服务器组（`servergroupsbyclientid`）；空结果（1281）返回空列表。
+/// List every server group a database client belongs to (`servergroupsbyclientid`); an empty result (1281) returns an empty list.
 pub async fn get_server_groups_by_client(
     client: &Client,
     client_db_id: u64,
@@ -361,7 +356,7 @@ pub async fn get_server_groups_by_client(
 
 // ---- Channel groups ---------------------------------------------------------
 
-/// 列出服务器上全部频道组（`channelgrouplist`）；空结果（1281）返回空列表。
+/// List every channel group (`channelgrouplist`); an empty result (1281) returns an empty list.
 pub async fn list_channel_groups(client: &Client) -> Result<Vec<ChannelGroup>, Error> {
     let data = match client
         .exec_command_with_response("channelgrouplist", QUERY_TIMEOUT_MS)
@@ -381,7 +376,7 @@ pub(crate) fn build_create_channel_group_command(name: &str, group_type: GroupTy
     build_command_ordered("channelgroupadd", &[("name", name), ("type", t.as_str())])
 }
 
-/// 创建频道组并返回新组 `cgid`（`channelgroupadd`）；兼容语音协议全量列表回包与空回包查询兜底。
+/// Create a channel group and return its `cgid` (`channelgroupadd`); handles both the full-list reply and the empty-reply fallback query.
 pub async fn create_channel_group(
     client: &Client,
     name: &str,
@@ -416,7 +411,7 @@ pub(crate) fn build_delete_channel_group_command(group_id: u64, force: bool) -> 
     )
 }
 
-/// 删除频道组（`channelgroupdel`）。
+/// Delete a channel group (`channelgroupdel`).
 pub async fn delete_channel_group(
     client: &Client,
     group_id: u64,
@@ -434,12 +429,8 @@ pub(crate) fn build_rename_channel_group_command(group_id: u64, name: &str) -> S
     )
 }
 
-/// 重命名频道组（`channelgrouprename`）。
-pub async fn rename_channel_group(
-    client: &Client,
-    group_id: u64,
-    name: &str,
-) -> Result<(), Error> {
+/// Rename a channel group (`channelgrouprename`).
+pub async fn rename_channel_group(client: &Client, group_id: u64, name: &str) -> Result<(), Error> {
     let cmd = build_rename_channel_group_command(group_id, name);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
@@ -464,7 +455,7 @@ pub(crate) fn build_copy_channel_group_command(
     )
 }
 
-/// 复制频道组权限到目标组（`target_group_id != 0` 覆盖现有组并返回目标 id；`0` 创建新组并返回新 id）。
+/// Copy channel group permissions to a target group (`target_group_id != 0` overwrites it and returns its id; `0` creates a new group and returns the new id).
 pub async fn copy_channel_group(
     client: &Client,
     source_group_id: u64,
@@ -513,7 +504,7 @@ pub(crate) fn build_set_client_channel_group_command(
     )
 }
 
-/// 为客户端在指定频道设置频道组（`setclientchannelgroup`）。
+/// Set a client's channel group in a channel (`setclientchannelgroup`).
 pub async fn set_client_channel_group(
     client: &Client,
     group_id: u64,
@@ -558,7 +549,7 @@ pub(crate) fn parse_channel_group_memberships(
         .collect()
 }
 
-/// 查询频道组成员关系（`channelgroupclientlist`，支持可选 `cid` / `cldbid` / `cgid` 过滤）；空结果（1281）返回空列表。
+/// Query channel group membership (`channelgroupclientlist`, optional `cid` / `cldbid` / `cgid` filters); an empty result (1281) returns an empty list.
 pub async fn list_channel_group_clients(
     client: &Client,
     options: ChannelGroupClientListOptions,
@@ -696,8 +687,14 @@ mod tests {
             row(&[("sgid", "12"), ("name", "bots"), ("type", "1")]),
         ];
         assert_eq!(
-            created_group_id(&full_list, "sgid", "bots", GroupType::Regular, "servergroupadd")
-                .unwrap(),
+            created_group_id(
+                &full_list,
+                "sgid",
+                "bots",
+                GroupType::Regular,
+                "servergroupadd"
+            )
+            .unwrap(),
             12
         );
 
@@ -707,8 +704,14 @@ mod tests {
             row(&[("sgid", "12"), ("name", "bots")]),
         ];
         assert_eq!(
-            created_group_id(&dup_no_type, "sgid", "bots", GroupType::Regular, "servergroupadd")
-                .unwrap(),
+            created_group_id(
+                &dup_no_type,
+                "sgid",
+                "bots",
+                GroupType::Regular,
+                "servergroupadd"
+            )
+            .unwrap(),
             12
         );
 
@@ -719,8 +722,14 @@ mod tests {
             row(&[("sgid", "4"), ("name", "bots"), ("type", "2")]),
         ];
         assert_eq!(
-            created_group_id(&dup_typed, "sgid", "bots", GroupType::Regular, "servergroupadd")
-                .unwrap(),
+            created_group_id(
+                &dup_typed,
+                "sgid",
+                "bots",
+                GroupType::Regular,
+                "servergroupadd"
+            )
+            .unwrap(),
             3
         );
 
@@ -775,8 +784,11 @@ mod tests {
             }]
         );
 
-        let memberships =
-            parse_channel_group_memberships(&[row(&[("cid", "2"), ("cldbid", "7"), ("cgid", "5")])]);
+        let memberships = parse_channel_group_memberships(&[row(&[
+            ("cid", "2"),
+            ("cldbid", "7"),
+            ("cgid", "5"),
+        ])]);
         assert_eq!(
             memberships,
             vec![ChannelGroupMembership {

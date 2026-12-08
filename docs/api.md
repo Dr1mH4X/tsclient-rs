@@ -1,5 +1,7 @@
 # API Reference
 
+[Back to README](../README.md)
+
 ## Client Lifecycle
 
 | Method                                     | Description                              |
@@ -259,144 +261,144 @@ Unified permission identifier `PermissionKey` (`Permission` alias) accepts eithe
 
 ### Directory & Transfer Control Commands
 
-所有频道密码（`cpw`）及跨频道目标密码（`tcpw`）均自动通过 `hash_password` 进行 SHA-1 + Base64 编码，路径自动补齐前导 `/`。
+All channel passwords (`cpw`) and cross-channel target passwords (`tcpw`) go through `hash_password` (SHA-1 + Base64); a missing leading `/` is added to paths.
 
 | Function | Description |
 | --- | --- |
-| `list_files(client, cid, path, &opts)` / `listFiles` / `client.list_files(...)` | `ftgetfilelist`，区分目录（`is_directory: true`）与文件返回 `Vec<FileEntry>`，时间戳自动归一化为毫秒（`modified_at_ms`）；错误 `1281` 返回空列表 |
-| `list_files_recursive(client, cid, path, &opts)` / `listFilesRecursive` / `client.list_files_recursive(...)` | 深度优先递归遍历子目录返回 `Vec<FileTreeEntry>`（默认 `max_depth = 16`，拒绝 `0`） |
-| `get_file_info(client, cid, path, &opts)` / `getFileInfo` / `client.get_file_info(...)` | `ftgetfileinfo` 单文件查询，返回 `FileEntry` |
-| `get_file_infos(client, cid, paths, &opts)` / `getFileInfos` / `client.get_file_infos(...)` | `ftgetfileinfo` 多路径 `|` 批量查询，空切片直接返回空列表 |
-| `create_directory(client, cid, dirname, &opts)` / `createDirectory` / `client.create_directory(...)` | `ftcreatedir` 创建目录 |
-| `rename_file(client, cid, old, new, &opts)` / `renameFile` / `client.rename_file(...)` | `ftrenamefile` 同频道改名或传入 `target_channel_id` + `target_channel_password` 跨频道移动 |
-| `delete_file(client, cid, paths, &opts)` / `deleteFile` / `client.delete_file(...)` | `ftdeletefile` 支持多路径 `|` 批量删除与频道密码（兼容保留 `file_transfer_delete_file` / `fileTransferDeleteFile`） |
-| `stop_file_transfer(client, server_ftfid, &opts)` / `stopFileTransfer` / `client.stop_file_transfer(...)` | `ftstop serverftfid=<id> delete=<0\|1>` 终止服务端传输 |
-| `list_active_transfers(client)` / `listActiveTransfers` / `client.list_active_transfers()` | `ftlist` 列出活跃传输（`ActiveTransfer`，`runtime_ms` 为毫秒）；错误 `1281` 返回空列表 |
+| `list_files(client, cid, path, &opts)` / `listFiles` / `client.list_files(...)` | `ftgetfilelist` returns directories (`is_directory: true`) and files as `Vec<FileEntry>`; timestamps are normalized to milliseconds (`modified_at_ms`); error `1281` returns an empty list |
+| `list_files_recursive(client, cid, path, &opts)` / `listFilesRecursive` / `client.list_files_recursive(...)` | Depth-first recursion over subdirectories returns `Vec<FileTreeEntry>` (default `max_depth = 16`, `0` rejected) |
+| `get_file_info(client, cid, path, &opts)` / `getFileInfo` / `client.get_file_info(...)` | `ftgetfileinfo` single-file query, returns `FileEntry` |
+| `get_file_infos(client, cid, paths, &opts)` / `getFileInfos` / `client.get_file_infos(...)` | `ftgetfileinfo` batch query with `|`-separated paths; an empty slice returns an empty list |
+| `create_directory(client, cid, dirname, &opts)` / `createDirectory` / `client.create_directory(...)` | `ftcreatedir` creates a directory |
+| `rename_file(client, cid, old, new, &opts)` / `renameFile` / `client.rename_file(...)` | `ftrenamefile` renames within the channel, or moves across channels with `target_channel_id` + `target_channel_password` |
+| `delete_file(client, cid, paths, &opts)` / `deleteFile` / `client.delete_file(...)` | `ftdeletefile` deletes multiple `|`-separated paths and takes a channel password (compatibility aliases `file_transfer_delete_file` / `fileTransferDeleteFile`) |
+| `stop_file_transfer(client, server_ftfid, &opts)` / `stopFileTransfer` / `client.stop_file_transfer(...)` | `ftstop serverftfid=<id> delete=<0\\|1>` stops a server-side transfer |
+| `list_active_transfers(client)` / `listActiveTransfers` / `client.list_active_transfers()` | `ftlist` lists active transfers (`ActiveTransfer`, `runtime_ms` in milliseconds); error `1281` returns an empty list |
 
 ### Negotiation, TCP Engine & One-Stop Upload / Download
 
 | Function | Description |
 | --- | --- |
-| `init_file_upload(client, cid, path, size, &opts)` / `initFileUpload` / `client.file_transfer_init_upload_with_options(...)` | 协商上传（支持 `overwrite`、`resume`，始终带 `proto=0`；兼容保留 5 参 `client.file_transfer_init_upload(...)`） |
-| `init_file_download(client, cid, path, &opts)` / `initFileDownload` / `client.file_transfer_init_download_with_options(...)` | 协商下载（支持 `seek_position` 断点续传偏移，始终带 `proto=0`；兼容保留 3 参 `client.file_transfer_init_download(...)`） |
-| `upload_file_data` / `upload_file_data_with_options` / `uploadFileData` | 明文 TCP 发送 `ftkey` 与声明长度字节（严格校验 `size - seek_position`），支持 `FileTransferOptions`（进度回调 `on_progress`、自定义连接器 `connector`、`idle_timeout_ms`、`AbortSignal`） |
-| `download_file_data` / `download_file_data_with_options` / `downloadFileData` | 明文 TCP 发送 `ftkey` 并严格接收 `size - seek_position` 字节，支持 `FileTransferOptions` |
-| `dial_file_transfer` / `dial_file_transfer_with_options` / `dialFileTransfer` | 低层 TCP 建连（不发送 `ftkey`） |
-| `upload_file(client, cid, path, data, &opts)` / `uploadFile` / `client.upload_file(...)` | 一站式内存字节上传：协商 -> 续传跳过 `seek_position` -> 自动回填连接主机（忽略 `""` / `0.0.0.0` / `::`）分块传输 -> `ftgetfileinfo` 核验落盘大小（无浏览权限 2568 放行）-> 拨号失败/取消时 best-effort `ftstop` |
-| `upload_file_stream(client, cid, path, size, reader, &opts)` / `uploadFileStream` | 一站式 `AsyncRead` 流式上传（支持续传跳过偏移与进度回调） |
-| `download_file(client, cid, path, &opts)` / `downloadFile` / `client.download_file(...)` | 一站式内存下载（默认 `max_size = 256 MiB`，超限时拨号前自动 `ftstop` 并报错；支持 `seek_position` 断点续传与主机自动回填） |
-| `download_file_to_writer(client, cid, path, writer, &opts)` / `downloadFileToWriter` | 一站式流式下载至 `AsyncWrite`，不整文件缓存在内存中 |
+| `init_file_upload(client, cid, path, size, &opts)` / `initFileUpload` / `client.file_transfer_init_upload_with_options(...)` | Negotiate an upload (`overwrite`, `resume`, always `proto=0`; the 5-argument `client.file_transfer_init_upload(...)` is kept for compatibility) |
+| `init_file_download(client, cid, path, &opts)` / `initFileDownload` / `client.file_transfer_init_download_with_options(...)` | Negotiate a download (`seek_position` resume offset, always `proto=0`; the 3-argument `client.file_transfer_init_download(...)` is kept for compatibility) |
+| `upload_file_data` / `upload_file_data_with_options` / `uploadFileData` | Sends `ftkey` and the declared byte count over plain TCP (strict `size - seek_position` check); honors `FileTransferOptions` (progress callback `on_progress`, custom `connector`, `idle_timeout_ms`, `AbortSignal`) |
+| `download_file_data` / `download_file_data_with_options` / `downloadFileData` | Sends `ftkey` over plain TCP and receives exactly `size - seek_position` bytes; honors `FileTransferOptions` |
+| `dial_file_transfer` / `dial_file_transfer_with_options` / `dialFileTransfer` | Low-level TCP dial only (no `ftkey`) |
+| `upload_file(client, cid, path, data, &opts)` / `uploadFile` / `client.upload_file(...)` | One-shot in-memory upload: negotiate -> skip `seek_position` for resume -> fill in the connection host (ignoring `""` / `0.0.0.0` / `::`) -> chunked transfer -> verify the stored size with `ftgetfileinfo` (2568 without browse permission passes) -> best-effort `ftstop` on dial failure or cancel |
+| `upload_file_stream(client, cid, path, size, reader, &opts)` / `uploadFileStream` | One-shot streaming upload from `AsyncRead` (resume offset and progress callback supported) |
+| `download_file(client, cid, path, &opts)` / `downloadFile` / `client.download_file(...)` | One-shot in-memory download (default `max_size = 256 MiB`; over the limit it sends `ftstop` before dialing and errors; `seek_position` resume and host fill-in supported) |
+| `download_file_to_writer(client, cid, path, writer, &opts)` / `downloadFileToWriter` | One-shot streaming download to `AsyncWrite` without buffering the whole file |
 
-## 服务器信息与图标
+## Server info and icons
 
-`ServerInfo` 汇集虚拟服务器的常用强类型字段（`name`、`unique_identifier`、`welcome_message`、`icon_id`、`max_clients`、`hostbanner_gfx_url`、`platform`、`version`），并通过 `raw` / `get_raw(key)` 保留其余 `virtualserver_*` 原始属性。
+`ServerInfo` exposes the common strongly typed virtual-server fields (`name`, `unique_identifier`, `welcome_message`, `icon_id`, `max_clients`, `hostbanner_gfx_url`, `platform`, `version`) and keeps the remaining `virtualserver_*` attributes in `raw` / `get_raw(key)`.
 
-- 连接建立时 `initserver` 写入初始快照（此时实测服务端通常不下发 `virtualserver_unique_identifier`，可通过 `get_server_info()` / `getServerInfo()` 补齐），并在 `on_connected` 之前可读；断开连接后重置为 `None`。
-- `notifyserveredited` 总是派发 `Event::ServerEdited(ServerEditedEvent)`（包含操作者与变更键值；TS6 修改欢迎语等场景下 `changes` 可能为空），同时局部合并进缓存；`notifyserverupdated` 与 `serverinfo` 会过滤 15 个易变计数器（如 `virtualserver_uptime`、`virtualserver_clientsonline`）后合并进缓存，实际发生变化时串行派发 `Event::ServerInfoUpdated(ServerInfo)`。
-- `ServerInfo.icon_id` 复用 `ChannelInfo.icon_id` 的无符号 32 位解析规则，可直接传入 `icon_file_name(id)` 与 `download_icon` 下载服务器图标。
+- `initserver` writes the initial snapshot on connect (observed servers usually omit `virtualserver_unique_identifier`; fill it in with `get_server_info()` / `getServerInfo()`). It is readable before `on_connected` and reset to `None` after disconnect.
+- `notifyserveredited` always dispatches `Event::ServerEdited(ServerEditedEvent)` (operator and changed keys; TS6 welcome-message edits can leave `changes` empty) and merges the change into the cache. `notifyserverupdated` and `serverinfo` filter out 15 volatile counters (such as `virtualserver_uptime`, `virtualserver_clientsonline`) before merging, and dispatch `Event::ServerInfoUpdated(ServerInfo)` serially when something actually changed.
+- `ServerInfo.icon_id` reuses the unsigned 32-bit parsing rules of `ChannelInfo.icon_id`; pass it to `icon_file_name(id)` and `download_icon` to fetch the server icon.
 
-## 频道图标与客户端头像
+## Channel icons and client avatars
 
-`ChannelInfo.icon_id`、`ServerGroup.icon_id` 与 `ChannelGroup.icon_id` 与 `ClientInfo.icon_id` 对齐：缺失、非法或 `0` 统一归一化为 `None`（编辑通知收到 `channel_icon_id=0` 时产出 `Patch::Clear`），非零有符号 32 位与 64 位符号扩展形式均转换为无符号 32 位值。`listChannels` 默认请求全部 7 项扩展标志（含 `-icon`）。
+`ChannelInfo.icon_id`, `ServerGroup.icon_id`, `ChannelGroup.icon_id`, and `ClientInfo.icon_id` behave the same: missing, invalid, or `0` values normalize to `None` (a `channel_icon_id=0` edit yields `Patch::Clear`), and non-zero signed 32-bit and sign-extended 64-bit forms convert to an unsigned 32-bit value. `listChannels` requests all 7 extension flags by default (including `-icon`).
 
-`ClientInfo.avatar_hash` 保存 `client_flag_avatar`，类型为 `Option<String>`，空值规范化为 `None`；`notifyclientupdated` 中携带空 `client_flag_avatar=` 会显式清空为 `None`，缺省该键时保留原有值。
+`ClientInfo.avatar_hash` holds `client_flag_avatar` as `Option<String>`; empty values normalize to `None`. An empty `client_flag_avatar=` in `notifyclientupdated` clears it explicitly, while a missing key keeps the previous value.
 
-`AvatarTransferOptions.host` 为可选字段；留空（或服务端 `ip` 为 `""` / `0.0.0.0` / `::`）时自动回填 `client.host()`。
+`AvatarTransferOptions.host` is optional; when empty (or the server `ip` is `""` / `0.0.0.0` / `::`) it is filled in from `client.host()`.
 
-| API | 用途 |
+| API | Purpose |
 | --- | --- |
-| `icon_id_of(data)` / `iconIDOf(data)` | 计算标准 IEEE CRC-32 无符号 32 位图标 ID（多项式 `0xEDB88320`） |
-| `icon_file_name(id)` / `iconFileName(id)` | 返回频道 0 文件区中的 `/icon_<unsigned id>` |
-| `upload_icon(client, data, &opts)` / `uploadIcon` / `client.upload_icon(...)` | 校验空数据与 `max_size` 上限，上传至频道 0 `/icon_<crc32>`（`overwrite=1`），核验落盘大小并在拨号失败/取消时尽力 `ftstop`，返回无符号 `u32` ID |
-| `download_icon(client, id, &opts)` / `downloadIcon` / `client.download_icon(...)` | 下载自定义图标（拒绝 `0` ID 与超限声明长度），缺失（2051/2054）时返回 `Ok(None)` |
-| `remove_icon(client, id)` / `removeIcon` / `client.remove_icon(id)` | 删除频道 0 `/icon_<id>` |
-| `set_server_icon(client, icon_id)` / `setServerIcon` / `client.set_server_icon(...)` | `serveredit virtualserver_icon_id=<u32 或 0>` 设置或清除服务器图标 |
-| `set_channel_icon(client, cid, icon_id)` / `setChannelIcon` / `client.set_channel_icon(...)` | `channeladdperm` / `channeldelperm` 设置或清除 `i_icon_id`（线缆按有符号 `i32` 编码，`None` / `Some(0)` 删除权限） |
-| `set_server_group_icon(client, sgid, icon_id)` / `setServerGroupIcon` / `client.set_server_group_icon(...)` | `servergroupaddperm`（`permnegated=0 permskip=0`）/ `servergroupdelperm` 设置或清除 `i_icon_id` |
-| `set_channel_group_icon(client, cgid, icon_id)` / `setChannelGroupIcon` / `client.set_channel_group_icon(...)` | `channelgroupaddperm` / `channelgroupdelperm` 设置或清除 `i_icon_id` |
-| `set_client_icon(client, cldbid, icon_id)` / `setClientIcon` / `client.set_client_icon(...)` | `clientaddperm`（`permskip=0`）/ `clientdelperm` 设置或清除 `i_icon_id` |
-| `avatar_file_name(uid)` / `avatarFileName(uid)` | 将 base64 解码后为 20 字节（TS3）或 32 字节（TS6）的客户端 UID 映射为 `/avatar_<a-p nibbles>`，非法输入返回 `Error::FileTransfer` |
-| `upload_avatar(client, data, &opts)` / `uploadAvatar` / `client.upload_avatar(...)` | 以 `/avatar_<md5>` 上传（主机与 UID 默认取自当前连接），校验 `/avatar_<uid>` 落盘大小后设置 `client_flag_avatar`，返回小写十六进制 MD5 |
-| `download_avatar(client, uid, &opts)` / `downloadAvatar` / `client.download_avatar(...)` | 下载客户端头像，缺失（2051/2054）时返回 `Ok(None)`，支持 `max_size` 限制与主机自动回填 |
-| `remove_avatar(client)` / `removeAvatar` / `delete_avatar` / `deleteAvatar` | 通过 `ftdeletefile cid=0 name=/avatar_` 删除本端头像，本来没有头像（2051 / 2054）时返回 `Ok(false)` |
+| `icon_id_of(data)` / `iconIDOf(data)` | Standard IEEE CRC-32 unsigned icon ID (polynomial `0xEDB88320`) |
+| `icon_file_name(id)` / `iconFileName(id)` | Returns `/icon_<unsigned id>` in the channel 0 file area |
+| `upload_icon(client, data, &opts)` / `uploadIcon` / `client.upload_icon(...)` | Validates empty data and the `max_size` cap, uploads to channel 0 `/icon_<crc32>` (`overwrite=1`), verifies the stored size, and makes a best-effort `ftstop` on dial failure or cancel; returns the unsigned `u32` ID |
+| `download_icon(client, id, &opts)` / `downloadIcon` / `client.download_icon(...)` | Downloads a custom icon (rejects ID `0` and oversized declared lengths); missing icons (2051/2054) return `Ok(None)` |
+| `remove_icon(client, id)` / `removeIcon` / `client.remove_icon(id)` | Deletes channel 0 `/icon_<id>` |
+| `set_server_icon(client, icon_id)` / `setServerIcon` / `client.set_server_icon(...)` | `serveredit virtualserver_icon_id=<u32 or 0>` sets or clears the server icon |
+| `set_channel_icon(client, cid, icon_id)` / `setChannelIcon` / `client.set_channel_icon(...)` | `channeladdperm` / `channeldelperm` set or clear `i_icon_id` (encoded as signed `i32` on the wire; `None` / `Some(0)` removes the permission) |
+| `set_server_group_icon(client, sgid, icon_id)` / `setServerGroupIcon` / `client.set_server_group_icon(...)` | `servergroupaddperm` (`permnegated=0 permskip=0`) / `servergroupdelperm` set or clear `i_icon_id` |
+| `set_channel_group_icon(client, cgid, icon_id)` / `setChannelGroupIcon` / `client.set_channel_group_icon(...)` | `channelgroupaddperm` / `channelgroupdelperm` set or clear `i_icon_id` |
+| `set_client_icon(client, cldbid, icon_id)` / `setClientIcon` / `client.set_client_icon(...)` | `clientaddperm` (`permskip=0`) / `clientdelperm` set or clear `i_icon_id` |
+| `avatar_file_name(uid)` / `avatarFileName(uid)` | Maps a base64-decoded 20-byte (TS3) or 32-byte (TS6) client UID to `/avatar_<a-p nibbles>`; invalid input returns `Error::FileTransfer` |
+| `upload_avatar(client, data, &opts)` / `uploadAvatar` / `client.upload_avatar(...)` | Uploads as `/avatar_<md5>` (host and UID default to the current connection), verifies the `/avatar_<uid>` size, sets `client_flag_avatar`, and returns the lowercase hex MD5 |
+| `download_avatar(client, uid, &opts)` / `downloadAvatar` / `client.download_avatar(...)` | Downloads a client avatar; missing (2051/2054) returns `Ok(None)`; honors `max_size` and host fill-in |
+| `remove_avatar(client)` / `removeAvatar` / `delete_avatar` / `deleteAvatar` | Deletes the local avatar with `ftdeletefile cid=0 name=/avatar_`; returns `Ok(false)` when there was no avatar (2051 / 2054) |
 
-文件传输先向 TCP 连接写入原始 `ftkey`，之后传输原始文件字节，与 JS `src/client/transfer.ts` 和 Go `transfer.go` 一致。下载严格校验声明长度，提前关闭或多传字节都会失败；连接超时默认 10 秒，传输密钥及每次网络读写的空闲超时默认 30 秒（可通过 `FileTransferOptions.idle_timeout_ms` 调整，`0` 关闭超时）。支持通过 `FileTransferOptions.connector` 注入自定义代理/隧道流。
+File transfer writes the raw `ftkey` to the TCP connection first, then the raw file bytes, matching JS `src/client/transfer.ts` and Go `transfer.go`. Downloads strictly verify the declared length; closing early or sending extra bytes fails. The connect timeout defaults to 10 seconds and the transfer-key and per-read/write idle timeout to 30 seconds (`FileTransferOptions.idle_timeout_ms`, `0` disables). `FileTransferOptions.connector` injects a custom proxy or tunnel stream.
 
-**明文传输：** TeamSpeak 经典文件传输协议通过普通 TCP 发送 `ftkey` 和文件内容，库不提供传输加密。敏感文件应通过可信网络、自定义加密隧道连接器或 TS6 S3 HTTPS 传输。
+**Plaintext transport:** the classic TeamSpeak file transfer protocol sends `ftkey` and file bytes over plain TCP; the library does not encrypt the transfer. Use a trusted network, a custom encrypted tunnel connector, or TS6 S3 HTTPS for sensitive files.
 
-## TeamSpeak 6 S3 预签名文件传输（可选 feature `s3`）
+## TeamSpeak 6 S3 presigned file transfer (optional `s3` feature)
 
-启用 `features = ["s3"]` 后导出完整 TS6 S3 预签名文件、头像与图标传输接口（底层采用纯 Rust `reqwest` + `rustls-tls`，零 OpenSSL / `native-tls` 依赖）。
+With `features = ["s3"]` the full TS6 S3 presigned file, avatar, and icon API is exported (pure Rust `reqwest` + `rustls-tls`, no OpenSSL / `native-tls`).
 
-- **前置能力校验**：所有 S3 命令在发送前均检查 `client.server_capabilities().supports_s3()`（`S3_EXTENSION = "s3"`），不支持时立即返回 `Error::S3Unsupported(S3UnsupportedError)`，不向服务端发包。
-- **结构化错误与脱敏**：存储 HTTP 失败或服务端确认失败返回 `Error::S3Transfer(S3TransferError)`（携带 `stage: S3TransferStage`、`status: Option<u16>`、`code: Option<String>` 解析 XML `<Code>`、`body_summary: Option<String>`），错误信息永不泄露预签名 URL。
+- **Capability check:** every S3 command checks `client.server_capabilities().supports_s3()` (`S3_EXTENSION = "s3"`) before sending and returns `Error::S3Unsupported(S3UnsupportedError)` immediately when unsupported, without touching the wire.
+- **Structured, redacted errors:** storage HTTP failures and server-side confirmations return `Error::S3Transfer(S3TransferError)` (with `stage: S3TransferStage`, `status: Option<u16>`, `code: Option<String>` parsed from XML `<Code>`, `body_summary: Option<String>`). Error messages never leak the presigned URL.
 
-| API | 用途 |
+| API | Purpose |
 | --- | --- |
-| `init_s3_file_upload` / `initS3FileUpload` | `s3ft_getpresignedurl` 请求 `PUT` 预签名 URL（文件项位于第二行 `|` 之后） |
-| `init_s3_file_download` / `initS3FileDownload` | `s3ft_getpresignedurl` 请求 `GET` 预签名 URL |
-| `upload_s3_file_data` / `uploadS3FileData` | HTTP `PUT` 上传字节（强制校验长度并设置 `Content-Length`，提取 `ETag`） |
-| `download_s3_file_data` / `downloadS3FileData` | HTTP `GET` 流式下载（支持 `seek_position` -> `Range: bytes=<seek>-`；服务端忽略 Range 返回 200 时自动跳过前 `seek` 字节） |
-| `complete_s3_file_upload` / `completeS3FileUpload` | `s3ft_upload_done_notification` 通知服务端刷新频道文件列表并校验 `success=1` |
-| `upload_s3_file` / `uploadS3File` | 一站式 `init_s3_file_upload` -> `upload_s3_file_data` -> `complete_s3_file_upload` |
-| `download_s3_file` / `downloadS3File` | 一站式预签名下载到内存（校验 `Content-Length` 与流式 `max_size`，默认 256 MiB） |
-| `download_s3_file_to_writer` / `downloadS3FileToWriter` | 一站式流式下载至 `AsyncWrite` |
-| `list_s3_files` / `listS3Files` | `s3ft_list_files` 解码 `b64_json` 返回 `Vec<S3FileEntry>` |
-| `delete_s3_file` / `deleteS3File` | 单路径发 `s3ft_deletefile`，多路径发 `s3ft_deletefiles`（每行附带 `chid`） |
-| `rename_s3_file` / `renameS3File` | `s3ft_renamefile` 频道内重命名/移动 |
-| `rename_s3_files` / `renameS3Files` | `s3ft_renamefiles` 批量重命名 |
-| `upload_s3_avatar` / `uploadS3Avatar` | 上传频道 0 `/avatar_<uid>`、确认上传并更新 `client_flag_avatar` 返回 MD5 |
-| `download_s3_avatar` / `downloadS3Avatar` | 下载 S3 头像，HTTP 404 返回 `Ok(None)` |
-| `remove_s3_avatar` / `removeS3Avatar` | 删除频道 0 S3 头像并清空 `client_flag_avatar` |
-| `upload_s3_icon` / `uploadS3Icon` | 上传频道 0 `/icon_<crc32>` 并返回无符号 `u32` ID |
-| `download_s3_icon` / `downloadS3Icon` | 下载 S3 图标，HTTP 404 返回 `Ok(None)` |
-| `remove_s3_icon` / `removeS3Icon` | 删除频道 0 S3 图标 |
+| `init_s3_file_upload` / `initS3FileUpload` | `s3ft_getpresignedurl` requests a `PUT` presigned URL (the file entry follows the second `|`) |
+| `init_s3_file_download` / `initS3FileDownload` | `s3ft_getpresignedurl` requests a `GET` presigned URL |
+| `upload_s3_file_data` / `uploadS3FileData` | HTTP `PUT` upload (strict length check and `Content-Length`, extracts `ETag`) |
+| `download_s3_file_data` / `downloadS3FileData` | HTTP `GET` streaming download (`seek_position` -> `Range: bytes=<seek>-`; when the server ignores Range and returns 200, skips the first `seek` bytes) |
+| `complete_s3_file_upload` / `completeS3FileUpload` | `s3ft_upload_done_notification` tells the server to refresh the channel file list and checks `success=1` |
+| `upload_s3_file` / `uploadS3File` | One-shot `init_s3_file_upload` -> `upload_s3_file_data` -> `complete_s3_file_upload` |
+| `download_s3_file` / `downloadS3File` | One-shot presigned download into memory (checks `Content-Length` and streaming `max_size`, default 256 MiB) |
+| `download_s3_file_to_writer` / `downloadS3FileToWriter` | One-shot streaming download to `AsyncWrite` |
+| `list_s3_files` / `listS3Files` | `s3ft_list_files` decodes `b64_json` into `Vec<S3FileEntry>` |
+| `delete_s3_file` / `deleteS3File` | Single path sends `s3ft_deletefile`, multiple paths send `s3ft_deletefiles` (each line carries `chid`) |
+| `rename_s3_file` / `renameS3File` | `s3ft_renamefile` renames or moves within a channel |
+| `rename_s3_files` / `renameS3Files` | `s3ft_renamefiles` batch rename |
+| `upload_s3_avatar` / `uploadS3Avatar` | Uploads channel 0 `/avatar_<uid>`, confirms the upload, sets `client_flag_avatar`, and returns the MD5 |
+| `download_s3_avatar` / `downloadS3Avatar` | Downloads an S3 avatar; HTTP 404 returns `Ok(None)` |
+| `remove_s3_avatar` / `removeS3Avatar` | Deletes the channel 0 S3 avatar and clears `client_flag_avatar` |
+| `upload_s3_icon` / `uploadS3Icon` | Uploads channel 0 `/icon_<crc32>` and returns the unsigned `u32` ID |
+| `download_s3_icon` / `downloadS3Icon` | Downloads an S3 icon; HTTP 404 returns `Ok(None)` |
+| `remove_s3_icon` / `removeS3Icon` | Deletes the channel 0 S3 icon |
 
-## 查询通知与有效权限
+## Query notifications and effective permissions
 
-`exec_command_with_response` 收集当前命令对应的内联通知（权限组、权限列表、频道文件列表、封禁与客户端数据库查询等），返回其中的数据行；普通成员状态通知不会混入查询。通知仍正常更新客户端状态（包括 `ViewStore` 的群组列表缓存吸收，与命令响应缓冲互不吞数据）。响应匹配表对齐上游 `ResponseSpec`：支持 `own_rows_only`（如 `channelcreate` 按本端 `clid` 过滤 `invokerid`）、多键 `echo_keys`（如 `channelgetdescription` 按 `cid`、`clientgetuidfromclid` 按 `clid`、`clientgetdbidfromuid`/`clientgetnamefromuid`/`clientgetids` 按 `cluid`、`clientgetnamefromdbid`/`servergroupsbyclientid` 按 `cldbid`、`servergroupclientlist` 按 `sgid`、`channelgroupclientlist` 按 `cid`/`cldbid`/`cgid` 隔离并发通知）以及按回显键或 `return_code` 匹配的通用 `correlated` 关联机制（涵盖 `setupstream`、`clientgetvariables`、`getconnectioninfo`、`ftinitupload` / `ftinitdownload` 含 `notifystatusfiletransfer` 失败转 `Error::ServerError`、`s3ft_*` 含无尾部 `error` 的 `ends_command` 结算）。
+`exec_command_with_response` collects the inline notifications that belong to the current command (permission groups, permission lists, channel file lists, ban and client-database queries) and returns their data rows; ordinary membership notifications never mix in. Notifications still update client state normally (including `ViewStore` group-cache absorption, without either side swallowing the other's data). The response matching table mirrors upstream `ResponseSpec`: `own_rows_only` (e.g. `channelcreate` filters `invokerid` by the local `clid`), multi-key `echo_keys` (e.g. `channelgetdescription` by `cid`, `clientgetuidfromclid` by `clid`, `clientgetdbidfromuid`/`clientgetnamefromuid`/`clientgetids` by `cluid`, `clientgetnamefromdbid`/`servergroupsbyclientid` by `cldbid`, `servergroupclientlist` by `sgid`, `channelgroupclientlist` by `cid`/`cldbid`/`cgid`, isolating concurrent notifications), and the generic `correlated` mechanism keyed by echo key or `return_code` (covering `setupstream`, `clientgetvariables`, `getconnectioninfo`, `ftinitupload` / `ftinitdownload` including `notifystatusfiletransfer` failures mapped to `Error::ServerError`, and `s3ft_*` with an `ends_command` settle when the trailing `error` is absent).
 
-`client.permission_value(permid)` 返回服务器通过 `notifyclientneededpermissions` 最近推送的本端有效权限；未报告或撤销时返回 `None`，断开连接后清空。`on_own_permissions_changed` 收到 `Event::OwnPermissionsChanged` 后，调用方可重新读取受影响的操作权限。权限 id 由服务器的 `permissionlist` 数据确定，不能跨服务器版本写死。
+`client.permission_value(permid)` returns the effective local permission most recently pushed through `notifyclientneededpermissions`; it returns `None` when the server has not reported or has revoked it, and is cleared on disconnect. After `on_own_permissions_changed` delivers `Event::OwnPermissionsChanged`, the caller can re-read the affected operation permissions. Permission IDs come from the server's `permissionlist` and must not be hardcoded across server versions.
 
-文件传输协商中的 `notifystatusfiletransfer` 拒绝结果以 `Error::ServerError` 返回，保留数字错误码与服务器文案，调用方可通过 `ErrorCode`（包含 `FileNotFound` / `2051`、`FileInvalidPath` / `2054`、`PermissionsClientInsufficient` / `2568`、`Permissions` / `2572` 等）区分文件不存在、频道密码错误和权限不足。
+A `notifystatusfiletransfer` rejection during transfer negotiation returns `Error::ServerError` with the numeric code and server text; callers can distinguish missing files, wrong channel passwords, and insufficient permissions with `ErrorCode` (`FileNotFound` / `2051`, `FileInvalidPath` / `2054`, `PermissionsClientInsufficient` / `2568`, `Permissions` / `2572`, ...).
 
-命令错误保留服务端 `extra_msg`。只有错误 524 携带明确等待时间时才在原调用时限内重试，最多三次；节流等待计入调用超时。
+Command errors keep the server's `extra_msg`. Only error 524 with an explicit wait is retried, at most three times, within the original call deadline; throttle waits count against the call timeout.
 
-## 传输层安全边界、结构化错误与 TS6 UID
+## Transport safety boundary, structured errors, and TS6 UIDs
 
-- **纯 Safe Rust 传输边界**：传输层不包含任何 `unsafe` 代码，并按 `teamspeak-js` 对齐强制校验 `MAX_DATAGRAM_SIZE`（4096 B）、`MAX_QUEUED_BYTES`（1 MiB，保留缺口队头包以允许排水）、`MAX_REASSEMBLED_SIZE`（1 MiB）、`MAX_VOICE_FRAME_SIZE`（484 B）以及 `MAX_RSA_CHALLENGE_LEVEL`（4,000,000）。非法包类型（`9..=15`）、未加密命令包（`Command` / `CommandLow`）及握手完成前的非白名单命令（仅放行 `clientinitiv`、`initivexpand2`、`error`）均直接丢弃；命令序列空洞持续超过 5 秒时主动断开并报告 `Error::ConnectionStalled`。
-- **结构化连接错误**：`client.connect()` 与 `client.wait_connected()` 直接传播握手与连接失败原因，包含 `Error::InvalidAddress(InvalidAddressError)`、`Error::Handshake(HandshakeError)`、`Error::PuzzleTooHard(PuzzleTooHardError)`、`Error::ConnectionTimeout`、`Error::ConnectionStalled`、`Error::VoiceFrameTooLarge { size, max_size }` 及 `Error::ServerError`。连接重置时 `CommandTracker` 保持 `return_code` 单调递增，并以真实断连错误立即唤醒所有在途命令。
-- **ServerCapabilities 与 TS6 UID**：`initserver` 解析结构化 `ServerCapabilities`（`ServerFamily::{Ts3, Ts6, Unknown}`、`UidAlgorithm::{Sha1, Sha256}`、`extensions` 等），握手后不自动发送 `clientupdate` 覆盖客户端静音状态。`client.uid()`、`Identity::uid(algorithm)` 与 `uid_from_public_key(public_key, algorithm)`（兼容别名 `uidFromPublicKey`、`uidAlgorithmForVersion`、`parseServerCapabilities`、`hashPassword`）支持 TS3（SHA-1）与 TS6（SHA-256）公钥 UID 计算；`get_uid_from_public_key` 保持 SHA-1 默认兼容。
+- **Safe-Rust transport boundary:** the transport layer contains no `unsafe` and enforces the same limits as `teamspeak-js`: `MAX_DATAGRAM_SIZE` (4096 B), `MAX_QUEUED_BYTES` (1 MiB, keeping the head-of-line gap packet so the queue can drain), `MAX_REASSEMBLED_SIZE` (1 MiB), `MAX_VOICE_FRAME_SIZE` (484 B), and `MAX_RSA_CHALLENGE_LEVEL` (4,000,000). Invalid packet types (`9..=15`), unencrypted command packets (`Command` / `CommandLow`), and non-whitelisted commands before the handshake completes (only `clientinitiv`, `initivexpand2`, `error` pass) are dropped. A command-sequence gap that lasts more than 5 seconds disconnects with `Error::ConnectionStalled`.
+- **Structured connection errors:** `client.connect()` and `client.wait_connected()` propagate the actual handshake or connection failure: `Error::InvalidAddress(InvalidAddressError)`, `Error::Handshake(HandshakeError)`, `Error::PuzzleTooHard(PuzzleTooHardError)`, `Error::ConnectionTimeout`, `Error::ConnectionStalled`, `Error::VoiceFrameTooLarge { size, max_size }`, and `Error::ServerError`. On reconnect `CommandTracker` keeps `return_code` monotonic and wakes every in-flight command immediately with the real disconnect error.
+- **ServerCapabilities and TS6 UIDs:** `initserver` parses structured `ServerCapabilities` (`ServerFamily::{Ts3, Ts6, Unknown}`, `UidAlgorithm::{Sha1, Sha256}`, `extensions`, ...) and does not send a `clientupdate` after the handshake that would overwrite client mute state. `client.uid()`, `Identity::uid(algorithm)`, and `uid_from_public_key(public_key, algorithm)` (aliases `uidFromPublicKey`, `uidAlgorithmForVersion`, `parseServerCapabilities`, `hashPassword`) compute public-key UIDs for TS3 (SHA-1) and TS6 (SHA-256); `get_uid_from_public_key` keeps the SHA-1 default for compatibility.
 
-## 传输层流量统计与连接信息上报
+## Transport traffic counters and connection-info reporting
 
-`client.traffic_snapshot()` 返回自连接建立以来按方向（`sent` / `received`）与类别（`speech` / `keepalive` / `control`）统计的包数、字节数、上一整秒字节数与近一分钟平均每秒字节数（`TrafficSnapshot` / `TrafficCounters` / `TrafficFigures`）。`client.round_trip()` 返回基于最近最多 10 次 Ping/Pong 交换测得的均值与标准差（`Option<RoundTrip>`，首次 Pong 返回前为 `None`）。`client.packet_loss()` 基于按 `PacketType` 隔离的近 60 秒 1 秒分桶窗口估算服务端到客户端（S2C）丢包比例（`Option<PacketLoss>`，无有效样本时为 `None`）：`Voice` / `VoiceWhisper` / 服务端 `Ping` 使用不可靠流乱序宽恕窗口，心跳响应结合 `Ping -> Pong` 超时统计，`Command` / `CommandLow` 使用可靠流状态机以防止服务端重传被误判为乱序或双算。
+`client.traffic_snapshot()` returns packet counts, byte counts, the previous full-second byte count, and the one-minute average bytes per second since connect, split by direction (`sent` / `received`) and class (`speech` / `keepalive` / `control`) (`TrafficSnapshot` / `TrafficCounters` / `TrafficFigures`). `client.round_trip()` returns mean and standard deviation over the last at most 10 Ping/Pong exchanges (`Option<RoundTrip>`, `None` before the first Pong). `client.packet_loss()` estimates server-to-client (S2C) loss from per-`PacketType` one-second buckets over the last 60 seconds (`Option<PacketLoss>`, `None` without valid samples): `Voice` / `VoiceWhisper` / server `Ping` use an unreliable-stream reorder grace window, keepalive responses pair `Ping -> Pong` timeouts, and `Command` / `CommandLow` use the reliable-stream state machine so server retransmits are not counted as reordering or double-counted.
 
-当服务端下发 `notifyconnectioninforequest` 时，客户端会自动响应 `setconnectioninfo`（附带各方向和类别的包计数、字节数、1s/1m 带宽以及可用的 `connection_ping` / `connection_ping_deviation` 与 `connection_server2client_packetloss_{speech,keepalive,control,total}`），同时仍按现有规则派发 `Event::RawNotification`。
+When the server sends `notifyconnectioninforequest`, the client answers automatically with `setconnectioninfo` (per-direction and per-class packet counts, byte counts, 1s/1m bandwidth, plus `connection_ping` / `connection_ping_deviation` and `connection_server2client_packetloss_{speech,keepalive,control,total}` when available), and still dispatches `Event::RawNotification` under the existing rules.
 
-## OpenProtocol（可选 feature `open-protocol`）
+## OpenProtocol (optional `open-protocol` feature)
 
-启用 `features = ["open-protocol"]` 后导出 `tsclient_rs::open_protocol` 模块，提供两层接口（详见 [OpenProtocol Specification](open-protocol.md)）：
+With `features = ["open-protocol"]` the `tsclient_rs::open_protocol` module is exported with two layers (see the [OpenProtocol Specification](open-protocol.md)):
 
-- **异步托管层 `OpenProtocolHandle::attach(&client, config)`**：在 `connect()` 前后均可挂载，自动注册 `on_connected` / `on_view_ready` / `on_view_changed` / `on_client_enter` / `on_client_leave` / `on_client_moved` / `on_plugin_command` / `on_disconnected`（`on_view_changed` 扫描对端集合保持幂等，无关属性刷新不重复探测；发送者不在视图名册中的 `plugincmd` 仍零过滤正常处理），非阻塞派发 `announce`、`announce_ack` 与 `list_ack`，支持建连单次全服单向公告（`server_announce_on_join`）与跨频道低速背景探测（`auto_discover_peers`，收到对端 `announce` 自动从探测队列剔除，遇服务端 `524` 防洪错误立即熔断清空队列），并内置自回显过滤、防抖、冷却、全局令牌桶、单次重试与 TS3 转义线缆包长（`< 1024` 字节）裁剪；提供 `announce()`、`set_commands(...)`、`query_peer(clid, uid)`、`fetch_commands(clid, uid)`、`peer_identity(uid)`、`peer_commands(uid)`、`subscribe()`。
-- **无 IO 核心引擎 `OpenProtocolEngine`**：纯同步状态机，接收连接/换房/目录/进出/入站事件与定时器回调，返回 `EngineEffects`（出站指令、定时请求与变更事件），便于嵌入单线程 Actor 或自定义事件循环。
+- **Async managed layer `OpenProtocolHandle::attach(&client, config)`:** mounts before or after `connect()` and registers `on_connected` / `on_view_ready` / `on_view_changed` / `on_client_enter` / `on_client_leave` / `on_client_moved` / `on_plugin_command` / `on_disconnected` (`on_view_changed` scans the peer set idempotently, so unrelated property refreshes do not re-probe; a `plugincmd` from a sender outside the view roster is still processed without filtering). Dispatches `announce`, `announce_ack`, and `list_ack` without blocking, and supports a one-shot server-wide announce on join (`server_announce_on_join`) plus slow cross-channel background discovery (`auto_discover_peers`, which drops a peer from the probe queue on its `announce` and trips a breaker that clears the queue on server `524` flood errors). Includes self-echo filtering, debounce, cooldowns, a global token bucket, a single retry, and TS3 escaped wire length trimming (`< 1024` bytes). Exposes `announce()`, `set_commands(...)`, `query_peer(clid, uid)`, `fetch_commands(clid, uid)`, `peer_identity(uid)`, `peer_commands(uid)`, `subscribe()`.
+- **IO-free core engine `OpenProtocolEngine`:** a pure synchronous state machine that takes connect/channel-change/roster/enter/leave/inbound events and timer callbacks and returns `EngineEffects` (outbound commands, scheduled requests, change events), so it can run inside a single-threaded actor or a custom event loop.
 
-## TS6 屏幕共享控制面（可选 feature `stream` 及核心补齐）
+## TS6 screen-sharing control plane (optional `stream` feature and core additions)
 
-完整流程、线缆约束与生命周期说明见 [TS6 屏幕共享](stream.md)。
+See [TS6 screen sharing](stream.md) for the full flow, wire constraints, and lifecycle.
 
-### 核心层常驻能力（无需额外 feature）
+### Always-available core support (no extra feature)
 
-- **`ClientInfo.is_streaming: Option<bool>`**：在 `clientlist`（`list_clients`）、`notifycliententerview` 与 `notifyclientupdated` 中解析 `client_is_streaming`，区分字段缺失（`None`）与显式 `0`（`Some(false)`）。
-- **服务端能力扩展**：`ServerInfo.extensions` 保留去重后的 `virtualserver_capability_extensions` 列表；提供 `ServerInfo::capability_extensions()`、`ServerInfo::has_capability_extension(name)`、`ServerInfo::supports_stream_p2p()`，以及 `parse_capability_extensions` / `STREAM_P2P_EXTENSION`。
-- **关联响应与错误码**：`CommandTracker` 将 `setupstream` 与带匹配 `return_code` 的 `notifystreamstarted` 关联；`ErrorCode` 提供 `CommandNotFound (0x0100)`、`StreamNotFound (0x1603)`、`StreamNotParticipating (0x1604)`、`StreamAlreadyJoined (0x1606)`、`StreamJoinRequestRedacted (0x1607)`，并可通过 `ServerError::{code, error_code}` 与 `Error::{server_error_code, error_code, is_server_error_code}` 查询。
+- **`ClientInfo.is_streaming: Option<bool>`:** parses `client_is_streaming` in `clientlist` (`list_clients`), `notifycliententerview`, and `notifyclientupdated`, distinguishing a missing field (`None`) from an explicit `0` (`Some(false)`).
+- **Server capability extensions:** `ServerInfo.extensions` keeps the de-duplicated `virtualserver_capability_extensions` list; `ServerInfo::capability_extensions()`, `ServerInfo::has_capability_extension(name)`, `ServerInfo::supports_stream_p2p()`, plus `parse_capability_extensions` / `STREAM_P2P_EXTENSION` are available.
+- **Correlated responses and error codes:** `CommandTracker` correlates `setupstream` with `notifystreamstarted` by matching `return_code`; `ErrorCode` provides `CommandNotFound (0x0100)`, `StreamNotFound (0x1603)`, `StreamNotParticipating (0x1604)`, `StreamAlreadyJoined (0x1606)`, `StreamJoinRequestRedacted (0x1607)`, reachable through `ServerError::{code, error_code}` and `Error::{server_error_code, error_code, is_server_error_code}`.
 
-### `tsclient_rs::stream`（`features = ["stream"]`）
+### `tsclient_rs::stream` (`features = ["stream"]`)
 
-对齐 `@honeybbq/teamspeak/stream` 控制面与信令透传，不引入任何 WebRTC 或媒体依赖。可运行的发布/观看示例通过 `stream-example` feature 使用 webrtc-rs，见 [TS6 屏幕共享](stream.md)：
+Mirrors the `@honeybbq/teamspeak/stream` control plane and signaling pass-through without any WebRTC or media dependency. The runnable publish/watch examples use webrtc-rs behind the `stream-example` feature; see [TS6 screen sharing](stream.md):
 
-- **入口与挂载**：`Streams::new(&client, StreamsOptions { remember_denied })` 独立挂载至 `Client`，提供 `supported()`、`list()`、`get(id)`、`refresh_client(client_id)`、`subscribe()`（`StreamsEvent::{Started, Updated, Stopped, ViewerJoined, ViewerLeft, Error, Warning}`）、`publish(PublishOptions)`、`watch(WatchTarget, WatchOptions)` 与 `dispose()`。
-- **句柄类型**：`PublishedStream`（`id`、`info`、`ended`、`viewers()`、`stop(reason)` 即使在非 5635 错误下也清理本地流状态、`subscribe()` 接收 `PublishedStreamEvent::{Request, Ended}`）、`JoinRequest`（`viewer()`、`message()`、`state()`、`accept(offer, message) -> ViewerPeer`、`deny(reason)`、`subscribe()`）、`ViewerPeer`（`send_offer`、`send_candidate`、`send_signal`、`close` 纯本地关闭、`kick(reason)` 发送 `removeclientfromstream` 并忽略非致命错误后关闭、`subscribe()` / `closed()` / `stream_id()` / `client_id()`）与 `StreamView`（`offer()`、`answer(sdp)`、`send_candidate`、`send_signal`、`leave`、`subscribe()` / `closed()`）。
-- **数据结构**：`StreamInfo`（`id`、`client_id`、`name`、`source`、`audio`、`bitrate`、`accessibility`、`transport`、`viewer_limit`、`viewers`）、`ViewerIdentity`、`IceCandidate`、`RawSignal`，以及 `PublishOptions` / `WatchOptions` / `StreamsOptions` / `WatchTarget`。对端信令经 `PeerEvent::{Offer, Answer, Candidate, Signal, Closed}` 派发；`StreamEndCause`、`PeerCloseCause` 与 `JoinRequestCloseCause` 分别标注流、信令对端与观看申请的关闭原因。
-- **协议校验与发现**：全部通过带 `return_code` 与限流重试的 `exec_command` 通道发送，发送前按转义后 UTF-8 字节检查 `MAX_COMMAND_LINE_BYTES = 9_150`；使用 `has_audio_section(sdp)` 在缺失 `m=audio` 时发出 `StreamWarningCode::OfferWithoutAudio` 警告；覆盖构造已连接扫描、`ViewReady` / `ViewChanged`、`ClientEnter` / `ClientUpdated` 及 `NotificationOverflow` 自动发现。`client_is_streaming` 清除后进入 2s（`GONE_GRACE_MS = 2000`）宽限：收到 `notifystreamstopped` 按 `StreamEndCause::Server` 立即结束，超时未收到才按 `Gone` 清理；本端 `clid` 与本地正在发布的流不受 `Gone` 清理。`parse_signal` 宽松接受 `answer` / `sdp`、字符串或对象形式的 offer，以及数字或数字字符串形式的 `mid` / `mLine`，无法识别的载荷以 `RawSignal` 透传；发送 candidate 时省略为 `None` 的 `sdp_mid` / `sdp_m_line_index`。
-- **错误**：`StreamError::{Unsupported, JoinDenied, PayloadTooLarge, Ended, TransportUnsupported, NotConnected, Disposed, Aborted, InvalidOption, Client}`；`server_error_code()` 与 `is_server_error_code(ErrorCode)` 用于匹配服务端数字错误码。
+- **Entry and mounting:** `Streams::new(&client, StreamsOptions { remember_denied })` mounts independently on a `Client` and provides `supported()`, `list()`, `get(id)`, `refresh_client(client_id)`, `subscribe()` (`StreamsEvent::{Started, Updated, Stopped, ViewerJoined, ViewerLeft, Error, Warning}`), `publish(PublishOptions)`, `watch(WatchTarget, WatchOptions)`, and `dispose()`.
+- **Handle types:** `PublishedStream` (`id`, `info`, `ended`, `viewers()`, `stop(reason)` cleans local stream state even on non-5635 errors, `subscribe()` receives `PublishedStreamEvent::{Request, Ended}`), `JoinRequest` (`viewer()`, `message()`, `state()`, `accept(offer, message) -> ViewerPeer`, `deny(reason)`, `subscribe()`), `ViewerPeer` (`send_offer`, `send_candidate`, `send_signal`, `close` for a local-only close, `kick(reason)` sends `removeclientfromstream` and ignores non-fatal errors before closing, `subscribe()` / `closed()` / `stream_id()` / `client_id()`), and `StreamView` (`offer()`, `answer(sdp)`, `send_candidate`, `send_signal`, `leave`, `subscribe()` / `closed()`).
+- **Data types:** `StreamInfo` (`id`, `client_id`, `name`, `source`, `audio`, `bitrate`, `accessibility`, `transport`, `viewer_limit`, `viewers`), `ViewerIdentity`, `IceCandidate`, `RawSignal`, plus `PublishOptions` / `WatchOptions` / `StreamsOptions` / `WatchTarget`. Peer signaling is dispatched as `PeerEvent::{Offer, Answer, Candidate, Signal, Closed}`; `StreamEndCause`, `PeerCloseCause`, and `JoinRequestCloseCause` record why a stream, signaling peer, or watch request closed.
+- **Protocol checks and discovery:** all commands go through `exec_command` with `return_code` and throttled retries, and the escaped UTF-8 length is checked against `MAX_COMMAND_LINE_BYTES = 9_150` before sending. `has_audio_section(sdp)` emits a `StreamWarningCode::OfferWithoutAudio` warning when `m=audio` is missing. Auto-discovery covers the constructor scan while connected, `ViewReady` / `ViewChanged`, `ClientEnter` / `ClientUpdated`, and `NotificationOverflow`. After `client_is_streaming` clears, a 2-second grace period (`GONE_GRACE_MS = 2000`) applies: `notifystreamstopped` ends the stream immediately with `StreamEndCause::Server`, and only expiration cleans up with `Gone`; the local `clid` and locally published streams are exempt. `parse_signal` leniently accepts `answer` / `sdp`, string or object offers, and numeric or numeric-string `mid` / `mLine`, and passes unrecognized payloads through as `RawSignal`; when sending a candidate, `sdp_mid` / `sdp_m_line_index` set to `None` are omitted.
+- **Errors:** `StreamError::{Unsupported, JoinDenied, PayloadTooLarge, Ended, TransportUnsupported, NotConnected, Disposed, Aborted, InvalidOption, Client}`; `server_error_code()` and `is_server_error_code(ErrorCode)` match numeric server codes.

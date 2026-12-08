@@ -65,7 +65,7 @@ pub(crate) fn build_ban_client_command(clid: i32, options: &BanClientOptions) ->
     build_command_owned("banclient", &params)
 }
 
-/// 封禁单个在线客户端（`banclient`），返回服务端报告的全部 `banid`（语音协议下通常为空列表）。
+/// Ban one online client (`banclient`); returns every `banid` the server reports (usually empty on the voice protocol).
 pub async fn ban_client(
     client: &Client,
     clid: i32,
@@ -97,7 +97,7 @@ pub(crate) fn build_ban_clients_command(
     build_command_rows("banclient", &common, &rows)
 }
 
-/// 批量封禁多个在线客户端（`banclient`）；空列表不发包直接返回空列表。
+/// Ban several online clients (`banclient`); an empty list returns an empty list without sending.
 pub async fn ban_clients(
     client: &Client,
     client_ids: &[i32],
@@ -123,7 +123,7 @@ pub(crate) fn build_list_bans_command(options: BanListOptions) -> String {
     build_command_owned("banlist", &params)
 }
 
-/// 列出服务器封禁条目（`banlist`），支持分页参数 `start` / `limit`；空结果（1281）返回空列表。
+/// List server ban entries (`banlist`) with paging via `start` / `limit`; an empty result (1281) returns an empty list.
 pub async fn list_bans(client: &Client, options: BanListOptions) -> Result<Vec<BanEntry>, Error> {
     let cmd = build_list_bans_command(options);
     let data = match client
@@ -165,7 +165,7 @@ pub(crate) fn build_find_bans_command(criteria: &BanCriteria) -> Result<String, 
     Ok(build_command_owned("banfind", &params))
 }
 
-/// 按 `ip` / `name` / `uid` / `mytsid` 检索命中的封禁规则（`banfind`，TS6）；至少提供一个非空条件，1281 返回空列表。
+/// Find matching ban rules by `ip` / `name` / `uid` / `mytsid` (`banfind`, TS6); at least one non-empty criterion is required, 1281 returns an empty list.
 pub async fn find_bans(client: &Client, criteria: &BanCriteria) -> Result<Vec<BanEntry>, Error> {
     let cmd = build_find_bans_command(criteria)?;
     let data = match client
@@ -218,8 +218,8 @@ pub(crate) fn build_add_ban_command(ban: &BanAddOptions) -> Result<String, Error
     Ok(build_command_owned("banadd", &params))
 }
 
-/// 添加一条封禁规则（`banadd`），校验至少提供 `ip` / `name` / `uid` / `mytsid` 之一；
-/// 服务端回报 `banid` 时返回 `Ok(Some(id))`，语音协议无回包时返回 `Ok(None)`（对齐 `teamspeak-js`）。
+/// Add a ban rule (`banadd`), requiring at least one of `ip` / `name` / `uid` / `mytsid`;
+/// returns `Ok(Some(id))` when the server reports a `banid`, and `Ok(None)` when the voice protocol sends no reply (aligned with `teamspeak-js`).
 pub async fn add_ban(client: &Client, ban: &BanAddOptions) -> Result<Option<u64>, Error> {
     let cmd = build_add_ban_command(ban)?;
     let rows = client
@@ -232,20 +232,20 @@ pub(crate) fn build_delete_ban_command(ban_id: u64) -> String {
     build_command_ordered("bandel", &[("banid", &ban_id.to_string())])
 }
 
-/// 删除单条封禁规则（`bandel`）。
+/// Delete one ban rule (`bandel`).
 pub async fn delete_ban(client: &Client, ban_id: u64) -> Result<(), Error> {
     let cmd = build_delete_ban_command(ban_id);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
-/// 删除服务器上全部封禁规则（`bandelall`）。
+/// Delete every ban rule on the server (`bandelall`).
 pub async fn delete_all_bans(client: &Client) -> Result<(), Error> {
     client.exec_command("bandelall", CMD_TIMEOUT_MS).await
 }
 
 // ---- Complaints ------------------------------------------------------------
 
-/// 针对某客户端的一条投诉记录（`complainlist`）。
+/// One complaint record against a client (`complainlist`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -260,14 +260,14 @@ pub struct Complaint {
     pub created_at_ms: Option<i64>,
 }
 
-/// `list_complaints` 过滤选项（`complainlist`）。
+/// `list_complaints` filter options (`complainlist`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ComplaintListOptions {
-    /// 仅列出针对指定客户端的投诉（`tcldbid`）；`None` 或 `Some(0)` 列出全部。
+    /// Only complaints against `tcldbid`; `None` or `Some(0)` lists all.
     pub target_client_db_id: Option<u64>,
 }
 
@@ -293,7 +293,7 @@ pub(crate) fn build_list_complaints_command(options: ComplaintListOptions) -> St
     build_command_owned("complainlist", &params)
 }
 
-/// 列出服务器投诉记录（`complainlist`），支持按 `target_client_db_id` 过滤；1281 返回空列表。
+/// List server complaint records (`complainlist`) with optional `target_client_db_id` filtering; 1281 returns an empty list.
 pub async fn list_complaints(
     client: &Client,
     options: ComplaintListOptions,
@@ -322,7 +322,7 @@ pub(crate) fn build_add_complaint_command(target_client_db_id: u64, message: &st
     )
 }
 
-/// 向服务端提交针对指定客户端的投诉（`complainadd`）。
+/// File a complaint against a client (`complainadd`).
 pub async fn add_complaint(
     client: &Client,
     target_client_db_id: u64,
@@ -345,7 +345,7 @@ pub(crate) fn build_delete_complaint_command(
     )
 }
 
-/// 撤销单条投诉（`complaindel`）。
+/// Withdraw one complaint (`complaindel`).
 pub async fn delete_complaint(
     client: &Client,
     target_client_db_id: u64,
@@ -362,18 +362,15 @@ pub(crate) fn build_delete_all_complaints_command(target_client_db_id: u64) -> S
     )
 }
 
-/// 清除针对指定客户端的全部投诉（`complaindelall`）。
-pub async fn delete_all_complaints(
-    client: &Client,
-    target_client_db_id: u64,
-) -> Result<(), Error> {
+/// Clear every complaint against a client (`complaindelall`).
+pub async fn delete_all_complaints(client: &Client, target_client_db_id: u64) -> Result<(), Error> {
     let cmd = build_delete_all_complaints_command(target_client_db_id);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
 // ---- Offline messages ------------------------------------------------------
 
-/// 离线信箱消息条目（`messagelist` / `messageget`）。
+/// Offline mailbox entry (`messagelist` / `messageget`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -383,13 +380,13 @@ pub struct OfflineMessage {
     pub id: u64,
     pub uid: String,
     pub subject: String,
-    /// 消息正文；`messagelist` 中通常为空串，`get_message` 包含完整正文。
+    /// Message body; usually empty in `messagelist`, full text in `get_message`.
     pub message: String,
     pub sent_at_ms: Option<i64>,
     pub is_read: bool,
 }
 
-/// 离线消息已读状态标记（`messageupdateflag`）。
+/// Read/unread flag for an offline message (`messageupdateflag`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -411,7 +408,7 @@ pub(crate) fn parse_offline_message(row: &HashMap<String, String>) -> OfflineMes
     }
 }
 
-/// 列出当前客户端离线信箱中的消息摘要（`messagelist`）；1281 返回空列表。
+/// List message summaries in the current client's offline mailbox (`messagelist`); 1281 returns an empty list.
 pub async fn list_messages(client: &Client) -> Result<Vec<OfflineMessage>, Error> {
     let rows = match client
         .exec_command_with_response("messagelist", QUERY_TIMEOUT_MS)
@@ -430,7 +427,7 @@ pub(crate) fn build_get_message_command(message_id: u64) -> String {
     build_command_ordered("messageget", &[("msgid", &message_id.to_string())])
 }
 
-/// 读取单条离线消息及其正文（`messageget`）。
+/// Read one offline message and its body (`messageget`).
 pub async fn get_message(client: &Client, message_id: u64) -> Result<OfflineMessage, Error> {
     let cmd = build_get_message_command(message_id);
     let rows = client
@@ -455,7 +452,7 @@ pub(crate) fn build_send_offline_message_command(
     )
 }
 
-/// 按接收方 UID 投递一条离线消息（`messageadd`）。
+/// Deliver an offline message by recipient UID (`messageadd`).
 pub async fn send_offline_message(
     client: &Client,
     uid: &str,
@@ -470,7 +467,7 @@ pub(crate) fn build_delete_message_command(message_id: u64) -> String {
     build_command_ordered("messagedel", &[("msgid", &message_id.to_string())])
 }
 
-/// 删除单条离线消息（`messagedel`）。
+/// Delete one offline message (`messagedel`).
 pub async fn delete_message(client: &Client, message_id: u64) -> Result<(), Error> {
     let cmd = build_delete_message_command(message_id);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
@@ -486,7 +483,7 @@ pub(crate) fn build_update_message_flag_command(message_id: u64, flags: MessageF
     )
 }
 
-/// 更新离线消息的已读/未读状态（`messageupdateflag`）。
+/// Update an offline message's read state (`messageupdateflag`).
 pub async fn update_message_flag(
     client: &Client,
     message_id: u64,
@@ -498,7 +495,7 @@ pub async fn update_message_flag(
 
 // ---- Server log ------------------------------------------------------------
 
-/// 服务器日志分页读取结果（`logview`）。
+/// One page of server log (`logview`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -510,20 +507,20 @@ pub struct LogPage {
     pub file_size: u64,
 }
 
-/// `view_log` 参数（`logview`）。
+/// `view_log` arguments (`logview`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct LogViewOptions {
-    /// 读取行数上限（最大 100）；`None` 或 `Some(0)` 省略 `lines`。
+    /// Maximum lines to read (capped at 100); `None` or `Some(0)` omits `lines`.
     pub lines: Option<u32>,
-    /// 是否从 `begin_pos` 倒序读取（最新行在前）；默认 `false`，始终发送 `reverse=0|1`。
+    /// Whether to read backwards from `begin_pos` (newest first); defaults to `false`; `reverse=0|1` is always sent.
     pub reverse: bool,
-    /// 是否读取实例级日志而非虚拟服务器日志；默认 `false`，始终发送 `instance=0|1`。
+    /// Whether to read the instance log instead of the virtual server log; defaults to `false`; `instance=0|1` is always sent.
     pub instance: bool,
-    /// 起始字节偏移（`begin_pos`）；`None` 时省略由服务端决定。
+    /// Start byte offset (`begin_pos`); omitted when `None`, letting the server decide.
     pub begin_pos: Option<u64>,
 }
 
@@ -563,13 +560,11 @@ pub(crate) fn parse_log_page(rows: &[HashMap<String, String>]) -> Result<LogPage
         last_position: helpers::parse_u64_num(
             first.get("last_pos").map(String::as_str).unwrap_or(""),
         ),
-        file_size: helpers::parse_u64_num(
-            first.get("file_size").map(String::as_str).unwrap_or(""),
-        ),
+        file_size: helpers::parse_u64_num(first.get("file_size").map(String::as_str).unwrap_or("")),
     })
 }
 
-/// 读取一页服务器日志（`logview`）；1281 返回空 [`LogPage`]。
+/// Read one page of the server log (`logview`); 1281 returns an empty [`LogPage`].
 pub async fn view_log(client: &Client, options: LogViewOptions) -> Result<LogPage, Error> {
     let cmd = build_view_log_command(options);
     let rows = match client
@@ -590,7 +585,7 @@ pub(crate) fn build_add_log_command(level: LogLevel, message: &str) -> String {
     build_command_ordered("logadd", &[("loglevel", lvl.as_str()), ("logmsg", message)])
 }
 
-/// 向服务器日志写入一条自定义记录（`logadd`）。
+/// Append a custom entry to the server log (`logadd`).
 pub async fn add_log(client: &Client, level: LogLevel, message: &str) -> Result<(), Error> {
     let cmd = build_add_log_command(level, message);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
@@ -785,11 +780,7 @@ mod tests {
         // Offline messages
         assert_eq!(build_get_message_command(9), "messageget msgid=9");
         assert_eq!(
-            build_send_offline_message_command(
-                "IsrCF7/88rjdAJVDF1E5cqlQRDY=",
-                "hi",
-                "hello there"
-            ),
+            build_send_offline_message_command("IsrCF7/88rjdAJVDF1E5cqlQRDY=", "hi", "hello there"),
             "messageadd cluid=IsrCF7\\/88rjdAJVDF1E5cqlQRDY= subject=hi message=hello\\sthere"
         );
         assert_eq!(build_delete_message_command(9), "messagedel msgid=9");

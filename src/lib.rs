@@ -46,6 +46,9 @@ mod view;
 mod errors;
 mod types;
 
+#[cfg(test)]
+mod repo_contract;
+
 #[cfg(feature = "open-protocol")]
 pub mod open_protocol;
 
@@ -75,25 +78,24 @@ pub use types::{
     ChannelDescriptionChangedEvent, ChannelEditProperties, ChannelEditedEvent, ChannelGroup,
     ChannelGroupClientListOptions, ChannelGroupMembership, ChannelInfo, ChannelListOptions,
     ChannelMatch, ChannelMovedEvent, ChannelPasswordChangedEvent, ChannelSubscribedEvent,
-    ChannelUnsubscribedEvent, ClientChanges, ClientChannelGroupChangedEvent,
-    ClientChatClosedEvent, ClientChatComposingEvent, ClientConnectionInfo, ClientDatabaseName,
-    ClientEditProperties, ClientEnterEvent, ClientFindOptions, ClientInfo, ClientLeftViewEvent,
-    ClientListOptions, ClientMatch, ClientMovedEvent, ClientOptions, ClientServerGroupEvent,
-    ClientTraffic, ClientTrafficByClass, ClientType, ClientUidInfo, ClientUpdateProperties,
-    ClientUpdatedEvent, ClientsKickOptions, ClientsMoveOptions, Codec, CodecEncryptionMode,
-    CommandMiddleware, CompleteS3UploadOptions, ConnectedEvent, ConsoleLogger as consoleLogger,
-    DisconnectedEvent, EscapedString, Event, EventMiddleware, FileDownloadInfo,
-    FileDownloadOptions, FileEntry, FileOptions, FileRenameOptions, FileTransferProgress,
-    FileTransferStatusInfo, FileTransferStopOptions, FileTreeEntry, FileTreeOptions,
-    FileUploadInfo, FileUploadOptions, GroupAutoUpdateType, GroupNameMode, GroupType,
-    GroupWhisperScope, GroupWhisperTarget, GroupWhisperType, HostMessageMode, KickReason,
-    KickedEvent, LogLevel, Logger, NoopLogger as noopLogger, Patch, PermissionTarget,
-    PluginCommandEvent, PluginCommandTarget, PokeEvent, PrivilegeKeyType, Reason,
-    ReconnectOptions, ResolvedAddr, S3FileDownloadInfo, S3FileEntry, S3FileOptions, S3FileRename,
-    S3FileUploadInfo, S3UploadResult, ServerConnectionInfo, ServerEditProperties,
-    ServerEditedEvent, ServerGroup, ServerGroupMember, ServerGroupRef, ServerInfo, ShouldRetryFn,
-    TextMessage, TextMessageTarget, ViewChangedEvent, ViewReadyEvent, ViewStatus,
-    VirtualServerStatus, VoiceData, WhisperTargets,
+    ChannelUnsubscribedEvent, ClientChanges, ClientChannelGroupChangedEvent, ClientChatClosedEvent,
+    ClientChatComposingEvent, ClientConnectionInfo, ClientDatabaseName, ClientEditProperties,
+    ClientEnterEvent, ClientFindOptions, ClientInfo, ClientLeftViewEvent, ClientListOptions,
+    ClientMatch, ClientMovedEvent, ClientOptions, ClientServerGroupEvent, ClientTraffic,
+    ClientTrafficByClass, ClientType, ClientUidInfo, ClientUpdateProperties, ClientUpdatedEvent,
+    ClientsKickOptions, ClientsMoveOptions, Codec, CodecEncryptionMode, CommandMiddleware,
+    CompleteS3UploadOptions, ConnectedEvent, ConsoleLogger as consoleLogger, DisconnectedEvent,
+    EscapedString, Event, EventMiddleware, FileDownloadInfo, FileDownloadOptions, FileEntry,
+    FileOptions, FileRenameOptions, FileTransferProgress, FileTransferStatusInfo,
+    FileTransferStopOptions, FileTreeEntry, FileTreeOptions, FileUploadInfo, FileUploadOptions,
+    GroupAutoUpdateType, GroupNameMode, GroupType, GroupWhisperScope, GroupWhisperTarget,
+    GroupWhisperType, HostMessageMode, KickReason, KickedEvent, LogLevel, Logger,
+    NoopLogger as noopLogger, Patch, PermissionTarget, PluginCommandEvent, PluginCommandTarget,
+    PokeEvent, PrivilegeKeyType, Reason, ReconnectOptions, ResolvedAddr, S3FileDownloadInfo,
+    S3FileEntry, S3FileOptions, S3FileRename, S3FileUploadInfo, S3UploadResult,
+    ServerConnectionInfo, ServerEditProperties, ServerEditedEvent, ServerGroup, ServerGroupMember,
+    ServerGroupRef, ServerInfo, ShouldRetryFn, TextMessage, TextMessageTarget, ViewChangedEvent,
+    ViewReadyEvent, ViewStatus, VirtualServerStatus, VoiceData, WhisperTargets,
 };
 
 pub use discovery::{Resolver, lookup_tsdns, lookup_tsdns as lookupTSDNS};
@@ -101,8 +103,8 @@ pub use discovery::{Resolver, lookup_tsdns, lookup_tsdns as lookupTSDNS};
 pub use reconnect::{
     DEFAULT_RECONNECT_FACTOR, DEFAULT_RECONNECT_INITIAL_DELAY_MS, DEFAULT_RECONNECT_JITTER,
     DEFAULT_RECONNECT_MAX_ATTEMPTS, DEFAULT_RECONNECT_MAX_DELAY_MS, backoff_delay,
-    backoff_delay as backoffDelay, default_should_retry, default_should_retry as defaultShouldRetry,
-    validate_reconnect_options,
+    backoff_delay as backoffDelay, default_should_retry,
+    default_should_retry as defaultShouldRetry, validate_reconnect_options,
 };
 
 pub use view::{
@@ -246,16 +248,17 @@ pub use api::{
     init_file_download, init_file_download as initFileDownload, init_file_upload,
     init_file_upload as initFileUpload, iterate_client_database,
     iterate_client_database as iterateClientDatabase, kick_clients, kick_clients as kickClients,
-    list_active_transfers, list_active_transfers as listActiveTransfers,
-    list_all_client_database, list_all_client_database as listAllClientDatabase, list_api_keys,
-    list_api_keys as listAPIKeys, list_api_keys as listApiKeys, list_bans, list_bans as listBans,
+    list_active_transfers, list_active_transfers as listActiveTransfers, list_all_client_database,
+    list_all_client_database as listAllClientDatabase, list_api_keys, list_api_keys as listAPIKeys,
+    list_api_keys as listApiKeys, list_bans, list_bans as listBans,
     list_channel_client_permissions,
     list_channel_client_permissions as listChannelClientPermissions, list_channel_group_clients,
     list_channel_group_clients as listChannelGroupClients, list_channel_group_permissions,
     list_channel_group_permissions as listChannelGroupPermissions, list_channel_groups,
     list_channel_groups as listChannelGroups, list_channel_permissions,
-    list_channel_permissions as listChannelPermissions, list_channels, list_channels as listChannels,
-    list_client_database, list_client_database as listClientDatabase, list_client_permissions,
+    list_channel_permissions as listChannelPermissions, list_channels,
+    list_channels as listChannels, list_client_database,
+    list_client_database as listClientDatabase, list_client_permissions,
     list_client_permissions as listClientPermissions, list_clients, list_clients as listClients,
     list_complaints, list_complaints as listComplaints, list_custom_properties,
     list_custom_properties as listCustomProperties, list_files, list_files as listFiles,
@@ -312,9 +315,9 @@ pub use api::{
     UploadS3FileOptions, complete_s3_file_upload, complete_s3_file_upload as completeS3FileUpload,
     delete_s3_file, delete_s3_file as deleteS3File, download_s3_avatar,
     download_s3_avatar as downloadS3Avatar, download_s3_file, download_s3_file as downloadS3File,
-    download_s3_file_data, download_s3_file_data as downloadS3FileData,
-    download_s3_file_to_writer, download_s3_file_to_writer as downloadS3FileToWriter,
-    download_s3_icon, download_s3_icon as downloadS3Icon, init_s3_file_download,
+    download_s3_file_data, download_s3_file_data as downloadS3FileData, download_s3_file_to_writer,
+    download_s3_file_to_writer as downloadS3FileToWriter, download_s3_icon,
+    download_s3_icon as downloadS3Icon, init_s3_file_download,
     init_s3_file_download as initS3FileDownload, init_s3_file_upload,
     init_s3_file_upload as initS3FileUpload, list_s3_files, list_s3_files as listS3Files,
     remove_s3_avatar, remove_s3_avatar as removeS3Avatar, remove_s3_icon,

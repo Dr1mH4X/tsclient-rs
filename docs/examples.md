@@ -1,5 +1,7 @@
 # Examples
 
+[Back to README](../README.md)
+
 ## Quick Start
 
 ```rust
@@ -291,9 +293,9 @@ client.on_client_chat_composing(Arc::new(|event| {
 }));
 ```
 
-## OpenProtocol（`open-protocol` feature）
+## OpenProtocol (`open-protocol` feature)
 
-运行完整示例：`cargo run --example open_protocol_bot --features open-protocol`
+Run the full example: `cargo run --example open_protocol_bot --features open-protocol`
 
 ```rust
 use tsclient_rs::open_protocol::{
@@ -409,9 +411,9 @@ impl CommandMiddleware for LogMiddleware {
 client.use_command_middleware(vec![Box::new(LogMiddleware)]);
 ```
 
-## 只读频道图标调试
+## Read-only channel icon debugging
 
-`examples/channel_icons.rs` 从欢迎目录读取频道图标 id，逐个下载唯一的自定义图标；它不上传文件或修改服务器。服务器地址和输出目录从环境变量传入，不会保存身份私钥。
+`examples/channel_icons.rs` reads channel icon IDs from the welcome view and downloads each unique custom icon; it does not upload files or modify the server. The server address and output directory come from environment variables, and no identity private key is stored.
 
 ```sh
 TS_ICON_SERVER=127.0.0.1:9987 \
@@ -419,20 +421,20 @@ TS_ICON_OUTPUT_DIR=/tmp/channel-icons \
 cargo run --example channel_icons
 ```
 
-文件传输默认自动复用当前连接主机（`client.host()`）；若需要显式覆盖传输主机，可通过 `TS_ICON_HOST` 指定 `AvatarTransferOptions.host`。示例将 `max_size` 限制为 1 MiB。
+File transfer reuses the current connection host (`client.host()`) by default; set `TS_ICON_HOST` to override `AvatarTransferOptions.host`. The example caps `max_size` at 1 MiB.
 
-## 读取服务器报告的权限与权限管理
+## Reading server permissions and managing them
 
-可通过 `client.list_permissions()` 读取服务器完整权限目录，或通过 `client.get_own_permission("i_client_move_power")` / `client.get_own_permissions(&[...])` 查询当前连接解析后的有效权限；对于服务器组、频道组、频道、客户端及频道客户端，可直接使用统一标识 `PermissionKey`（`u32` 或 `&str`）进行增删查：
+Use `client.list_permissions()` for the full server permission catalog, or `client.get_own_permission("i_client_move_power")` / `client.get_own_permissions(&[...])` for the effective permissions of the current connection. For server groups, channel groups, channels, clients, and channel clients, pass a unified `PermissionKey` (`u32` or `&str`) to add, delete, or query:
 
 ```rust
 use tsclient_rs::*;
 
-// 查询目录与自身有效权限
+// Query the catalog and own effective permissions
 let catalogue = client.list_permissions().await?;
 let own = client.get_own_permission("i_client_talk_power").await?;
 
-// 为服务器组批量设置权限，并查询带符号名的权限列表
+// Set permissions on a server group in bulk and read back the named list
 client
     .add_server_group_permissions(
         6,
@@ -444,13 +446,13 @@ let perms = client
     .list_server_group_permissions(6, PermissionListOptions { permsid: true })
     .await?;
 
-// 分页遍历离线客户端数据库
+// Page through the offline client database
 let mut pager = client.iterate_client_database(PagingOptions::default())?;
 while let Some(entry) = pager.next().await? {
     println!("cldbid={} nick={}", entry.database_id, entry.nickname);
 }
 
-// 创建带自定义属性的特权密钥与临时密码
+// Create a privilege key and a temp password with custom properties
 let token = client
     .add_privilege_key(
         &PrivilegeKeyOptions::server_group(6)
@@ -471,7 +473,7 @@ client
     })
     .await?;
 
-// 读取服务器日志与离线信箱
+// Read server logs and the offline mailbox
 let log_page = client
     .view_log(LogViewOptions {
         lines: Some(20),
@@ -483,14 +485,14 @@ let log_page = client
 let inbox = client.list_messages().await?;
 ```
 
-`Error::ServerError` 的 `extra_message` 可读取服务端附加说明（可使用 `flood_wait_ms(&err)` 解析 524 等待毫秒数）。命令执行器自动处理带等待时间的防刷拒绝；超时或没有等待时间的拒绝直接返回，不重发已执行结果未知的请求。
+`Error::ServerError` exposes the server's `extra_message` (use `flood_wait_ms(&err)` to parse the 524 wait in milliseconds). The command runner handles flood rejections that include a wait; timeouts and rejections without a wait return directly and never resend a command whose result is unknown.
 
-## TS6 屏幕共享控制面（`stream` feature）
+## TS6 screen-sharing control plane (`stream` feature)
 
-库负责控制命令与 SDP/ICE 透传，媒体由调用方的 WebRTC 栈处理。仓库提供两个可运行示例，使用 `webrtc` crate 并需要 `stream-example` feature：
+The library owns control commands and SDP/ICE pass-through; the caller's WebRTC stack owns media. Two runnable examples use the `webrtc` crate and need the `stream-example` feature:
 
-- [`examples/stream_publish.rs`](../examples/stream_publish.rs)：VP8 IVF 发布端，处理观看申请、answer、ICE 与断流。
-- [`examples/stream_watch.rs`](../examples/stream_watch.rs)：观看端，打印轨道与 RTP 包计数。
+- [`examples/stream_publish.rs`](../examples/stream_publish.rs): VP8 IVF publisher, handles watch requests, answers, ICE, and stream end.
+- [`examples/stream_watch.rs`](../examples/stream_watch.rs): viewer, prints tracks and RTP packet counts.
 
 ```sh
 ffmpeg -f avfoundation -framerate 30 -i "1:none" -t 30 \
@@ -501,7 +503,7 @@ TEAMSPEAK_ADDR=127.0.0.1:9987 \
   cargo run --example stream_watch --features stream-example
 ```
 
-发布端先生成 offer 再接受申请，视频 MID 0、音频 MID 1，且始终保留 `m=audio`：
+The publisher creates the offer first, then accepts requests. Video MID is 0, audio MID is 1, and `m=audio` is always present:
 
 ```rust
 use tsclient_rs::stream::{PeerEvent, PublishOptions, PublishedStreamEvent};
@@ -526,6 +528,6 @@ if let Some(PublishedStreamEvent::Request(request)) = requests.recv().await {
 # }
 ```
 
-观看端的初始 offer 用 `view.offer()` 读取，answer 生成后交给 `view.answer()`，本地 ICE 在 answer 发出后再 trickle。
+Read the viewer's initial offer with `view.offer()`, pass a generated answer to `view.answer()`, and trickle local ICE after the answer is sent.
 
-发送前按转义后 UTF-8 字节检查 9 150 字节上限，超出返回 `StreamPayloadTooLargeError`；缺少 `m=audio` 时发出 `OfferWithoutAudio` 警告但仍发送。`client_is_streaming` 清除后等待 2 秒 `notifystreamstopped`，期间到达的新流会取消清理；本端 `clid` 与本地发布流不清。完整契约与媒体层约束见 [TS6 屏幕共享](stream.md)。
+The escaped UTF-8 byte length is checked against the 9,150-byte limit before sending; exceeding it returns `StreamPayloadTooLargeError`. A missing `m=audio` emits an `OfferWithoutAudio` warning but still sends. After `client_is_streaming` clears, the client waits 2 seconds for `notifystreamstopped`; a new stream that arrives meanwhile cancels the cleanup, and the local `clid` and locally published streams are never cleaned. Full contract and media constraints: [TS6 screen sharing](stream.md).

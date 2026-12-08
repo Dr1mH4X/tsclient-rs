@@ -112,8 +112,11 @@ impl Crypt {
         let omega_bytes = base64_decode(omega)
             .ok_or_else(|| Error::Handshake(HandshakeError::new("invalid omega base64")))?;
 
-        let server_pub = super::identity::import_public_key(&omega_bytes)
-            .map_err(|e| Error::Handshake(HandshakeError::new(format!("invalid server public key: {e}"))))?;
+        let server_pub = super::identity::import_public_key(&omega_bytes).map_err(|e| {
+            Error::Handshake(HandshakeError::new(format!(
+                "invalid server public key: {e}"
+            )))
+        })?;
         let shared_secret = self.get_shared_secret(&server_pub)?;
 
         self.set_shared_secret(&alpha_bytes, &beta_bytes, &shared_secret)?;
@@ -208,7 +211,8 @@ impl Crypt {
             return Ok((plaintext.to_vec(), self.fake_signature.clone()));
         }
 
-        let (key, nonce) = self.get_key_nonce(false, packet_id, generation_id, packet_type, dummy)?;
+        let (key, nonce) =
+            self.get_key_nonce(false, packet_id, generation_id, packet_type, dummy)?;
         let eax = EAX::new(&key)?;
         Ok(eax.encrypt(&nonce, header, plaintext))
     }
@@ -235,7 +239,8 @@ impl Crypt {
             return Ok(ciphertext.to_vec());
         }
 
-        let (key, nonce) = self.get_key_nonce(true, packet_id, generation_id, packet_type, dummy)?;
+        let (key, nonce) =
+            self.get_key_nonce(true, packet_id, generation_id, packet_type, dummy)?;
         let eax = EAX::new(&key)?;
         eax.decrypt(&nonce, header, ciphertext, tag)
     }
@@ -245,8 +250,9 @@ impl Crypt {
 
         let secret = SecretKey::from_slice(&self.identity.private_key)
             .map_err(|_| Error::Handshake(HandshakeError::new("invalid client private key")))?;
-        let pub_key = PublicKey::from_sec1_bytes(server_pub)
-            .map_err(|_| Error::Handshake(HandshakeError::new("invalid server public key point")))?;
+        let pub_key = PublicKey::from_sec1_bytes(server_pub).map_err(|_| {
+            Error::Handshake(HandshakeError::new("invalid server public key point"))
+        })?;
         let shared_point =
             p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), pub_key.as_affine());
         let raw_secret = shared_point.raw_secret_bytes();
@@ -380,6 +386,9 @@ mod tests {
 
         let second = crypt.get_key_nonce(true, 1, 0, 2, false).unwrap();
         assert_ne!(second, first);
-        assert_eq!(second, reference.get_key_nonce(true, 1, 0, 2, false).unwrap());
+        assert_eq!(
+            second,
+            reference.get_key_nonce(true, 1, 0, 2, false).unwrap()
+        );
     }
 }

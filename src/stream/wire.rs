@@ -8,7 +8,7 @@ use super::types::{
     StreamTransport,
 };
 
-/// 校验并构造已转义的命令行；超过 [`MAX_COMMAND_LINE_BYTES`] 时在发送前拒绝。
+/// Validate and build an escaped command line; rejects before sending when it exceeds [`MAX_COMMAND_LINE_BYTES`].
 pub(crate) fn encode_checked_command(
     command: &str,
     params: &[(&str, &str)],
@@ -26,7 +26,7 @@ pub(crate) fn encode_checked_command(
     Ok(line)
 }
 
-/// 构造 `setupstream` 命令（包含服务端要求的全部 7 个参数，固定 P2P `mode=1`）。
+/// Build `setupstream` with all 7 parameters the server requires and fixed P2P `mode=1`.
 pub(crate) fn build_setup_command(options: &PublishOptions) -> Result<String, StreamError> {
     let Some(source) = options.source.known_wire_code() else {
         return Err(StreamError::InvalidOption(format!(
@@ -66,7 +66,7 @@ pub(crate) fn build_setup_command(options: &PublishOptions) -> Result<String, St
     )
 }
 
-/// 构造 `joinstreamrequest`（`remove=false` 加入，`remove=true` 离开或撤回）。
+/// Build `joinstreamrequest` (`remove=false` joins, `remove=true` leaves or withdraws).
 pub(crate) fn build_join_command(
     id: &str,
     streamer: i32,
@@ -86,7 +86,7 @@ pub(crate) fn build_join_command(
     )
 }
 
-/// 构造 `respondjoinstreamrequest`（拒绝时必须传空 `offer`）。
+/// Build `respondjoinstreamrequest` (an empty `offer` is required when denying).
 pub(crate) fn build_respond_command(
     id: &str,
     viewer: i32,
@@ -108,7 +108,7 @@ pub(crate) fn build_respond_command(
     )
 }
 
-/// 构造 `streamsignaling` 命令（透传 JSON 信令字符串）。
+/// Build `streamsignaling` (pass-through JSON signaling string).
 pub(crate) fn build_signal_command(id: &str, peer: i32, json: &str) -> Result<String, StreamError> {
     let clid_str = peer.to_string();
     encode_checked_command(
@@ -117,13 +117,13 @@ pub(crate) fn build_signal_command(id: &str, peer: i32, json: &str) -> Result<St
     )
 }
 
-/// 构造 `stopstream` 命令。
+/// Build `stopstream`.
 pub(crate) fn build_stop_command(id: &str, reason: u32) -> Result<String, StreamError> {
     let reason_str = reason.to_string();
     encode_checked_command("stopstream", &[("id", id), ("reason", reason_str.as_str())])
 }
 
-/// 构造 `removeclientfromstream` 命令（将指定观众移出流）。
+/// Build `removeclientfromstream` (remove a viewer from the stream).
 pub(crate) fn build_remove_client_command(
     id: &str,
     viewer: i32,
@@ -141,7 +141,7 @@ pub(crate) fn build_remove_client_command(
     )
 }
 
-/// 构造 `requeststreaminfo` 命令。
+/// Build `requeststreaminfo`.
 pub(crate) fn build_info_command(clid: i32) -> Result<String, StreamError> {
     let clid_str = clid.to_string();
     encode_checked_command("requeststreaminfo", &[("clid", clid_str.as_str())])
@@ -149,22 +149,22 @@ pub(crate) fn build_info_command(clid: i32) -> Result<String, StreamError> {
 
 // ---- Signalling JSON --------------------------------------------------------
 
-/// 编码自定义信令 JSON 文本。
+/// Encode custom signaling JSON text.
 pub(crate) fn encode_signal(cmd: &str, args: &serde_json::Value) -> String {
     serde_json::json!({ "cmd": cmd, "args": args }).to_string()
 }
 
-/// 编码 SDP answer 信令。
+/// Encode an SDP answer signal.
 pub(crate) fn answer_json(sdp: &str) -> String {
     serde_json::json!({ "cmd": "answer", "args": { "answer": sdp } }).to_string()
 }
 
-/// 编码重协商 SDP offer 信令。
+/// Encode a renegotiation SDP offer signal.
 pub(crate) fn offer_json(sdp: &str) -> String {
     serde_json::json!({ "cmd": "offer", "args": { "offer": sdp } }).to_string()
 }
 
-/// 编码 ICE Candidate 信令；`sdp_mid` 或 `sdp_m_line_index` 为 `None` 时省略对应键。
+/// Encode an ICE candidate signal; omits `sdp_mid` or `sdp_m_line_index` when `None`.
 pub(crate) fn candidate_json(candidate: &IceCandidate) -> String {
     let mut args = serde_json::Map::new();
     args.insert(
@@ -184,7 +184,7 @@ pub(crate) fn candidate_json(candidate: &IceCandidate) -> String {
     .to_string()
 }
 
-/// 解析 `notifystreamsignaling` 的信令消息分类。
+/// Classification of a `notifystreamsignaling` message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedSignal {
     Offer(String),
@@ -220,7 +220,7 @@ fn json_u16_lenient(value: &serde_json::Value) -> Option<u16> {
     }
 }
 
-/// 解析 `notifystreamsignaling` 的 `json` 字段；无法识别或非 JSON 时作为 [`RawSignal`] 透传。
+/// Parse the `json` field of `notifystreamsignaling`; unrecognized or non-JSON input passes through as [`RawSignal`].
 pub fn parse_signal(json: &str) -> ParsedSignal {
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json) else {
         return ParsedSignal::Raw(RawSignal {
@@ -331,8 +331,8 @@ fn parse_uint16_clid(raw: Option<&String>) -> Option<i32> {
     s.parse::<u16>().ok().map(i32::from)
 }
 
-/// 从 `notifystreamstarted` 或 `notifystreaminfo` 参数构建 [`StreamInfo`]，并与已有信息合并。
-/// 对于不含 `id` 的空 `notifystreaminfo` 响应返回 `None`。
+/// Build [`StreamInfo`] from `notifystreamstarted` or `notifystreaminfo` parameters and merge with known info.
+/// Returns `None` for an empty `notifystreaminfo` response without an `id`.
 pub(crate) fn stream_info_from(
     params: &HashMap<String, String>,
     known: Option<&StreamInfo>,
@@ -386,17 +386,17 @@ pub(crate) fn stream_info_from(
     })
 }
 
-/// 从通知参数读取指定字段的客户端 ID；缺失或非法时返回 `0`。
+/// Read a client ID field from notification parameters; `0` when missing or invalid.
 pub(crate) fn client_of(params: &HashMap<String, String>, key: &str) -> i32 {
     parse_uint16_clid(params.get(key)).unwrap_or(0)
 }
 
-/// 从 `notifystreamstopped` 读取停止原因码；缺失或越界时返回 `0`。
+/// Read the stop reason code from `notifystreamstopped`; `0` when missing or out of range.
 pub(crate) fn reason_of(params: &HashMap<String, String>) -> u32 {
     parse_wire_u32(params.get("reason"), None).unwrap_or(0)
 }
 
-/// 检查 SDP 文本中是否包含音频媒体段（任意行以 `m=audio ` 或 `m=audio\t` 开头）。
+/// Whether the SDP text has an audio media section (any line starting with `m=audio ` or `m=audio\t`).
 pub fn has_audio_section(sdp: &str) -> bool {
     sdp.split('\n')
         .any(|line| line.starts_with("m=audio ") || line.starts_with("m=audio\t"))

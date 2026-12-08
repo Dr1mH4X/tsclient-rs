@@ -339,7 +339,9 @@ async fn wait_handshake(
                 }
             }
         },
-        (None, None) => HandshakeWait::Settled(connect_rx.await.unwrap_or(Err(Error::NotConnected))),
+        (None, None) => {
+            HandshakeWait::Settled(connect_rx.await.unwrap_or(Err(Error::NotConnected)))
+        }
     }
 }
 

@@ -124,7 +124,7 @@ pub(crate) fn build_verify_channel_password_command(channel_id: u64, password: &
     )
 }
 
-/// 校验频道明文密码（`verifychannelpassword`）；发包前自动经 `hash_password` 哈希，错误码 781 转为 `Ok(false)`。
+/// Verify a channel plaintext password (`verifychannelpassword`); hashed with `hash_password` before sending. Error 781 becomes `Ok(false)`.
 pub async fn verify_channel_password(
     client: &Client,
     channel_id: u64,
@@ -182,7 +182,7 @@ pub(crate) fn extract_created_channel_id(rows: &[HashMap<String, String>]) -> Op
         .map(|raw| helpers::parse_u64(raw))
 }
 
-/// 创建频道并返回新频道 id（`channelcreate`）；若服务端未直接回传 `cid`，自动通过 `list_channels` 按同父同名兜底恢复。
+/// Create a channel and return its id (`channelcreate`); when the server does not return `cid`, recover it with `list_channels` by matching parent and name.
 pub async fn create_channel(
     client: &Client,
     properties: &ChannelCreateProperties,
@@ -209,10 +209,7 @@ pub async fn create_channel(
         })
 }
 
-pub(crate) fn build_edit_channel_command(
-    channel_id: u64,
-    props: &ChannelEditProperties,
-) -> String {
+pub(crate) fn build_edit_channel_command(channel_id: u64, props: &ChannelEditProperties) -> String {
     let mut params: Vec<(String, String)> = vec![("cid".into(), channel_id.to_string())];
     if let Some(ref name) = props.name {
         params.push(("channel_name".into(), name.clone()));
@@ -247,7 +244,7 @@ pub(crate) fn build_edit_channel_command(
     build_command_owned("channeledit", &params)
 }
 
-/// 修改频道属性（`channeledit`）；仅发送已设置字段，`password` 自动哈希且 `Some("")` 清空密码。
+/// Edit channel properties (`channeledit`); only set fields are sent, `password` is hashed automatically, and `Some("")` clears it.
 pub async fn edit_channel(
     client: &Client,
     channel_id: u64,
@@ -260,10 +257,13 @@ pub async fn edit_channel(
 pub(crate) fn build_delete_channel_command(channel_id: u64, force: bool) -> String {
     let cid = channel_id.to_string();
     let force_str = if force { "1" } else { "0" };
-    build_command_ordered("channeldelete", &[("cid", cid.as_str()), ("force", force_str)])
+    build_command_ordered(
+        "channeldelete",
+        &[("cid", cid.as_str()), ("force", force_str)],
+    )
 }
 
-/// 删除频道（`channeldelete`）；`force=true` 允许踢出频道内成员并强制删除。
+/// Delete a channel (`channeldelete`); `force=true` kicks remaining members and deletes anyway.
 pub async fn delete_channel(client: &Client, channel_id: u64, force: bool) -> Result<(), Error> {
     let cmd = build_delete_channel_command(channel_id, force);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
@@ -284,7 +284,7 @@ pub(crate) fn build_move_channel_command(
     build_command_owned("channelmove", &params)
 }
 
-/// 移动频道到新的父频道下并可选调整同级排序（`channelmove`）。
+/// Move a channel under a new parent and optionally reorder siblings (`channelmove`).
 pub async fn move_channel(
     client: &Client,
     channel_id: u64,
@@ -308,7 +308,7 @@ pub(crate) fn parse_channel_matches(rows: &[HashMap<String, String>]) -> Vec<Cha
         .collect()
 }
 
-/// 按名称子串搜索频道（`channelfind`）；无匹配（错误码 768 / 1281）返回空列表。
+/// Search channels by name substring (`channelfind`); no match (errors 768 / 1281) returns an empty list.
 pub async fn find_channels(client: &Client, pattern: &str) -> Result<Vec<ChannelMatch>, Error> {
     let cmd = build_find_channels_command(pattern);
     let data = match client
@@ -381,7 +381,7 @@ pub(crate) fn build_list_channels_command(options: ChannelListOptions) -> String
     parts.join(" ")
 }
 
-/// 列出服务器上全部频道，按 [`ChannelListOptions`] 控制附加字段（默认全开）；空结果（1281）返回空列表。
+/// List every channel on the server, with extra fields controlled by [`ChannelListOptions`] (all on by default); an empty result (1281) returns an empty list.
 pub async fn list_channels(
     client: &Client,
     options: ChannelListOptions,
@@ -400,28 +400,28 @@ pub async fn list_channels(
     Ok(data.iter().filter_map(parse_channel).collect())
 }
 
-/// 订阅单个频道以接收该频道内的客户端名册与变更通知（`channelsubscribe`）。
+/// Subscribe to one channel to receive its client roster and change notifications (`channelsubscribe`).
 pub async fn subscribe_channel(client: &Client, channel_id: u64) -> Result<(), Error> {
     let cid = channel_id.to_string();
     let cmd = build_command_ordered("channelsubscribe", &[("cid", cid.as_str())]);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
-/// 取消订阅单个频道（`channelunsubscribe`）。
+/// Unsubscribe from one channel (`channelunsubscribe`).
 pub async fn unsubscribe_channel(client: &Client, channel_id: u64) -> Result<(), Error> {
     let cid = channel_id.to_string();
     let cmd = build_command_ordered("channelunsubscribe", &[("cid", cid.as_str())]);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
-/// 订阅服务器上全部频道（`channelsubscribeall`）。
+/// Subscribe to every channel on the server (`channelsubscribeall`).
 pub async fn subscribe_all_channels(client: &Client) -> Result<(), Error> {
     client
         .exec_command("channelsubscribeall", CMD_TIMEOUT_MS)
         .await
 }
 
-/// 取消订阅除当前所在频道外的全部频道（`channelunsubscribeall`）。
+/// Unsubscribe from every channel except the current one (`channelunsubscribeall`).
 pub async fn unsubscribe_all_channels(client: &Client) -> Result<(), Error> {
     client
         .exec_command("channelunsubscribeall", CMD_TIMEOUT_MS)

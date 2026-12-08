@@ -26,7 +26,7 @@ struct IdentityWirePayload {
     app_version: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     capabilities: Vec<String>,
-    /// 仅作用于 `announce`：为 `true` 时通知接收方只更新缓存、不回发 `announce_ack`。
+    /// Applies to `announce` only: when `true`, receivers update their cache and do not reply with `announce_ack`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     noreply: bool,
 }
@@ -193,7 +193,7 @@ pub fn sanitize_bot_command_list(list: BotCommandList) -> BotCommandList {
     }
 }
 
-/// 计算指定载荷构造为完整 TS3 `plugincmd` 转义命令后的线缆字节数。
+/// Wire byte count when the payload is encoded as a full TS3 escaped `plugincmd` command.
 pub fn wire_command_len(
     plugin: &str,
     data: &str,
@@ -205,7 +205,7 @@ pub fn wire_command_len(
         .map(|line| line.len())
 }
 
-/// 判断 JSON 原文与附加 `return_code` 后的 TS3 转义线缆命令是否均严格小于 `MAX_PAYLOAD_BYTES` (1024)。
+/// Whether both the raw JSON and the TS3 escaped command with the appended `return_code` stay strictly under `MAX_PAYLOAD_BYTES` (1024).
 pub fn fits_wire_budget(
     plugin: &str,
     data: &str,
@@ -229,7 +229,7 @@ pub(crate) fn encode_identity_announce(
 }
 
 pub(crate) fn encode_identity_ack(identity: &PeerIdentity, target_id: i32) -> Option<String> {
-    // noreply 仅允许用于 announce，ack 固定为 false。
+    // noreply is only valid on announce; acks are always false.
     encode_identity_payload(
         "announce_ack",
         identity,
@@ -360,7 +360,7 @@ pub fn parse_inbound_message(plugin: &str, data: &str) -> Option<InboundMessage>
                 "announce_ack" => {
                     parse_wire_identity(&payload).map(InboundMessage::IdentityAnnounceAck)
                 }
-                // query 忽略 noreply，确保显式定向查询总是允许按冷却正常回包。
+                // query ignores noreply, so an explicit directed query can always reply within its cooldown.
                 "query" => Some(InboundMessage::IdentityQuery),
                 _ => None,
             }
@@ -442,7 +442,7 @@ mod tests {
         let ack_json = encode_identity_ack(&id, 7).expect("encode ack");
         assert!(!ack_json.contains("noreply"));
 
-        // 即使收到带 noreply 的 query 报文，也必须解析为标准 IdentityQuery
+        // Even a query payload with noreply must parse as a standard IdentityQuery
         assert_eq!(
             parse_inbound_message(
                 IDENTITY_PLUGIN,

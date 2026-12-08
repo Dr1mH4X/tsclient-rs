@@ -45,9 +45,9 @@ pub(crate) fn md5_hex(data: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// 头像文件位于频道 0，文件名根据客户端 UID 解码字节映射为 `/avatar_<a-p>`。
+/// Avatar files live in channel 0; the file name maps the decoded client UID bytes to `/avatar_<a-p>`.
 ///
-/// 支持 base64 解码后为 20 字节（TS3 SHA-1）或 32 字节（TS6 SHA-256）的 UID。
+/// Accepts UIDs that base64-decode to 20 bytes (TS3 SHA-1) or 32 bytes (TS6 SHA-256).
 pub fn avatar_file_name(uid: &str) -> Result<String, Error> {
     if uid.is_empty() {
         return Err(Error::FileTransfer("invalid base64 UID".into()));
@@ -83,7 +83,9 @@ pub(crate) async fn download_channel_zero_optional(
     file_name: &str,
     options: &AvatarTransferOptions,
 ) -> Result<Option<Vec<u8>>, Error> {
-    let max_size = options.max_size.unwrap_or(DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES);
+    let max_size = options
+        .max_size
+        .unwrap_or(DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES);
     let init_opts = FileDownloadOptions {
         password: None,
         seek_position: 0,
@@ -119,7 +121,8 @@ pub(crate) async fn download_channel_zero_optional(
     };
 
     let mut data = Vec::with_capacity(wanted as usize);
-    if let Err(failure) = download_file_data_internal(&host, &info, &mut data, &options.transfer).await
+    if let Err(failure) =
+        download_file_data_internal(&host, &info, &mut data, &options.transfer).await
     {
         if failure.should_stop_on_server() && negotiated_at.elapsed() < DIAL_CLEANUP_WINDOW {
             best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
@@ -129,10 +132,10 @@ pub(crate) async fn download_channel_zero_optional(
     Ok(Some(data))
 }
 
-/// 上传并设置本端头像，返回上传字节的小写十六进制 MD5。
+/// Upload and set the local avatar; returns the lowercase hex MD5 of the uploaded bytes.
 ///
-/// 上传名固定为 `/avatar_<md5>`（`cid=0, overwrite=1`），服务器会重命名为 `/avatar_<uid>`；
-/// `options.host` 为空时自动使用当前连接主机；`options.uid` 为空时自动使用 `client.uid()`。
+/// The upload name is always `/avatar_<md5>` (`cid=0, overwrite=1`); the server renames it to `/avatar_<uid>`.
+/// An empty `options.host` uses the current connection host; an empty `options.uid` uses `client.uid()`.
 pub async fn upload_avatar(
     client: &Client,
     data: &[u8],
@@ -198,9 +201,9 @@ pub async fn upload_avatar(
     Ok(md5)
 }
 
-/// 下载指定客户端 UID 的头像字节；若服务端无该头像（错误 2051/2054）返回 `Ok(None)`。
+/// Download the avatar bytes for a client UID; returns `Ok(None)` when the server has none (errors 2051/2054).
 ///
-/// `options.host` 为空时自动使用服务端上报 `ip` 或 `client.host()`。
+/// An empty `options.host` uses the server-reported `ip` or `client.host()`.
 pub async fn download_avatar(
     client: &Client,
     uid: &str,
@@ -210,7 +213,7 @@ pub async fn download_avatar(
     download_channel_zero_optional(client, &file_name, options).await
 }
 
-/// 删除本端头像（`ftdeletefile cid=0 name=/avatar_`）；服务器上本来没有头像时返回 `Ok(false)`。
+/// Delete the local avatar (`ftdeletefile cid=0 name=/avatar_`); returns `Ok(false)` when there was none.
 pub async fn remove_avatar(client: &Client) -> Result<bool, Error> {
     match delete_file(
         client,

@@ -11,7 +11,7 @@ use crate::types::{ServerConnectionInfo, ServerEditProperties, ServerInfo};
 
 use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS, validate_command_ident};
 
-/// 主动发送 `serverinfo` 查询虚拟服务器配置与运行态信息，并将非计数器字段合并进本地缓存。
+/// Send a `serverinfo` query for virtual server configuration and runtime state, and merge non-counter fields into the local cache.
 pub async fn get_server_info(client: &Client) -> Result<ServerInfo, Error> {
     let data = client
         .exec_command_with_response("serverinfo", QUERY_TIMEOUT_MS)
@@ -24,7 +24,7 @@ pub async fn get_server_info(client: &Client) -> Result<ServerInfo, Error> {
     Ok(crate::server_info::build_server_info(&row))
 }
 
-/// 主动发送 `servergetvariables` 刷新可变服务器属性，并返回合并后的 [`ServerInfo`]。
+/// Send `servergetvariables` to refresh mutable server properties and return the merged [`ServerInfo`].
 pub async fn get_server_variables(client: &Client) -> Result<ServerInfo, Error> {
     let data = client
         .exec_command_with_response("servergetvariables", QUERY_TIMEOUT_MS)
@@ -41,7 +41,7 @@ pub(crate) fn build_verify_server_password_command(password: &str) -> String {
     build_command_ordered("verifyserverpassword", &[("password", hashed.as_str())])
 }
 
-/// 校验服务器明文密码（`verifyserverpassword`）；发包前自动经 `hash_password` 哈希，错误码 1028 转为 `Ok(false)`。
+/// Verify a server plaintext password (`verifyserverpassword`); hashed with `hash_password` before sending. Error 1028 becomes `Ok(false)`.
 pub async fn verify_server_password(client: &Client, password: &str) -> Result<bool, Error> {
     let cmd = build_verify_server_password_command(password);
     match client.exec_command(&cmd, QUERY_TIMEOUT_MS).await {
@@ -76,7 +76,10 @@ pub(crate) fn build_edit_server_command(props: &ServerEditProperties) -> Result<
         params.push(("virtualserver_hostmessage".into(), v.clone()));
     }
     if let Some(v) = props.host_message_mode {
-        params.push(("virtualserver_hostmessage_mode".into(), (v as i32).to_string()));
+        params.push((
+            "virtualserver_hostmessage_mode".into(),
+            (v as i32).to_string(),
+        ));
     }
     if let Some(v) = props.default_server_group {
         params.push(("virtualserver_default_server_group".into(), v.to_string()));
@@ -115,7 +118,10 @@ pub(crate) fn build_edit_server_command(props: &ServerEditProperties) -> Result<
         ));
     }
     if let Some(v) = props.host_banner_mode {
-        params.push(("virtualserver_hostbanner_mode".into(), (v as i32).to_string()));
+        params.push((
+            "virtualserver_hostbanner_mode".into(),
+            (v as i32).to_string(),
+        ));
     }
     if let Some(ref v) = props.host_button_tooltip {
         params.push(("virtualserver_hostbutton_tooltip".into(), v.clone()));
@@ -234,23 +240,14 @@ pub(crate) fn build_edit_server_command(props: &ServerEditProperties) -> Result<
     Ok(build_command_owned("serveredit", &params))
 }
 
-/// 修改虚拟服务器配置（`serveredit`）；仅发送已设置字段，`password` 自动哈希且 `Some("")` 清空密码。
-pub async fn edit_server(
-    client: &Client,
-    properties: &ServerEditProperties,
-) -> Result<(), Error> {
+/// Edit virtual server configuration (`serveredit`); only set fields are sent, `password` is hashed automatically, and `Some("")` clears it.
+pub async fn edit_server(client: &Client, properties: &ServerEditProperties) -> Result<(), Error> {
     let cmd = build_edit_server_command(properties)?;
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
-pub(crate) fn parse_server_connection_info(
-    row: &HashMap<String, String>,
-) -> ServerConnectionInfo {
-    let u64_field = |key: &str| {
-        row.get(key)
-            .map(|s| helpers::parse_u64_num(s))
-            .unwrap_or(0)
-    };
+pub(crate) fn parse_server_connection_info(row: &HashMap<String, String>) -> ServerConnectionInfo {
+    let u64_field = |key: &str| row.get(key).map(|s| helpers::parse_u64_num(s)).unwrap_or(0);
     let f64_field = |key: &str| row.get(key).map(|s| helpers::parse_f64(s)).unwrap_or(0.0);
 
     ServerConnectionInfo {
@@ -281,7 +278,7 @@ pub(crate) fn parse_server_connection_info(
     }
 }
 
-/// 查询虚拟服务器整体流量与连接统计（`serverrequestconnectioninfo` -> `notifyserverconnectioninfo`）。
+/// Query overall virtual server traffic and connection counters (`serverrequestconnectioninfo` -> `notifyserverconnectioninfo`).
 pub async fn get_server_connection_info(client: &Client) -> Result<ServerConnectionInfo, Error> {
     let data = client
         .exec_command_with_response("serverrequestconnectioninfo", QUERY_TIMEOUT_MS)
@@ -294,7 +291,7 @@ pub async fn get_server_connection_info(client: &Client) -> Result<ServerConnect
 
 // ---- Server version & whoami -----------------------------------------------
 
-/// 服务端构建版本信息（`version`）。
+/// Server build version info (`version`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -315,7 +312,7 @@ pub(crate) fn parse_server_version(row: &HashMap<String, String>) -> ServerVersi
     }
 }
 
-/// 查询服务器构建版本（`version`）。
+/// Query the server build version (`version`).
 pub async fn get_version(client: &Client) -> Result<ServerVersion, Error> {
     let rows = client
         .exec_command_with_response("version", QUERY_TIMEOUT_MS)
@@ -326,7 +323,7 @@ pub async fn get_version(client: &Client) -> Result<ServerVersion, Error> {
     Ok(parse_server_version(row))
 }
 
-/// 当前连接身份与所在虚拟服务器信息（`whoami`）。
+/// Current connection identity and virtual server info (`whoami`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -343,9 +340,9 @@ pub struct WhoAmI {
     pub database_id: u64,
     pub login_name: String,
     pub uid: String,
-    /// TS6 上报的 `virtualserver_uuid`；TS3 不下发时为 `None`。
+    /// `virtualserver_uuid` reported by TS6; `None` when TS3 does not send it.
     pub server_uuid: Option<String>,
-    /// `client_origin_server_id`；未下发时为 `0`。
+    /// `client_origin_server_id`; `0` when not reported.
     pub origin_server_id: u64,
 }
 
@@ -367,7 +364,7 @@ pub(crate) fn parse_who_am_i(row: &HashMap<String, String>) -> WhoAmI {
     }
 }
 
-/// 查询服务端视角下当前连接的身份与虚拟服务器信息（`whoami`）。
+/// Query this connection's identity and virtual server info from the server's point of view (`whoami`).
 pub async fn who_am_i(client: &Client) -> Result<WhoAmI, Error> {
     let rows = client
         .exec_command_with_response("whoami", QUERY_TIMEOUT_MS)
@@ -380,16 +377,16 @@ pub async fn who_am_i(client: &Client) -> Result<WhoAmI, Error> {
 
 // ---- Temporary server passwords --------------------------------------------
 
-/// 服务器临时密码条目（`servertemppasswordlist`）。
+/// Server temp password entry (`servertemppasswordlist`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct TempPassword {
-    /// 临时密码明文（`pw_clear`）。
+    /// Temp password plaintext (`pw_clear`).
     pub password: String,
-    /// 描述文案（`desc`）。
+    /// Description text (`desc`).
     pub description: String,
     pub creator_nickname: String,
     pub creator_uid: String,
@@ -399,22 +396,22 @@ pub struct TempPassword {
     pub target_channel_password: String,
 }
 
-/// 创建服务器临时密码参数（`servertemppasswordadd`）。
+/// Arguments for creating a server temp password (`servertemppasswordadd`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct TempPasswordOptions {
-    /// 临时密码明文（`pw`，不能为空，按上游规则以明文发送由服务端存管）。
+    /// Temp password plaintext (`pw`, required; sent in plaintext and stored by the server per upstream rules).
     pub password: String,
-    /// 说明文案（`desc`）。
+    /// Description text (`desc`).
     pub description: String,
-    /// 有效时长（毫秒），发包转换为整秒（正数不足 1 秒向上取 1 秒）。
+    /// Validity in milliseconds; converted to whole seconds on the wire (positive values below 1 second round up).
     pub duration_ms: u64,
-    /// 目标落点频道 ID（`tcid`）；`None` 时发送 `0`（默认频道）。
+    /// Target channel ID (`tcid`); sends `0` (default channel) when `None`.
     pub target_channel_id: Option<u64>,
-    /// 目标频道明文密码（`tcpw`）；非空时经 `hash_password` 哈希后发送，`None` 或空串发送空 `tcpw=`。
+    /// Target channel plaintext password (`tcpw`); hashed with `hash_password` when non-empty, `None` or empty sends an empty `tcpw=`.
     pub target_channel_password: Option<String>,
 }
 
@@ -432,7 +429,7 @@ pub(crate) fn parse_temp_password(row: &HashMap<String, String>) -> TempPassword
     }
 }
 
-/// 列出服务器上活跃的临时密码（`servertemppasswordlist`）；1281 返回空列表。
+/// List active temp passwords on the server (`servertemppasswordlist`); 1281 returns an empty list.
 pub async fn list_temp_passwords(client: &Client) -> Result<Vec<TempPassword>, Error> {
     let rows = match client
         .exec_command_with_response("servertemppasswordlist", QUERY_TIMEOUT_MS)
@@ -469,11 +466,8 @@ pub(crate) fn build_add_temp_password_command(temp: &TempPasswordOptions) -> Res
     ))
 }
 
-/// 创建服务器临时密码（`servertemppasswordadd`）；`pw` 明文发送，`tcpw` 经 `hash_password` 哈希。
-pub async fn add_temp_password(
-    client: &Client,
-    temp: &TempPasswordOptions,
-) -> Result<(), Error> {
+/// Create a server temp password (`servertemppasswordadd`); `pw` is sent in plaintext and `tcpw` is hashed with `hash_password`.
+pub async fn add_temp_password(client: &Client, temp: &TempPasswordOptions) -> Result<(), Error> {
     let cmd = build_add_temp_password_command(temp)?;
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
@@ -482,7 +476,7 @@ pub(crate) fn build_delete_temp_password_command(password: &str) -> String {
     build_command_ordered("servertemppassworddel", &[("pw", password)])
 }
 
-/// 删除服务器临时密码（`servertemppassworddel`）。
+/// Delete a server temp password (`servertemppassworddel`).
 pub async fn delete_temp_password(client: &Client, password: &str) -> Result<(), Error> {
     let cmd = build_delete_temp_password_command(password);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await

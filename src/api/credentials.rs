@@ -15,7 +15,7 @@ use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS};
 
 // ---- Privilege keys --------------------------------------------------------
 
-/// 特权密钥条目（`privilegekeylist`）。
+/// Privilege key entry (`privilegekeylist`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -23,21 +23,21 @@ use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS};
 )]
 pub struct PrivilegeKey {
     pub token: String,
-    /// 密钥类型（`token_type`，对应 [`PrivilegeKeyType`]）。
+    /// Key type (`token_type`, a [`PrivilegeKeyType`]).
     pub key_type: i32,
-    /// 当 `key_type == PrivilegeKeyType::ServerGroup` 时有效；否则为 `None`。
+    /// Set when `key_type == PrivilegeKeyType::ServerGroup`; `None` otherwise.
     pub server_group_id: Option<u64>,
-    /// 当 `key_type == PrivilegeKeyType::ChannelGroup` 时有效；否则为 `None`。
+    /// Set when `key_type == PrivilegeKeyType::ChannelGroup`; `None` otherwise.
     pub channel_group_id: Option<u64>,
-    /// 当 `key_type == PrivilegeKeyType::ChannelGroup` 时有效；否则为 `None`。
+    /// Set when `key_type == PrivilegeKeyType::ChannelGroup`; `None` otherwise.
     pub channel_id: Option<u64>,
     pub description: String,
     pub created_at_ms: Option<i64>,
-    /// 使用该特权密钥时附加到客户端的自定义属性列表（`token_customset`）。
+    /// Custom properties attached to the client when the key is redeemed (`token_customset`).
     pub custom_set: Vec<CustomProperty>,
 }
 
-/// 待创建特权密钥授予的组目标（服务器组或频道内频道组）。
+/// Group target granted by a privilege key to create (server group, or channel group inside a channel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -53,7 +53,7 @@ pub enum PrivilegeKeyTarget {
     },
 }
 
-/// 创建特权密钥参数（`privilegekeyadd`）。
+/// Arguments for creating a privilege key (`privilegekeyadd`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -61,9 +61,9 @@ pub enum PrivilegeKeyTarget {
 )]
 pub struct PrivilegeKeyOptions {
     pub target: PrivilegeKeyTarget,
-    /// 描述文案（`tokendescription`）；`None` 或空串时省略。
+    /// Description text (`tokendescription`); omitted when `None` or empty.
     pub description: Option<String>,
-    /// 兑换时写入客户端的自定义属性（`tokencustomset`）；空列表时省略。
+    /// Custom properties written to the client on redemption (`tokencustomset`); omitted when empty.
     pub custom_set: Vec<CustomProperty>,
 }
 
@@ -152,7 +152,7 @@ pub(crate) fn parse_privilege_key(row: &HashMap<String, String>) -> PrivilegeKey
     }
 }
 
-/// 列出服务器上全部特权密钥（`privilegekeylist`）；1281 返回空列表。
+/// List every privilege key on the server (`privilegekeylist`); 1281 returns an empty list.
 pub async fn list_privilege_keys(client: &Client) -> Result<Vec<PrivilegeKey>, Error> {
     let rows = match client
         .exec_command_with_response("privilegekeylist", QUERY_TIMEOUT_MS)
@@ -215,7 +215,7 @@ pub(crate) fn build_add_privilege_key_command(key: &PrivilegeKeyOptions) -> Resu
     Ok(build_command_owned("privilegekeyadd", &params))
 }
 
-/// 创建特权密钥（`privilegekeyadd`），返回服务端生成的 `token` 字符串。
+/// Create a privilege key (`privilegekeyadd`) and return the server-generated `token` string.
 pub async fn add_privilege_key(
     client: &Client,
     key: &PrivilegeKeyOptions,
@@ -235,7 +235,7 @@ pub(crate) fn build_delete_privilege_key_command(token: &str) -> String {
     build_command_ordered("privilegekeydelete", &[("token", token)])
 }
 
-/// 删除指定特权密钥（`privilegekeydelete`）。
+/// Delete a privilege key (`privilegekeydelete`).
 pub async fn delete_privilege_key(client: &Client, token: &str) -> Result<(), Error> {
     let cmd = build_delete_privilege_key_command(token);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
@@ -245,7 +245,7 @@ pub(crate) fn build_use_privilege_key_command(token: &str) -> String {
     build_command_ordered("privilegekeyuse", &[("token", token)])
 }
 
-/// 兑换特权密钥（`privilegekeyuse`）。
+/// Redeem a privilege key (`privilegekeyuse`).
 pub async fn use_privilege_key(client: &Client, token: &str) -> Result<(), Error> {
     let cmd = build_use_privilege_key_command(token);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
@@ -253,7 +253,7 @@ pub async fn use_privilege_key(client: &Client, token: &str) -> Result<(), Error
 
 // ---- API keys --------------------------------------------------------------
 
-/// WebQuery API Key 元数据记录（`apikeylist`）。
+/// WebQuery API key metadata record (`apikeylist`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -265,24 +265,24 @@ pub struct ApiKey {
     pub owner_database_id: u64,
     pub scope: String,
     pub created_at_ms: Option<i64>,
-    /// 过期时间戳（毫秒）；永不过期（`time_left=unlimited`）时为 `None`。
+    /// Expiry timestamp in milliseconds; `None` when it never expires (`time_left=unlimited`).
     pub expires_at_ms: Option<i64>,
-    /// 剩余有效时间（毫秒）；永不过期时为 `None`。
+    /// Remaining validity in milliseconds; `None` when it never expires.
     pub remaining_ms: Option<u64>,
-    /// TS6 汇报的 `custom_id`；TS3 为空串。
+    /// `custom_id` reported by TS6; an empty string on TS3.
     pub custom_id: String,
-    /// 请求 `-count` 时服务端汇报的总条数。
+    /// Total count reported by the server when `-count` is requested.
     pub total_count: Option<u64>,
 }
 
 impl ApiKey {
-    /// 将 `scope` 字符串解析为已知的 [`ApiKeyScope`] 枚举值。
+    /// Parse a `scope` string into a known [`ApiKeyScope`].
     pub fn scope_enum(&self) -> Option<ApiKeyScope> {
         ApiKeyScope::from_str_value(&self.scope)
     }
 }
 
-/// 新创建的 API Key（含仅返回一次的 `key` 明文密钥，`apikeyadd`）。
+/// Newly created API key (with the `key` plaintext secret returned only once, `apikeyadd`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -297,7 +297,7 @@ pub struct ApiKeyCreated {
     pub expires_at_ms: Option<i64>,
     pub remaining_ms: Option<u64>,
     pub custom_id: String,
-    /// 仅在创建时返回一次的 `x-api-key` 密钥字符串（`apikey`）。
+    /// The `x-api-key` secret string, returned only at creation (`apikey`).
     pub key: String,
 }
 
@@ -317,48 +317,48 @@ impl ApiKeyCreated {
     }
 }
 
-/// 创建 API Key 参数（`apikeyadd`）。
+/// Arguments for creating an API key (`apikeyadd`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ApiKeyOptions {
-    /// 有效天数（`lifetime`）；`Some(0)` 表示永不过期，`None` 使用服务端默认（14 天）。
+    /// Lifetime in days (`lifetime`); `Some(0)` never expires, `None` uses the server default (14 days).
     pub lifetime_days: Option<u32>,
-    /// 归属客户端数据库 ID（`cldbid`）；`None` 表示当前连接自身。
+    /// Owning client database ID (`cldbid`); `None` means the current connection.
     pub owner_database_id: Option<u64>,
 }
 
-/// `list_api_keys` 归属过滤目标（`cldbid`）。
+/// Owner filter target for `list_api_keys` (`cldbid`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub enum ApiKeyOwner {
-    /// 指定客户端的 API Key（`cldbid=<id>`）。
+    /// API keys of one client (`cldbid=<id>`).
     Client(u64),
-    /// 所有客户端的 API Key（`cldbid=*`）。
+    /// API keys of all clients (`cldbid=*`).
     All,
 }
 
-/// `list_api_keys` 分页与过滤选项（`apikeylist`）。
+/// `list_api_keys` paging and filter options (`apikeylist`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ApiKeyListOptions {
-    /// 归属客户端过滤（`cldbid=<id|*>`）；`None` 查询当前连接自身。
+    /// Owner filter (`cldbid=<id|*>`); `None` queries the current connection.
     pub owner: Option<ApiKeyOwner>,
-    /// 可选客户端侧 `scope` 过滤（`apikeylist` 线缆不接受 `scope` 参数，查询结果按 `scope` 精确筛选）。
+    /// Optional client-side `scope` filter (`apikeylist` has no `scope` wire parameter; results are filtered exactly by `scope`).
     pub scope: Option<ApiKeyScope>,
-    /// 起始偏移（`start`）。
+    /// Start offset (`start`).
     pub start: Option<u64>,
-    /// 返回条数上限（`duration`）。
+    /// Maximum number of entries (`duration`).
     pub limit: Option<u64>,
-    /// 是否请求总条数（`-count`）。
+    /// Whether to request the total count (`-count`).
     pub count: bool,
 }
 
@@ -398,7 +398,7 @@ pub(crate) fn build_add_api_key_command(scope: ApiKeyScope, options: ApiKeyOptio
     build_command_owned("apikeyadd", &params)
 }
 
-/// 创建 WebQuery API Key（`apikeyadd`），返回完整元数据及一次性明文密钥 `key`。
+/// Create a WebQuery API key (`apikeyadd`), returning the full metadata plus the one-time plaintext `key`.
 pub async fn add_api_key(
     client: &Client,
     scope: ApiKeyScope,
@@ -445,7 +445,7 @@ pub(crate) fn build_list_api_keys_command(options: ApiKeyListOptions) -> String 
     build_command_owned("apikeylist", &params)
 }
 
-/// 列出 API Keys（`apikeylist`），支持归属、分页与可选 `scope` 过滤；1281 返回空列表。
+/// List API keys (`apikeylist`) with owner, paging, and optional `scope` filters; 1281 returns an empty list.
 pub async fn list_api_keys(
     client: &Client,
     options: ApiKeyListOptions,
@@ -473,7 +473,7 @@ pub(crate) fn build_delete_api_key_command(id: u64) -> String {
     build_command_ordered("apikeydel", &[("id", &id.to_string())])
 }
 
-/// 删除指定 API Key（`apikeydel`）。
+/// Delete an API key (`apikeydel`).
 pub async fn delete_api_key(client: &Client, id: u64) -> Result<(), Error> {
     let cmd = build_delete_api_key_command(id);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
@@ -485,7 +485,7 @@ pub(crate) fn build_set_query_login_command(name: &str) -> String {
     build_command_ordered("clientsetserverquerylogin", &[("client_login_name", name)])
 }
 
-/// 为当前语音客户端设置 ServerQuery 登录用户名（`clientsetserverquerylogin`），返回服务端生成的一次性登录密码。
+/// Set the ServerQuery login name for the current voice client (`clientsetserverquerylogin`) and return the one-time login password generated by the server.
 pub async fn set_query_login(client: &Client, name: &str) -> Result<String, Error> {
     let cmd = build_set_query_login_command(name);
     let rows = client
@@ -495,9 +495,7 @@ pub async fn set_query_login(client: &Client, name: &str) -> Result<String, Erro
         .and_then(|row| row.get("client_login_password"))
         .filter(|v| !v.is_empty())
         .cloned()
-        .ok_or_else(|| {
-            Error::Teamspeak("no data returned for clientsetserverquerylogin".into())
-        })
+        .ok_or_else(|| Error::Teamspeak("no data returned for clientsetserverquerylogin".into()))
 }
 
 #[cfg(test)]
@@ -570,7 +568,10 @@ mod tests {
             ("token_id1", "6"),
             ("token_id2", "0"),
             ("token_created", "0"),
-            ("token_customset", "ident=a value=Sven\\sPaulsen\\p|ident=b value="),
+            (
+                "token_customset",
+                "ident=a value=Sven\\sPaulsen\\p|ident=b value=",
+            ),
         ]));
         assert_eq!(sg.server_group_id, Some(6));
         assert_eq!(sg.channel_group_id, None);

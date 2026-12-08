@@ -22,6 +22,8 @@ jobs:
       - run: cargo check --all-targets --all-features
       - run: cargo test --all-features
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Docs, language, link, and version checks
+        run: python3 scripts/check_docs.py
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

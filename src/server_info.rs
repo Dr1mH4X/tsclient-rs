@@ -1,4 +1,4 @@
-//! 虚拟服务器信息解析、缓存合并与计数器过滤。
+//! Virtual server info parsing, cache merging, and counter filtering.
 
 use std::collections::HashMap;
 
@@ -131,8 +131,8 @@ pub fn unknown_server_capabilities() -> ServerCapabilities {
 
 const SERVER_PROPERTY_PREFIX: &str = "virtualserver_";
 
-/// `servergetvariables` 与 `serverinfo` 中随时间/在线人数自行变化的计数器字段；
-/// 这些字段不保留在本地缓存中，避免离线后失真或触发无效更新事件。
+/// Counter fields in `servergetvariables` and `serverinfo` that change with time or online count;
+/// these are not kept in the local cache, so an offline cache neither goes stale nor emits spurious update events.
 const VOLATILE_COUNTERS: &[&str] = &[
     "virtualserver_clientsonline",
     "virtualserver_queryclientsonline",
@@ -155,7 +155,7 @@ pub(crate) fn is_volatile_counter(key: &str) -> bool {
     VOLATILE_COUNTERS.contains(&key)
 }
 
-/// 从 `initserver` 提取初始 `virtualserver_*` 属性（过滤客户端自身字段与易变计数器）。
+/// Extract the initial `virtualserver_*` attributes from `initserver` (filtering this client's own fields and volatile counters).
 pub(crate) fn extract_server_properties(
     params: &HashMap<String, String>,
     include_counters: bool,
@@ -169,7 +169,7 @@ pub(crate) fn extract_server_properties(
         .collect()
 }
 
-/// 将 `params` 中的 `virtualserver_*` 属性合并进 `target`，返回是否发生实际变化。
+/// Merge `virtualserver_*` attributes from `params` into `target` and report whether anything actually changed.
 pub(crate) fn merge_server_properties(
     target: &mut HashMap<String, String>,
     params: &HashMap<String, String>,
@@ -190,14 +190,14 @@ pub(crate) fn merge_server_properties(
     changed
 }
 
-/// 服务端扩展名常量：点对点屏幕共享控制面能力。
+/// Server extension constant: peer-to-peer screen-sharing control plane capability.
 pub const STREAM_P2P_EXTENSION: &str = "STREAM_P2P";
 
-/// 服务端扩展名常量：TeamSpeak 6 S3 预签名文件传输能力。
+/// Server extension constant: TeamSpeak 6 S3 presigned file transfer capability.
 pub const S3_EXTENSION: &str = "s3";
 
-/// 解析 `virtualserver_capability_extensions`：按逗号拆分、去除空白与空项，
-/// 并按服务端原始顺序去重。
+/// Parse `virtualserver_capability_extensions`: split on commas, trim whitespace and empty entries,
+/// and de-duplicate while keeping the server's original order.
 pub fn parse_capability_extensions(value: Option<&str>) -> Vec<String> {
     let Some(raw) = value else {
         return Vec::new();
@@ -214,28 +214,28 @@ pub fn parse_capability_extensions(value: Option<&str>) -> Vec<String> {
 }
 
 impl ServerInfo {
-    /// 返回服务端声明的能力扩展列表（`virtualserver_capability_extensions`）。
+    /// Server-declared capability extensions (`virtualserver_capability_extensions`).
     pub fn capability_extensions(&self) -> &[String] {
         &self.extensions
     }
 
-    /// 判断服务端是否声明了指定扩展名（按精确大小写匹配）。
+    /// Whether the server declares an extension name (exact case match).
     pub fn has_capability_extension(&self, name: &str) -> bool {
         self.extensions.iter().any(|ext| ext == name)
     }
 
-    /// 检查服务端是否声明 `STREAM_P2P` 能力扩展。
+    /// Whether the server declares the `STREAM_P2P` capability extension.
     pub fn supports_stream_p2p(&self) -> bool {
         self.has_capability_extension(STREAM_P2P_EXTENSION)
     }
 
-    /// 检查服务端是否声明 `s3` 文件传输能力扩展。
+    /// Whether the server declares the `s3` file transfer capability extension.
     pub fn supports_s3(&self) -> bool {
         self.has_capability_extension(S3_EXTENSION)
     }
 }
 
-/// 从已解码（`parse_command` 已完成 `unescape`）的键值表构建 [`ServerInfo`]。
+/// Build [`ServerInfo`] from an already decoded key/value map (`parse_command` has run `unescape`).
 pub(crate) fn build_server_info(raw: &HashMap<String, String>) -> ServerInfo {
     ServerInfo {
         name: raw.get("virtualserver_name").cloned().unwrap_or_default(),
@@ -417,7 +417,10 @@ mod tests {
         assert_eq!(ts3.host_message_mode, 2);
 
         let ts6 = parse_server_capabilities(&params(&[
-            ("virtualserver_version", "6.0.0-beta13.1 [Build: 1790080330]"),
+            (
+                "virtualserver_version",
+                "6.0.0-beta13.1 [Build: 1790080330]",
+            ),
             (
                 "virtualserver_capability_extensions",
                 "FILETIME, STREAM_P2P, FILETIME, s3",

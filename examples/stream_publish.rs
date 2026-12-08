@@ -1,7 +1,7 @@
-//! TS6 屏幕共享发布端示例：`tsclient_rs::stream` 负责信令，`webrtc` crate 负责媒体。
+//! TS6 screen-sharing publisher example: `tsclient_rs::stream` owns signaling, the `webrtc` crate owns media.
 //!
-//! 需要 `stream` feature 与服务端 `STREAM_P2P` 能力扩展。视频来自一个 VP8 IVF
-//! 文件并循环播放；用 ffmpeg 从屏幕采集生成该文件即可推真实画面：
+//! Requires the `stream` feature and the server's `STREAM_P2P` capability extension. Video comes from a VP8 IVF
+//! file and loops; capture the screen with ffmpeg to push a real picture:
 //!
 //! ```sh
 //! ffmpeg -f avfoundation -framerate 30 -i "1:none" -t 30 \
@@ -10,8 +10,8 @@
 //!   cargo run --example stream_publish --features stream-example
 //! ```
 //!
-//! 示例始终添加一路 send-only 的 `m=audio`，即使没有音轨：TeamSpeak 6 客户端
-//! 只有在 offer 带音频段时才应答。
+//! The example always adds a send-only `m=audio` section, even with no audio track: TeamSpeak 6 clients
+//! only answer an offer that contains an audio section.
 
 use std::io::BufReader;
 use std::sync::Arc;
@@ -42,7 +42,7 @@ use webrtc::peer_connection::{
 };
 use webrtc::rtp_transceiver::RtpSender;
 
-/// Teamspeak 的官方 STUN 对。
+/// TeamSpeak's official STUN pair.
 const ICE_SERVERS: &[&str] = &[
     "stun:turn.teamspeak.com:3478",
     "stun:turn2.teamspeak.com:3478",
@@ -95,7 +95,7 @@ fn load_ivf(path: &str) -> Result<VideoSource, Box<dyn std::error::Error>> {
     })
 }
 
-/// 发布者侧的单个观众会话：WebRTC 连接、视频轨与本地 ICE 候选。
+/// One viewer session on the publisher side: WebRTC connection, video track, and local ICE candidates.
 struct ViewerSession {
     peer: Arc<dyn PeerConnection>,
     track: Arc<TrackLocalStaticSample>,
@@ -159,7 +159,7 @@ async fn build_viewer_session() -> Result<(ViewerSession, String), Box<dyn std::
             .await?,
     );
 
-    // 视频必须是 MID 0，音频必须是 MID 1；音频段即使无音轨也要存在。
+    // Video must be MID 0 and audio MID 1; the audio section must exist even without a track.
     let ssrc = rand::random::<u32>();
     let track = Arc::new(TrackLocalStaticSample::new(
         Instant::now(),
@@ -187,8 +187,8 @@ async fn build_viewer_session() -> Result<(ViewerSession, String), Box<dyn std::
     let sender = peer
         .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
         .await?;
-    // send-only 音频段没有音轨可发，但必须给出编码参数，否则 webrtc 拒绝
-    // 创建 sendonly transceiver。
+    // The send-only audio section has no track to send, but must carry encodings, otherwise webrtc refuses
+    // to create the sendonly transceiver.
     let opus_codec = RTCRtpCodec {
         mime_type: MIME_TYPE_OPUS.to_string(),
         clock_rate: 48000,
@@ -235,7 +235,7 @@ async fn pump_frames(
     source: Arc<VideoSource>,
     viewer: ViewerPeer,
 ) {
-    // 等待协商完成，拿到对端确认的 payload type。
+    // Wait for negotiation to finish and the peer-confirmed payload type.
     let payload_type = loop {
         if viewer.closed() {
             return;
@@ -291,7 +291,7 @@ async fn accept_viewer(
         mut candidates,
     } = session;
 
-    // 必须先有 offer 再 accept；accept 会把 offer 发给观众。
+    // The offer must exist before accept; accept forwards it to the viewer.
     let viewer = request.accept(&offer, "join").await?;
     println!("[publish] accepted viewer {viewer_clid}");
 
@@ -363,7 +363,7 @@ async fn accept_viewer(
         }
     });
 
-    // 事件任务持有 peer，连接随任务结束关闭；本地句柄可以在这里释放。
+    // The event task owns the peer and closes the connection when it ends; the local handle can be dropped here.
     Ok(())
 }
 

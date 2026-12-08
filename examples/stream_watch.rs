@@ -1,8 +1,8 @@
-//! TS6 屏幕共享观看端示例：`tsclient_rs::stream` 负责信令，`webrtc` crate 负责媒体。
+//! TS6 screen-sharing viewer example: `tsclient_rs::stream` owns signaling, the `webrtc` crate owns media.
 //!
-//! 需要 `stream` feature 与服务端 `STREAM_P2P` 能力扩展。示例观看 `STREAM_ID`
-//! 指定的流，未设置时等待并观看第一条出现的流；它打印收到的轨道与 RTP 包计数，
-//! 不渲染画面。
+//! Requires the `stream` feature and the server's `STREAM_P2P` capability extension. The example watches the stream
+//! named by `STREAM_ID`, or waits for and watches the first stream that appears; it prints received tracks and RTP
+//! packet counts and does not render video.
 //!
 //! ```sh
 //! TEAMSPEAK_ADDR=127.0.0.1:9987 \
@@ -26,7 +26,7 @@ use webrtc::peer_connection::{
 };
 use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 
-/// Teamspeak 的官方 STUN 对，ICE 收集更快且不会淹没信令。
+/// TeamSpeak's official STUN pair; ICE gathering is faster and does not flood signaling.
 const ICE_SERVERS: &[&str] = &[
     "stun:turn.teamspeak.com:3478",
     "stun:turn2.teamspeak.com:3478",
@@ -95,7 +95,7 @@ async fn build_peer() -> Result<
             .await?,
     );
 
-    // 观看端只接收视频。发布端的 offer 自带 m=audio，回答会保留该段。
+    // The viewer only receives video. The publisher offer carries m=audio, and the answer keeps that section.
     peer.add_transceiver_from_kind(
         RtpCodecKind::Video,
         Some(RTCRtpTransceiverInit {
@@ -190,7 +190,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     view.answer(&answer.sdp).await?;
     println!("[stream] answered, waiting for media");
 
-    // 回答发出后再 trickle 本地候选，避免对端还没有可应用候选的会话。
+    // Trickle local candidates after the answer is sent, so the peer never has a session with nothing to apply.
     let candidate_view = view.clone();
     tokio::spawn(async move {
         while let Some(init) = local_candidates.recv().await {

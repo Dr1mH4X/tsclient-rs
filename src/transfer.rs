@@ -1,7 +1,7 @@
 //! File transfer — mirrors `teamspeak-js/src/client/transfer.ts`
 //!
-//! TeamSpeak 文件传输的 TCP 密钥和文件内容均为明文，不提供传输加密。
-//! 敏感文件应由调用方通过可信网络或自定义连接器（如加密隧道/代理）传输。
+//! TeamSpeak file transfer sends the TCP key and file bytes in plaintext; there is no transport encryption.
+//! Callers should move sensitive files over a trusted network or a custom connector (encrypted tunnel/proxy).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -41,8 +41,7 @@ pub type TransferConnectorFuture =
     Pin<Box<dyn Future<Output = Result<BoxedTransferStream, crate::Error>> + Send>>;
 
 /// Custom TCP stream connector hook `(host, port) -> stream` for proxies, tunnels, or testing.
-pub type TransferConnector =
-    Arc<dyn Fn(String, u16) -> TransferConnectorFuture + Send + Sync>;
+pub type TransferConnector = Arc<dyn Fn(String, u16) -> TransferConnectorFuture + Send + Sync>;
 
 /// Progress callback invoked after each chunk is moved.
 pub type TransferProgressCallback = Arc<dyn Fn(FileTransferProgress) + Send + Sync>;
@@ -244,7 +243,7 @@ where
     }
 }
 
-/// 打开文件传输 TCP 连接；此低层入口不发送传输密钥。
+/// Open the file transfer TCP connection; this low-level entry point does not send the transfer key.
 pub async fn dial_file_transfer(
     host: &str,
     port: u16,
@@ -290,9 +289,14 @@ pub async fn dial_file_transfer_with_options(
             Ok(Box::new(stream) as BoxedTransferStream)
         })
     };
-    run_with_timeout_and_abort(fut, dial_timeout_ms, options.signal.as_ref(), "connection timeout")
-        .await
-        .map_err(|(err, _)| err)
+    run_with_timeout_and_abort(
+        fut,
+        dial_timeout_ms,
+        options.signal.as_ref(),
+        "connection timeout",
+    )
+    .await
+    .map_err(|(err, _)| err)
 }
 
 async fn open_transfer(
@@ -316,10 +320,9 @@ async fn open_transfer(
     let key_bytes = key.as_bytes();
     run_with_timeout_and_abort(
         async {
-            stream
-                .write_all(key_bytes)
-                .await
-                .map_err(|e| crate::Error::FileTransfer(format!("failed to send transfer key: {e}")))
+            stream.write_all(key_bytes).await.map_err(|e| {
+                crate::Error::FileTransfer(format!("failed to send transfer key: {e}"))
+            })
         },
         io_timeout_ms,
         options.signal.as_ref(),
@@ -351,12 +354,13 @@ pub(crate) async fn upload_file_data_internal<R: AsyncRead + Unpin>(
         if let Err(err) = check_aborted(options.signal.as_ref()) {
             return Err(TransferFailure::DuringTransfer { err, aborted: true });
         }
-        let read_len = data.read(&mut buffer).await.map_err(|e| {
-            TransferFailure::DuringTransfer {
-                err: crate::Error::FileTransfer(format!("read failed: {e}")),
-                aborted: false,
-            }
-        })?;
+        let read_len =
+            data.read(&mut buffer)
+                .await
+                .map_err(|e| TransferFailure::DuringTransfer {
+                    err: crate::Error::FileTransfer(format!("read failed: {e}")),
+                    aborted: false,
+                })?;
         if read_len == 0 {
             break;
         }
@@ -401,8 +405,8 @@ pub(crate) async fn upload_file_data_internal<R: AsyncRead + Unpin>(
         });
     }
 
-    // 上传由服务器决定何时结束：它收到声明字节后会关闭连接。
-    // 客户端先 half-close 会让部分服务器把文件按 0 字节落盘。
+    // The server decides when an upload ends: it closes the connection after the declared bytes.
+    // A client half-close first makes some servers store the file as 0 bytes.
     let mut sink = [0u8; 1];
     loop {
         let len = run_with_timeout_and_abort(
@@ -443,7 +447,7 @@ pub(crate) async fn download_file_data_internal<W: AsyncWrite + Unpin>(
     let mut buffer = vec![0u8; TRANSFER_CHUNK_SIZE];
 
     loop {
-        // 声明长度之外最多读取一个字节，发现超量时不把它交给调用者。
+        // Read at most one byte past the declared length; if there is extra, do not hand it to the caller.
         let limit = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
         let read_len = run_with_timeout_and_abort(
             async {
@@ -476,12 +480,12 @@ pub(crate) async fn download_file_data_internal<W: AsyncWrite + Unpin>(
                 aborted: false,
             });
         }
-        dest.write_all(&buffer[..read_len]).await.map_err(|e| {
-            TransferFailure::DuringTransfer {
+        dest.write_all(&buffer[..read_len])
+            .await
+            .map_err(|e| TransferFailure::DuringTransfer {
                 err: crate::Error::FileTransfer(format!("write failed: {e}")),
                 aborted: false,
-            }
-        })?;
+            })?;
         remaining -= read_len as u64;
         transferred += read_len as u64;
         if let Some(ref cb) = options.on_progress {
@@ -492,13 +496,15 @@ pub(crate) async fn download_file_data_internal<W: AsyncWrite + Unpin>(
         }
     }
 
-    dest.flush().await.map_err(|e| TransferFailure::DuringTransfer {
-        err: crate::Error::FileTransfer(format!("flush failed: {e}")),
-        aborted: false,
-    })
+    dest.flush()
+        .await
+        .map_err(|e| TransferFailure::DuringTransfer {
+            err: crate::Error::FileTransfer(format!("flush failed: {e}")),
+            aborted: false,
+        })
 }
 
-/// 按 JS/Go 参考实现通过明文 TCP 发送 ftkey 和原始文件字节（默认传输选项）。
+/// Send ftkey and raw file bytes over plaintext TCP, matching the JS/Go reference (default transfer options).
 pub async fn upload_file_data<R: AsyncRead + Unpin>(
     host: &str,
     info: &FileUploadInfo,
@@ -507,7 +513,7 @@ pub async fn upload_file_data<R: AsyncRead + Unpin>(
     upload_file_data_with_options(host, info, data, &FileTransferOptions::default()).await
 }
 
-/// 通过明文 TCP 发送 ftkey 和原始文件字节，支持进度回调、自定义连接器、空闲超时与取消信号。
+/// Send ftkey and raw file bytes over plaintext TCP; supports progress callbacks, a custom connector, an idle timeout, and a cancellation signal.
 pub async fn upload_file_data_with_options<R: AsyncRead + Unpin>(
     host: &str,
     info: &FileUploadInfo,
@@ -519,7 +525,7 @@ pub async fn upload_file_data_with_options<R: AsyncRead + Unpin>(
         .map_err(TransferFailure::into_error)
 }
 
-/// 通过明文 TCP 发送 ftkey，接收准确的声明字节数并等待服务器关闭连接（默认传输选项）。
+/// Send ftkey over plaintext TCP, receive exactly the declared byte count, and wait for the server to close (default transfer options).
 pub async fn download_file_data<W: AsyncWrite + Unpin>(
     host: &str,
     info: &FileDownloadInfo,
@@ -528,7 +534,7 @@ pub async fn download_file_data<W: AsyncWrite + Unpin>(
     download_file_data_with_options(host, info, dest, &FileTransferOptions::default()).await
 }
 
-/// 通过明文 TCP 发送 ftkey 并接收声明字节数（含 `seek_position` 续传偏移），支持进度回调、自定义连接器、空闲超时与取消信号。
+/// Send ftkey over plaintext TCP and receive the declared byte count (with `seek_position` resume offset); supports progress callbacks, a custom connector, an idle timeout, and a cancellation signal.
 pub async fn download_file_data_with_options<W: AsyncWrite + Unpin>(
     host: &str,
     info: &FileDownloadInfo,
@@ -557,8 +563,8 @@ pub fn build_ft_delete_file(channel_id: u64, paths: &[String]) -> Option<String>
 
 /// Build `ftdeletefile` for one or more paths with an optional cleartext channel password (hashed via `hash_password`).
 ///
-/// TeamSpeak 的多路径删除按行编码：`cid` 与 `cpw` 只在第一行出现，
-/// 每个后续行各自带一个 `name=`，行之间用字面量 `|` 分隔。
+/// TeamSpeak multi-path delete is line-encoded: `cid` and `cpw` appear only on the first line,
+/// every following line carries one `name=`, and lines are separated by a literal `|`.
 pub fn build_ft_delete_file_with_password(
     channel_id: u64,
     paths: &[String],
@@ -889,10 +895,14 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
         });
         let mut out = Vec::new();
-        let err =
-            download_file_data_with_options("127.0.0.1", &download_info(30033, 10), &mut out, &opts)
-                .await
-                .expect_err("stalled download must time out");
+        let err = download_file_data_with_options(
+            "127.0.0.1",
+            &download_info(30033, 10),
+            &mut out,
+            &opts,
+        )
+        .await
+        .expect_err("stalled download must time out");
         assert!(matches!(err, crate::Error::FileTransfer(ref m) if m.contains("timeout")));
         server.abort();
     }
@@ -912,8 +922,7 @@ mod tests {
             "ftdeletefile cid=3 cpw= name=\\/a|name=\\/b\\sc|name=\\/d\\pe"
         );
 
-        let with_pw =
-            build_ft_delete_file_with_password(3, &["/a".to_string()], "secret").unwrap();
+        let with_pw = build_ft_delete_file_with_password(3, &["/a".to_string()], "secret").unwrap();
         let expected_hash = crate::helpers::hash_password("secret");
         assert_eq!(
             crate::command::parse_command(&with_pw)
@@ -934,9 +943,13 @@ mod tests {
         assert!(upload.contains("overwrite=1"));
         assert!(upload.contains("resume=0"));
 
-        let resumed = build_ft_init_upload_with_options(2, "doc.txt", "secret", 100, 7, false, true);
+        let resumed =
+            build_ft_init_upload_with_options(2, "doc.txt", "secret", 100, 7, false, true);
         let parsed_up = crate::command::parse_command(&resumed).unwrap();
-        assert_eq!(parsed_up.params.get("resume").map(String::as_str), Some("1"));
+        assert_eq!(
+            parsed_up.params.get("resume").map(String::as_str),
+            Some("1")
+        );
         assert_eq!(
             parsed_up.params.get("overwrite").map(String::as_str),
             Some("0")

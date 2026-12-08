@@ -50,7 +50,10 @@ pub struct S3TransferOptions {
 impl fmt::Debug for S3TransferOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("S3TransferOptions")
-            .field("http_client", &self.http_client.as_ref().map(|_| "<Client>"))
+            .field(
+                "http_client",
+                &self.http_client.as_ref().map(|_| "<Client>"),
+            )
             .field("signal", &self.signal.as_ref().map(|_| "<AbortSignal>"))
             .field("on_progress", &self.on_progress.as_ref().map(|_| "<fn>"))
             .finish()
@@ -117,7 +120,10 @@ pub(crate) fn s3_path(path: &str) -> Result<String, Error> {
     } else {
         format!("/{path}")
     };
-    if full.chars().any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f) {
+    if full
+        .chars()
+        .any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
+    {
         return Err(Error::FileTransfer(format!(
             "the S3 file path {path:?} has a control character"
         )));
@@ -203,7 +209,10 @@ pub(crate) fn build_s3_delete_files(
         return Some((cmd, "s3ft_deletefile"));
     }
     // Batch command `s3ft_deletefiles` puts channel+password on row 0 and repeats `chid` on each file row.
-    let common = vec![("chid".to_string(), cid.clone()), ("chpw".to_string(), chpw)];
+    let common = vec![
+        ("chid".to_string(), cid.clone()),
+        ("chpw".to_string(), chpw),
+    ];
     let mut rows: Vec<Vec<(String, String)>> = Vec::with_capacity(1 + keys.len());
     rows.push(Vec::new());
     for key in keys {
@@ -245,7 +254,10 @@ pub(crate) fn build_s3_rename_files(
     }
     let cid = channel_id.to_string();
     let chpw = hash_password(password);
-    let common = vec![("chid".to_string(), cid.clone()), ("chpw".to_string(), chpw)];
+    let common = vec![
+        ("chid".to_string(), cid.clone()),
+        ("chpw".to_string(), chpw),
+    ];
     let mut rows: Vec<Vec<(String, String)>> = Vec::with_capacity(1 + pairs.len());
     rows.push(Vec::new());
     for (from, to) in pairs {
@@ -478,7 +490,11 @@ pub async fn complete_s3_file_upload(
     let cmd = build_s3_upload_done(info.channel_id, options.password.as_deref().unwrap_or(""));
     let timeout = options.timeout_ms.unwrap_or(CMD_TIMEOUT_MS);
     let rows = client.exec_command_with_response(&cmd, timeout).await?;
-    if !check_succeeded(&rows, S3TransferStage::Complete, "s3ft_upload_done_notification")? {
+    if !check_succeeded(
+        &rows,
+        S3TransferStage::Complete,
+        "s3ft_upload_done_notification",
+    )? {
         return Err(Error::S3Transfer(S3TransferError::new(
             S3TransferStage::Complete,
             format!(
@@ -533,11 +549,9 @@ pub async fn delete_s3_file(
     for p in paths {
         keys.push(s3_path(p)?);
     }
-    let Some((cmd, cmd_name)) = build_s3_delete_files(
-        channel_id,
-        options.password.as_deref().unwrap_or(""),
-        &keys,
-    ) else {
+    let Some((cmd, cmd_name)) =
+        build_s3_delete_files(channel_id, options.password.as_deref().unwrap_or(""), &keys)
+    else {
         return Ok(());
     };
     let timeout = options.timeout_ms.unwrap_or(CMD_TIMEOUT_MS);
@@ -693,8 +707,8 @@ pub async fn upload_s3_file_data(
         .header(reqwest::header::CONTENT_LENGTH, info.size.to_string())
         .body(data.to_vec());
 
-    let response = send_http_request(req, S3TransferStage::Upload, &what, options.signal.as_ref())
-        .await?;
+    let response =
+        send_http_request(req, S3TransferStage::Upload, &what, options.signal.as_ref()).await?;
     if !response.status().is_success() {
         return Err(storage_refused(S3TransferStage::Upload, &what, response).await);
     }
@@ -880,7 +894,9 @@ pub async fn download_s3_file(
     path: &str,
     options: &DownloadS3FileOptions,
 ) -> Result<Vec<u8>, Error> {
-    let max_size = options.max_size.unwrap_or(DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES);
+    let max_size = options
+        .max_size
+        .unwrap_or(DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES);
     let cmd_opts = S3FileOptions {
         password: options.password.clone(),
         timeout_ms: options.timeout_ms,
@@ -962,7 +978,9 @@ mod tests {
         let presign = build_s3_get_presigned_url(3, "secret", "/a/b.txt", "PUT", 42);
         assert_eq!(
             presign,
-            format!("s3ft_getpresignedurl chid=3 chpw={esc_hash}|key=\\/a\\/b.txt verb=PUT length=42")
+            format!(
+                "s3ft_getpresignedurl chid=3 chpw={esc_hash}|key=\\/a\\/b.txt verb=PUT length=42"
+            )
         );
 
         let done = build_s3_upload_done(3, "secret");
@@ -974,8 +992,7 @@ mod tests {
         let list_cmd = build_s3_list_files(3, "");
         assert_eq!(list_cmd, "s3ft_list_files chid=3 chpw=");
 
-        let (del_one, cmd_name) =
-            build_s3_delete_files(3, "secret", &["/one.txt".into()]).unwrap();
+        let (del_one, cmd_name) = build_s3_delete_files(3, "secret", &["/one.txt".into()]).unwrap();
         assert_eq!(cmd_name, "s3ft_deletefile");
         assert_eq!(
             del_one,
@@ -1036,7 +1053,11 @@ mod tests {
             ]
         );
 
-        for bad in ["!!!not-base64!!!", "e30=", "eyJjb250ZW50cyI6W3sia2V5IjoxfV19"] {
+        for bad in [
+            "!!!not-base64!!!",
+            "e30=",
+            "eyJjb250ZW50cyI6W3sia2V5IjoxfV19",
+        ] {
             let err = parse_s3_file_list(bad).expect_err(bad);
             assert!(matches!(
                 err,
@@ -1087,7 +1108,13 @@ mod tests {
             let _ = socket.shutdown().await;
             String::from_utf8_lossy(&req_buf).into_owned()
         });
-        (format!("http://127.0.0.1:{}/bucket/object?X-Amz-Signature=SECRET_TOKEN", addr.port()), task)
+        (
+            format!(
+                "http://127.0.0.1:{}/bucket/object?X-Amz-Signature=SECRET_TOKEN",
+                addr.port()
+            ),
+            task,
+        )
     }
 
     #[tokio::test]
@@ -1176,10 +1203,9 @@ mod tests {
         assert!(captured.to_ascii_lowercase().contains("range: bytes=6-"));
 
         // 2. Storage ignores Range and replies 200 OK -> first 6 bytes skipped
-        let (url2, req_task2) = spawn_http_mock(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world".to_vec(),
-        )
-        .await;
+        let (url2, req_task2) =
+            spawn_http_mock(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world".to_vec())
+                .await;
         let info2 = S3FileDownloadInfo {
             channel_id: 1,
             path: "/greeting.txt".into(),
@@ -1205,9 +1231,13 @@ mod tests {
             path: "/dead.bin".into(),
             url: "http://127.0.0.1:1/bucket/file?X-Amz-Signature=TOP_SECRET".into(),
         };
-        let err = download_s3_file_data(&dead_info, &mut Vec::new(), &S3DownloadDataOptions::default())
-            .await
-            .expect_err("unreachable endpoint must fail");
+        let err = download_s3_file_data(
+            &dead_info,
+            &mut Vec::new(),
+            &S3DownloadDataOptions::default(),
+        )
+        .await
+        .expect_err("unreachable endpoint must fail");
         assert!(!err.to_string().contains("TOP_SECRET"));
         assert!(!err.to_string().contains("http://"));
     }

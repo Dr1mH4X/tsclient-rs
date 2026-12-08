@@ -214,11 +214,9 @@ fn derive_key_from_block(block: &LicenseBlock, parent: &[u8]) -> Result<Vec<u8>,
         .as_slice()
         .try_into()
         .map_err(|_| Error::Handshake(HandshakeError::new("invalid license block key length")))?;
-    let pub_point = CompressedEdwardsY(pub_bytes)
-        .decompress()
-        .ok_or_else(|| {
-            Error::Handshake(HandshakeError::new("invalid edwards point in block_key"))
-        })?;
+    let pub_point = CompressedEdwardsY(pub_bytes).decompress().ok_or_else(|| {
+        Error::Handshake(HandshakeError::new("invalid edwards point in block_key"))
+    })?;
     let neg_pub = -pub_point;
 
     let res1 = crate::crypto::primitives::scalar_mult_full(&neg_pub, &raw_scalar, &n_biguint);
@@ -288,22 +286,13 @@ mod tests {
 
     #[test]
     fn rejects_empty_bad_header_bad_times_and_avoids_timestamp_overflow() {
-        assert!(matches!(
-            parse_licenses(&[]),
-            Err(Error::Handshake(_))
-        ));
-        assert!(matches!(
-            parse_licenses(&[2, 0]),
-            Err(Error::Handshake(_))
-        ));
+        assert!(matches!(parse_licenses(&[]), Err(Error::Handshake(_))));
+        assert!(matches!(parse_licenses(&[2, 0]), Err(Error::Handshake(_))));
 
         for len in 1..42 {
             let mut data = vec![1u8];
             data.extend(std::iter::repeat_n(0u8, len));
-            assert!(matches!(
-                parse_licenses(&data),
-                Err(Error::Handshake(_))
-            ));
+            assert!(matches!(parse_licenses(&data), Err(Error::Handshake(_))));
         }
 
         // Wrong key kind
@@ -345,7 +334,10 @@ mod tests {
             let block = make_block_raw(0, key, 10, 20, &tail);
             assert_eq!(block.len(), total_block_len);
             assert!(
-                matches!(parse_licenses(&wrap_chain(&[&block])), Err(Error::Handshake(_))),
+                matches!(
+                    parse_licenses(&wrap_chain(&[&block])),
+                    Err(Error::Handshake(_))
+                ),
                 "block_type 0 with len {total_block_len} must return HandshakeError"
             );
         }
@@ -363,7 +355,10 @@ mod tests {
             let block = make_block_raw(2, key, 10, 20, &tail);
             assert_eq!(block.len(), total_block_len);
             assert!(
-                matches!(parse_licenses(&wrap_chain(&[&block])), Err(Error::Handshake(_))),
+                matches!(
+                    parse_licenses(&wrap_chain(&[&block])),
+                    Err(Error::Handshake(_))
+                ),
                 "block_type 2 with len {total_block_len} must return HandshakeError"
             );
         }
@@ -376,15 +371,18 @@ mod tests {
 
         // block_type == 8 (TS5Server): lengths 42, 43 (missing prop_count), and truncated properties.
         for tail in [
-            vec![],                // len 42
-            vec![1],               // len 43 (cut off before prop_count)
-            vec![1, 1],            // len 44 (declares 1 prop, missing prop_len)
-            vec![1, 1, 5],         // len 45 (declares 5-byte prop, 0 bytes follow)
-            vec![1, 1, 5, 0xaa],   // len 46 (declares 5-byte prop, 1 byte follows)
+            vec![],              // len 42
+            vec![1],             // len 43 (cut off before prop_count)
+            vec![1, 1],          // len 44 (declares 1 prop, missing prop_len)
+            vec![1, 1, 5],       // len 45 (declares 5-byte prop, 0 bytes follow)
+            vec![1, 1, 5, 0xaa], // len 46 (declares 5-byte prop, 1 byte follows)
         ] {
             let block = make_block_raw(8, key, 10, 20, &tail);
             assert!(
-                matches!(parse_licenses(&wrap_chain(&[&block])), Err(Error::Handshake(_))),
+                matches!(
+                    parse_licenses(&wrap_chain(&[&block])),
+                    Err(Error::Handshake(_))
+                ),
                 "block_type 8 with len {} must return HandshakeError",
                 block.len()
             );

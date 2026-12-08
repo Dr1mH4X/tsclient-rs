@@ -2,7 +2,7 @@ use crate::AbortSignal;
 
 use super::errors::StreamError;
 
-/// 流采集源（`setupstream` 中的 `type` 字段）。
+/// Stream capture source (`type` in `setupstream`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamSource {
     None,
@@ -14,7 +14,7 @@ pub enum StreamSource {
 }
 
 impl StreamSource {
-    /// 从线缆整数值解码采集源。
+    /// Decode a capture source from its wire integer.
     pub const fn from_wire(value: u32) -> Self {
         match value {
             0 => Self::None,
@@ -26,7 +26,7 @@ impl StreamSource {
         }
     }
 
-    /// 当为已知命名值时返回对应线缆整数（用于 `setupstream` 参数校验）。
+    /// Wire integer for a known named value (used to validate `setupstream` arguments).
     pub const fn known_wire_code(self) -> Option<u32> {
         match self {
             Self::None => Some(0),
@@ -39,7 +39,7 @@ impl StreamSource {
     }
 }
 
-/// 流可见性（`accessibility` / `access` 字段）。
+/// Stream visibility (`accessibility` / `access`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamAccessibility {
     None,
@@ -50,7 +50,7 @@ pub enum StreamAccessibility {
 }
 
 impl StreamAccessibility {
-    /// 从线缆整数值解码可见性。
+    /// Decode visibility from its wire integer.
     pub const fn from_wire(value: u32) -> Self {
         match value {
             0 => Self::None,
@@ -61,7 +61,7 @@ impl StreamAccessibility {
         }
     }
 
-    /// 当为已知命名值时返回对应线缆整数（用于 `setupstream` 参数校验）。
+    /// Wire integer for a known named value (used to validate `setupstream` arguments).
     pub const fn known_wire_code(self) -> Option<u32> {
         match self {
             Self::None => Some(0),
@@ -73,7 +73,7 @@ impl StreamAccessibility {
     }
 }
 
-/// 媒体传输模式（`mode` 字段）。
+/// Media transport mode (`mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamTransport {
     P2p,
@@ -81,7 +81,7 @@ pub enum StreamTransport {
 }
 
 impl StreamTransport {
-    /// 从线缆整数值解码传输模式；`0` 表示服务端未指定。
+    /// Decode the transport mode from its wire integer; `0` means the server did not specify one.
     pub const fn from_wire(value: u32) -> Option<Self> {
         match value {
             0 => None,
@@ -91,7 +91,7 @@ impl StreamTransport {
     }
 }
 
-/// 已知流描述（整合自 `notifystreamstarted` 与 `notifystreaminfo`）。
+/// Known stream description (merged from `notifystreamstarted` and `notifystreaminfo`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamInfo {
     pub id: String,
@@ -106,7 +106,7 @@ pub struct StreamInfo {
     pub viewers: Option<i64>,
 }
 
-/// 请求观看流的用户身份信息。
+/// Identity of a viewer requesting to watch a stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewerIdentity {
     pub client_id: i32,
@@ -114,7 +114,7 @@ pub struct ViewerIdentity {
     pub nickname: Option<String>,
 }
 
-/// 透传给远程端的 ICE Candidate 载荷。
+/// ICE candidate payload passed through to the remote endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IceCandidate {
     pub candidate: String,
@@ -122,7 +122,7 @@ pub struct IceCandidate {
     pub sdp_m_line_index: Option<u16>,
 }
 
-/// 未知或自定义形状的信令 JSON 消息（原样透传）。
+/// Unknown or custom-shaped signaling JSON, passed through unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawSignal {
     pub cmd: String,
@@ -130,14 +130,14 @@ pub struct RawSignal {
     pub json: String,
 }
 
-/// `Streams::new` 构造配置。
+/// `Streams::new` construction config.
 #[derive(Debug, Clone, Default)]
 pub struct StreamsOptions {
-    /// 拒绝过的观众按 UID 记住（上限 1024），再次申请时直接忽略不再派发请求。
+    /// Remember denied viewers by UID (up to 1024) and ignore later requests from them without dispatching.
     pub remember_denied: bool,
 }
 
-/// 发布新流的配置（`Streams::publish`）。
+/// Config for publishing a new stream (`Streams::publish`).
 #[derive(Debug, Clone)]
 pub struct PublishOptions {
     pub name: String,
@@ -166,7 +166,7 @@ impl Default for PublishOptions {
 }
 
 impl PublishOptions {
-    /// 以指定流名称构造默认发布参数（`screen` / `public` / `1_500_000` / 无人数上限）。
+    /// Build default publish arguments for a stream name (`screen` / `public` / `1_500_000` / no viewer limit).
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -175,7 +175,7 @@ impl PublishOptions {
     }
 }
 
-/// 请求观看流的配置（`Streams::watch`）。
+/// Config for requesting to watch a stream (`Streams::watch`).
 #[derive(Debug, Clone, Default)]
 pub struct WatchOptions {
     pub message: String,
@@ -183,7 +183,7 @@ pub struct WatchOptions {
     pub abort: Option<AbortSignal>,
 }
 
-/// `Streams::watch` 的目标，支持流 ID 或已知 [`StreamInfo`]。
+/// Target for `Streams::watch`: a stream ID or a known [`StreamInfo`].
 #[derive(Debug, Clone, Copy)]
 pub enum WatchTarget<'a> {
     Id(&'a str),
@@ -208,7 +208,7 @@ impl<'a> From<&'a StreamInfo> for WatchTarget<'a> {
     }
 }
 
-/// 流结束原因分类。
+/// Why a stream ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamEndCause {
     Stopped,
@@ -218,14 +218,14 @@ pub enum StreamEndCause {
     Disposed,
 }
 
-/// `PublishedStream` 结束事件载荷。
+/// Payload of a `PublishedStream` end event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamEnded {
     pub cause: StreamEndCause,
     pub reason: u32,
 }
 
-/// 信令对端句柄（[`crate::stream::ViewerPeer`] / [`crate::stream::StreamView`]）关闭原因。
+/// Why a signaling peer handle ([`crate::stream::ViewerPeer`] / [`crate::stream::StreamView`]) closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerCloseCause {
     Closed,
@@ -235,14 +235,14 @@ pub enum PeerCloseCause {
     Disposed,
 }
 
-/// 信令对端关闭事件载荷。
+/// Payload of a signaling peer close event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerClosed {
     pub cause: PeerCloseCause,
     pub reason: Option<u32>,
 }
 
-/// `JoinRequest` 当前状态。
+/// Current `JoinRequest` state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JoinRequestState {
     Pending,
@@ -253,20 +253,20 @@ pub enum JoinRequestState {
     Failed,
 }
 
-/// `JoinRequest` 被提前关闭的原因。
+/// Why a `JoinRequest` closed early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JoinRequestCloseCause {
     Withdrawn,
     Ended,
 }
 
-/// 静态检查告警代码。
+/// Static check warning code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamWarningCode {
     OfferWithoutAudio,
 }
 
-/// `Streams` 发出的非致命警告。
+/// Non-fatal warning emitted by `Streams`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamWarning {
     pub code: StreamWarningCode,
@@ -275,14 +275,14 @@ pub struct StreamWarning {
     pub message: String,
 }
 
-/// 观众进入/离开流的通知事件。
+/// Viewer joined/left a stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamViewerEvent {
     pub info: StreamInfo,
     pub client_id: i32,
 }
 
-/// 流停止事件（在 `Streams` 总线上派发）。
+/// Stream stopped event (dispatched on the `Streams` bus).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamStoppedEvent {
     pub info: StreamInfo,
@@ -290,7 +290,7 @@ pub struct StreamStoppedEvent {
     pub reason: u32,
 }
 
-/// `Streams` 实例公开事件。
+/// Public `Streams` event.
 #[derive(Debug, Clone)]
 pub enum StreamsEvent {
     Started(StreamInfo),
@@ -302,7 +302,7 @@ pub enum StreamsEvent {
     Warning(StreamWarning),
 }
 
-/// `ViewerPeer` / `StreamView` 收到的信令与关闭事件。
+/// Signaling and close events received by `ViewerPeer` / `StreamView`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerEvent {
     Offer(String),
@@ -312,7 +312,7 @@ pub enum PeerEvent {
     Closed(PeerClosed),
 }
 
-/// `JoinRequest` 生命周期事件。
+/// `JoinRequest` lifecycle event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinRequestEvent {
     Closed { cause: JoinRequestCloseCause },

@@ -14,7 +14,7 @@ use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS};
 
 // ---- Permission identifier & value types -----------------------------------
 
-/// 权限标识：支持按数值 `permid` 或符号名 `permsid` 传参（对齐 `teamspeak-js` `Permission`）。
+/// Permission identifier: accepts a numeric `permid` or a symbolic `permsid` (aligned with `teamspeak-js` `Permission`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -49,28 +49,28 @@ impl From<&String> for PermissionKey {
     }
 }
 
-/// 按数值 `permid` 构造权限标识（对应 JS `permissionByID`）。
+/// Build a permission identifier from a numeric `permid` (JS `permissionByID`).
 pub fn permission_by_id(id: u32) -> PermissionKey {
     PermissionKey::Id(id)
 }
 
-/// 按符号名 `permsid` 构造权限标识（对应 JS `permissionByName`）。
+/// Build a permission identifier from a symbolic `permsid` (JS `permissionByName`).
 pub fn permission_by_name(name: impl Into<String>) -> PermissionKey {
     PermissionKey::Name(name.into())
 }
 
-/// 权限列表查询选项（`*permlist`）。
+/// Permission list query options (`*permlist`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct PermissionListOptions {
-    /// 附加 `-permsid` 开关，要求服务端返回符号名 `permsid` 而非数值 `permid`。
+    /// Add `-permsid` so the server returns symbolic `permsid` instead of numeric `permid`.
     pub permsid: bool,
 }
 
-/// 单条权限列表项（`*permlist` 返回行）。
+/// One permission list row (`*permlist` reply).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -83,7 +83,7 @@ pub struct PermissionEntry {
     pub skip: bool,
 }
 
-/// 通用权限赋值项（频道 / 频道组 / 频道客户端批量写权限）。
+/// Generic permission assignment entry (batch writes for channels, channel groups, and channel clients).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -103,18 +103,18 @@ impl PermissionValue {
     }
 }
 
-/// 单条客户端权限设置选项（`clientaddperm`）。
+/// One client permission assignment option (`clientaddperm`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ClientPermissionOptions {
-    /// 是否跳过频道与频道组覆盖（`permskip`，始终发送，默认 `false`）。
+    /// Whether to skip channel and channel group overrides (`permskip`, always sent, default `false`).
     pub skip: bool,
 }
 
-/// 客户端批量权限赋值项（`clientaddperm`）。
+/// Client batch permission assignment entry (`clientaddperm`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -136,20 +136,20 @@ impl ClientPermissionValue {
     }
 }
 
-/// 单条服务器组权限设置选项（`servergroupaddperm` / `servergroupautoaddperm`）。
+/// One server group permission assignment option (`servergroupaddperm` / `servergroupautoaddperm`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ServerGroupPermissionOptions {
-    /// 是否取反，使多组冲突时取最小值（`permnegated`，始终发送，默认 `false`）。
+    /// Whether to negate, taking the minimum when groups conflict (`permnegated`, always sent, default `false`).
     pub negated: bool,
-    /// 是否跳过频道与客户端覆盖（`permskip`，始终发送，默认 `false`）。
+    /// Whether to skip channel and client overrides (`permskip`, always sent, default `false`).
     pub skip: bool,
 }
 
-/// 服务器组批量权限赋值项（`servergroupaddperm` / `servergroupautoaddperm`）。
+/// Server group batch permission assignment entry (`servergroupaddperm` / `servergroupautoaddperm`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -178,7 +178,7 @@ impl ServerGroupPermissionValue {
     }
 }
 
-/// 权限目录条目（`permissionlist`）。
+/// Permission catalog entry (`permissionlist`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -190,7 +190,7 @@ pub struct PermissionInfo {
     pub description: String,
 }
 
-/// 权限名到数值 ID 的映射条目（`permidgetbyname`）。
+/// Permission name to numeric id mapping entry (`permidgetbyname`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -201,7 +201,7 @@ pub struct PermissionIdMapping {
     pub id: u32,
 }
 
-/// 当前连接自身解析后的有效权限（`permget`）。
+/// Effective permission of the current connection (`permget`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -213,7 +213,7 @@ pub struct OwnPermission {
     pub value: i32,
 }
 
-/// 权限赋值位置（`permfind` 与 `permoverview` 报告的 `t` / `id1` / `id2` / `p`）。
+/// Permission assignment location (the `t` / `id1` / `id2` / `p` reported by `permfind` and `permoverview`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -274,7 +274,7 @@ impl PermissionLocation {
     }
 }
 
-/// 客户端在指定频道下的单条权限生效明细（`permoverview`）。
+/// One effective permission detail for a client in a channel (`permoverview`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -304,9 +304,7 @@ pub(crate) fn encode_permission_param(key: &PermissionKey) -> Result<(String, St
     match key {
         PermissionKey::Name(name) => {
             if name.is_empty() {
-                return Err(Error::Teamspeak(
-                    "a permission name cannot be empty".into(),
-                ));
+                return Err(Error::Teamspeak("a permission name cannot be empty".into()));
             }
             Ok(("permsid".into(), name.clone()))
         }
@@ -437,7 +435,7 @@ fn push_list_permsid(params: &mut Vec<(String, String)>, options: PermissionList
 
 // ---- Global permission queries & reset -------------------------------------
 
-/// 列出服务器完整权限目录（`permissionlist`）；语音协议未返回 `permid` 时按过滤组标记后的 1-based 序号编号；1281 返回空列表。
+/// List the full server permission catalog (`permissionlist`); when the voice protocol omits `permid`, number entries 1-based after filtering group markers; 1281 returns an empty list.
 pub async fn list_permissions(client: &Client) -> Result<Vec<PermissionInfo>, Error> {
     let rows = query_list_1281(client, "permissionlist").await?;
     Ok(parse_permission_list(&rows))
@@ -445,9 +443,7 @@ pub async fn list_permissions(client: &Client) -> Result<Vec<PermissionInfo>, Er
 
 pub(crate) fn build_get_permission_id_by_name_command(name: &str) -> Result<String, Error> {
     if name.is_empty() {
-        return Err(Error::Teamspeak(
-            "a permission name cannot be empty".into(),
-        ));
+        return Err(Error::Teamspeak("a permission name cannot be empty".into()));
     }
     Ok(build_command_owned(
         "permidgetbyname",
@@ -455,7 +451,7 @@ pub(crate) fn build_get_permission_id_by_name_command(name: &str) -> Result<Stri
     ))
 }
 
-/// 按符号名解析单个权限 ID（`permidgetbyname`）；服务端未返回行时返回 `Ok(None)`，行缺 `permid` 时报错。
+/// Resolve one permission ID by symbolic name (`permidgetbyname`); returns `Ok(None)` when the server sends no row, and errors when the row lacks `permid`.
 pub async fn get_permission_id_by_name(client: &Client, name: &str) -> Result<Option<u32>, Error> {
     let cmd = build_get_permission_id_by_name_command(name)?;
     let rows = client
@@ -481,9 +477,7 @@ pub(crate) fn build_get_permission_ids_by_name_command<S: AsRef<str>>(
     for name in names {
         let s = name.as_ref();
         if s.is_empty() {
-            return Err(Error::Teamspeak(
-                "a permission name cannot be empty".into(),
-            ));
+            return Err(Error::Teamspeak("a permission name cannot be empty".into()));
         }
         rows.push(vec![("permsid".into(), s.to_string())]);
     }
@@ -504,7 +498,7 @@ pub(crate) fn parse_permission_id_mappings(
         .collect()
 }
 
-/// 批量按符号名解析多个权限 ID（`permidgetbyname` 多行 `|` 编码）；空列表不发包直接返回空列表。
+/// Resolve several permission IDs by symbolic name (`permidgetbyname` with multiple `|`-encoded rows); an empty list returns an empty list without sending.
 pub async fn get_permission_ids_by_name<S: AsRef<str>>(
     client: &Client,
     names: &[S],
@@ -523,7 +517,7 @@ pub(crate) fn build_find_permission_command(key: &PermissionKey) -> Result<Strin
     Ok(build_command_owned("permfind", &[param]))
 }
 
-/// 检索某项权限在服务器上的全部赋值位置（`permfind`）；1281 返回空列表。
+/// Find every server location where a permission is assigned (`permfind`); 1281 returns an empty list.
 pub async fn find_permission(
     client: &Client,
     permission: impl Into<PermissionKey>,
@@ -539,7 +533,7 @@ pub(crate) fn build_get_own_permission_command(key: &PermissionKey) -> Result<St
     Ok(build_command_owned("permget", &[param]))
 }
 
-/// 查询当前连接自身在单项权限上的最终有效值（`permget`）。
+/// Query the final effective value of one permission for the current connection (`permget`).
 pub async fn get_own_permission(
     client: &Client,
     permission: impl Into<PermissionKey>,
@@ -555,7 +549,7 @@ pub async fn get_own_permission(
     parse_own_permission(first)
 }
 
-/// 将 `permget` 批量参数按 `permsid` 与 `permid` 拆分为最多两条命令，规避 TS6 混用时回包错位问题。
+/// Split a batch `permget` request into at most two commands by `permsid` and `permid` to avoid TS6 reply mix-ups when both are used.
 pub(crate) fn build_get_own_permissions_batches(
     permissions: &[PermissionKey],
 ) -> Result<Vec<(Vec<usize>, String)>, Error> {
@@ -591,8 +585,8 @@ pub(crate) fn build_get_own_permissions_batches(
     Ok(batches)
 }
 
-/// 批量查询当前连接自身在多项权限上的有效值（`permget`），结果按入参顺序返回；
-/// 混用名称与 ID 时自动拆为两条命令以规避 TS6 服务端缺陷，空列表不发包。
+/// Batch-query effective values for several permissions of the current connection (`permget`), returned in input order;
+/// mixed names and IDs are split into two commands to work around the TS6 server defect, and an empty list sends nothing.
 pub async fn get_own_permissions(
     client: &Client,
     permissions: &[PermissionKey],
@@ -634,7 +628,7 @@ pub(crate) fn build_get_permission_overview_command(channel_id: u64, client_db_i
     )
 }
 
-/// 查询指定客户端在指定频道下的全部权限生效明细（`permoverview`，固定传 `permid=0`）；1281 返回空列表。
+/// Query every effective permission detail for a client in a channel (`permoverview`, always `permid=0`); 1281 returns an empty list.
 pub async fn get_permission_overview(
     client: &Client,
     channel_id: u64,
@@ -651,7 +645,7 @@ pub(crate) fn parse_permreset_token(rows: &[HashMap<String, String>]) -> Result<
         .ok_or_else(|| Error::Teamspeak("no token returned for permreset".into()))
 }
 
-/// 重置虚拟服务器权限系统为默认配置（`permreset`），返回服务端新生成的初始管理员特权密钥 `token`。
+/// Reset the virtual server permission system to defaults (`permreset`) and return the new initial admin privilege key `token`.
 pub async fn reset_permissions(client: &Client) -> Result<String, Error> {
     let rows = client
         .exec_command_with_response("permreset", CMD_TIMEOUT_MS)
@@ -670,7 +664,7 @@ pub(crate) fn build_list_server_group_permissions_command(
     build_command_owned("servergrouppermlist", &params)
 }
 
-/// 列出服务器组已设置的权限（`servergrouppermlist`，支持 `-permsid`）；1281 返回空列表。
+/// List permissions assigned to a server group (`servergrouppermlist`, supports `-permsid`); 1281 returns an empty list.
 pub async fn list_server_group_permissions(
     client: &Client,
     group_id: u64,
@@ -700,7 +694,7 @@ pub(crate) fn build_add_server_group_permission_command(
     ))
 }
 
-/// 为服务器组设置单项权限（`servergroupaddperm`）。
+/// Set one permission on a server group (`servergroupaddperm`).
 pub async fn add_server_group_permission(
     client: &Client,
     group_id: u64,
@@ -768,7 +762,7 @@ pub(crate) fn build_add_server_group_permissions_command(
     Ok(build_command_rows("servergroupaddperm", &common, &rows))
 }
 
-/// 批量为服务器组设置多项权限（`servergroupaddperm`，支持 `-continueonerror`）；空列表不发包。
+/// Set several permissions on a server group (`servergroupaddperm`, supports `-continueonerror`); an empty list sends nothing.
 pub async fn add_server_group_permissions(
     client: &Client,
     group_id: u64,
@@ -793,7 +787,7 @@ pub(crate) fn build_delete_server_group_permission_command(
     ))
 }
 
-/// 从服务器组移除单项权限（`servergroupdelperm`）。
+/// Remove one permission from a server group (`servergroupdelperm`).
 pub async fn delete_server_group_permission(
     client: &Client,
     group_id: u64,
@@ -821,7 +815,7 @@ pub(crate) fn build_delete_server_group_permissions_command(
     Ok(build_command_rows("servergroupdelperm", &common, &rows))
 }
 
-/// 批量从服务器组移除多项权限（`servergroupdelperm`，支持 `-continueonerror`）；空列表不发包。
+/// Remove several permissions from a server group (`servergroupdelperm`, supports `-continueonerror`); an empty list sends nothing.
 pub async fn delete_server_group_permissions(
     client: &Client,
     group_id: u64,
@@ -856,7 +850,7 @@ pub(crate) fn build_add_server_group_permission_by_type_command(
     ))
 }
 
-/// 按自动更新组类型（`sgtype`）设置单项服务器组权限（`servergroupautoaddperm`）。
+/// Set one server group permission by auto-update group type (`sgtype`) (`servergroupautoaddperm`).
 pub async fn add_server_group_permission_by_type(
     client: &Client,
     group_type: GroupAutoUpdateType,
@@ -865,8 +859,7 @@ pub async fn add_server_group_permission_by_type(
     options: ServerGroupPermissionOptions,
 ) -> Result<(), Error> {
     let key = permission.into();
-    let cmd =
-        build_add_server_group_permission_by_type_command(group_type, &key, value, options)?;
+    let cmd = build_add_server_group_permission_by_type_command(group_type, &key, value, options)?;
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
@@ -882,7 +875,7 @@ pub(crate) fn build_add_server_group_permissions_by_type_command(
     Ok(build_command_rows("servergroupautoaddperm", &common, &rows))
 }
 
-/// 按自动更新组类型（`sgtype`）批量设置服务器组权限（`servergroupautoaddperm`）；空列表不发包。
+/// Set several server group permissions by auto-update group type (`sgtype`) (`servergroupautoaddperm`); an empty list sends nothing.
 pub async fn add_server_group_permissions_by_type(
     client: &Client,
     group_type: GroupAutoUpdateType,
@@ -906,7 +899,7 @@ pub(crate) fn build_delete_server_group_permission_by_type_command(
     ))
 }
 
-/// 按自动更新组类型（`sgtype`）移除单项服务器组权限（`servergroupautodelperm`）。
+/// Remove one server group permission by auto-update group type (`sgtype`) (`servergroupautodelperm`).
 pub async fn delete_server_group_permission_by_type(
     client: &Client,
     group_type: GroupAutoUpdateType,
@@ -929,14 +922,13 @@ pub(crate) fn build_delete_server_group_permissions_by_type_command(
     Ok(build_command_rows("servergroupautodelperm", &common, &rows))
 }
 
-/// 按自动更新组类型（`sgtype`）批量移除服务器组权限（`servergroupautodelperm`）；空列表不发包。
+/// Remove several server group permissions by auto-update group type (`sgtype`) (`servergroupautodelperm`); an empty list sends nothing.
 pub async fn delete_server_group_permissions_by_type(
     client: &Client,
     group_type: GroupAutoUpdateType,
     permissions: &[PermissionKey],
 ) -> Result<(), Error> {
-    let Some(cmd) =
-        build_delete_server_group_permissions_by_type_command(group_type, permissions)?
+    let Some(cmd) = build_delete_server_group_permissions_by_type_command(group_type, permissions)?
     else {
         return Ok(());
     };
@@ -954,7 +946,7 @@ pub(crate) fn build_list_channel_group_permissions_command(
     build_command_owned("channelgrouppermlist", &params)
 }
 
-/// 列出频道组已设置的权限（`channelgrouppermlist`，支持 `-permsid`）；1281 返回空列表。
+/// List permissions assigned to a channel group (`channelgrouppermlist`, supports `-permsid`); 1281 returns an empty list.
 pub async fn list_channel_group_permissions(
     client: &Client,
     group_id: u64,
@@ -981,7 +973,7 @@ pub(crate) fn build_add_channel_group_permission_command(
     ))
 }
 
-/// 为频道组设置单项权限（`channelgroupaddperm`）。
+/// Set one permission on a channel group (`channelgroupaddperm`).
 pub async fn add_channel_group_permission(
     client: &Client,
     group_id: u64,
@@ -1010,7 +1002,7 @@ pub(crate) fn build_add_channel_group_permissions_command(
     Ok(build_command_rows("channelgroupaddperm", &common, &rows))
 }
 
-/// 批量为频道组设置多项权限（`channelgroupaddperm`，支持 `-continueonerror`）；空列表不发包。
+/// Set several permissions on a channel group (`channelgroupaddperm`, supports `-continueonerror`); an empty list sends nothing.
 pub async fn add_channel_group_permissions(
     client: &Client,
     group_id: u64,
@@ -1035,7 +1027,7 @@ pub(crate) fn build_delete_channel_group_permission_command(
     ))
 }
 
-/// 从频道组移除单项权限（`channelgroupdelperm`）。
+/// Remove one permission from a channel group (`channelgroupdelperm`).
 pub async fn delete_channel_group_permission(
     client: &Client,
     group_id: u64,
@@ -1063,7 +1055,7 @@ pub(crate) fn build_delete_channel_group_permissions_command(
     Ok(build_command_rows("channelgroupdelperm", &common, &rows))
 }
 
-/// 批量从频道组移除多项权限（`channelgroupdelperm`，支持 `-continueonerror`）；空列表不发包。
+/// Remove several permissions from a channel group (`channelgroupdelperm`, supports `-continueonerror`); an empty list sends nothing.
 pub async fn delete_channel_group_permissions(
     client: &Client,
     group_id: u64,
@@ -1088,7 +1080,7 @@ pub(crate) fn build_list_channel_permissions_command(
     build_command_owned("channelpermlist", &params)
 }
 
-/// 列出频道直接设置的权限（`channelpermlist`，支持 `-permsid`）；1281 返回空列表。
+/// List permissions set directly on a channel (`channelpermlist`, supports `-permsid`); 1281 returns an empty list.
 pub async fn list_channel_permissions(
     client: &Client,
     channel_id: u64,
@@ -1115,7 +1107,7 @@ pub(crate) fn build_add_channel_permission_command(
     ))
 }
 
-/// 为频道设置单项权限（`channeladdperm`）。
+/// Set one permission on a channel (`channeladdperm`).
 pub async fn add_channel_permission(
     client: &Client,
     channel_id: u64,
@@ -1144,7 +1136,7 @@ pub(crate) fn build_add_channel_permissions_command(
     Ok(build_command_rows("channeladdperm", &common, &rows))
 }
 
-/// 批量为频道设置多项权限（`channeladdperm`，支持 `-continueonerror`）；空列表不发包。
+/// Set several permissions on a channel (`channeladdperm`, supports `-continueonerror`); an empty list sends nothing.
 pub async fn add_channel_permissions(
     client: &Client,
     channel_id: u64,
@@ -1168,7 +1160,7 @@ pub(crate) fn build_delete_channel_permission_command(
     ))
 }
 
-/// 从频道移除单项权限（`channeldelperm`）。
+/// Remove one permission from a channel (`channeldelperm`).
 pub async fn delete_channel_permission(
     client: &Client,
     channel_id: u64,
@@ -1191,7 +1183,7 @@ pub(crate) fn build_delete_channel_permissions_command(
     Ok(build_command_rows("channeldelperm", &common, &rows))
 }
 
-/// 批量从频道移除多项权限（`channeldelperm`）；空列表不发包。
+/// Remove several permissions from a channel (`channeldelperm`); an empty list sends nothing.
 pub async fn delete_channel_permissions(
     client: &Client,
     channel_id: u64,
@@ -1214,7 +1206,7 @@ pub(crate) fn build_list_client_permissions_command(
     build_command_owned("clientpermlist", &params)
 }
 
-/// 列出客户端全局直接设置的权限（`clientpermlist`，支持 `-permsid`）；1281 返回空列表。
+/// List global permissions set directly on a client (`clientpermlist`, supports `-permsid`); 1281 returns an empty list.
 pub async fn list_client_permissions(
     client: &Client,
     client_db_id: u64,
@@ -1243,7 +1235,7 @@ pub(crate) fn build_add_client_permission_command(
     ))
 }
 
-/// 为客户端设置单项全局权限（`clientaddperm`，始终发送 `permskip`）。
+/// Set one global permission on a client (`clientaddperm`, always sends `permskip`).
 pub async fn add_client_permission(
     client: &Client,
     client_db_id: u64,
@@ -1283,7 +1275,7 @@ pub(crate) fn build_add_client_permissions_command(
     Ok(build_command_rows("clientaddperm", &common, &rows))
 }
 
-/// 批量为客户端设置多项全局权限（`clientaddperm`，支持 `-continueonerror`）；空列表不发包。
+/// Set several global permissions on a client (`clientaddperm`, supports `-continueonerror`); an empty list sends nothing.
 pub async fn add_client_permissions(
     client: &Client,
     client_db_id: u64,
@@ -1308,7 +1300,7 @@ pub(crate) fn build_delete_client_permission_command(
     ))
 }
 
-/// 从客户端移除单项全局权限（`clientdelperm`）。
+/// Remove one global permission from a client (`clientdelperm`).
 pub async fn delete_client_permission(
     client: &Client,
     client_db_id: u64,
@@ -1331,7 +1323,7 @@ pub(crate) fn build_delete_client_permissions_command(
     Ok(build_command_rows("clientdelperm", &common, &rows))
 }
 
-/// 批量从客户端移除多项全局权限（`clientdelperm`）；空列表不发包。
+/// Remove several global permissions from a client (`clientdelperm`); an empty list sends nothing.
 pub async fn delete_client_permissions(
     client: &Client,
     client_db_id: u64,
@@ -1358,7 +1350,7 @@ pub(crate) fn build_list_channel_client_permissions_command(
     build_command_owned("channelclientpermlist", &params)
 }
 
-/// 列出客户端在单频道内的权限（`channelclientpermlist`，支持 `-permsid`）；1281 返回空列表。
+/// List a client's permissions in one channel (`channelclientpermlist`, supports `-permsid`); 1281 returns an empty list.
 pub async fn list_channel_client_permissions(
     client: &Client,
     channel_id: u64,
@@ -1388,7 +1380,7 @@ pub(crate) fn build_add_channel_client_permission_command(
     ))
 }
 
-/// 为客户端在单频道内设置单项权限（`channelclientaddperm`）。
+/// Set one permission for a client in one channel (`channelclientaddperm`).
 pub async fn add_channel_client_permission(
     client: &Client,
     channel_id: u64,
@@ -1420,7 +1412,7 @@ pub(crate) fn build_add_channel_client_permissions_command(
     Ok(build_command_rows("channelclientaddperm", &common, &rows))
 }
 
-/// 批量为客户端在单频道内设置多项权限（`channelclientaddperm`，支持 `-continueonerror`）；空列表不发包。
+/// Set several permissions for a client in one channel (`channelclientaddperm`, supports `-continueonerror`); an empty list sends nothing.
 pub async fn add_channel_client_permissions(
     client: &Client,
     channel_id: u64,
@@ -1456,7 +1448,7 @@ pub(crate) fn build_delete_channel_client_permission_command(
     ))
 }
 
-/// 移除客户端在单频道内的单项权限（`channelclientdelperm`）。
+/// Remove one permission for a client in one channel (`channelclientdelperm`).
 pub async fn delete_channel_client_permission(
     client: &Client,
     channel_id: u64,
@@ -1484,7 +1476,7 @@ pub(crate) fn build_delete_channel_client_permissions_command(
     Ok(build_command_rows("channelclientdelperm", &common, &rows))
 }
 
-/// 批量移除客户端在单频道内的多项权限（`channelclientdelperm`）；空列表不发包。
+/// Remove several permissions for a client in one channel (`channelclientdelperm`); an empty list sends nothing.
 pub async fn delete_channel_client_permissions(
     client: &Client,
     channel_id: u64,
@@ -1644,12 +1636,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_permission_location(&row(&[
-                ("t", "99"),
-                ("id1", "1"),
-                ("id2", "2"),
-                ("p", "1")
-            ])),
+            parse_permission_location(&row(&[("t", "99"), ("id1", "1"), ("id2", "2"), ("p", "1")])),
             PermissionLocation::Unknown {
                 target: 99,
                 id1: 1,
@@ -1804,7 +1791,10 @@ mod tests {
             "servergrouppermlist sgid=6 -permsid"
         );
         assert_eq!(
-            build_list_channel_group_permissions_command(4, PermissionListOptions { permsid: true }),
+            build_list_channel_group_permissions_command(
+                4,
+                PermissionListOptions { permsid: true }
+            ),
             "channelgrouppermlist cgid=4 -permsid"
         );
         assert_eq!(
@@ -1881,12 +1871,17 @@ mod tests {
         assert_eq!(
             build_add_channel_permissions_command(
                 2,
-                &[PermissionValue::new(talk.clone(), 1), PermissionValue::new(7u32, 2)],
+                &[
+                    PermissionValue::new(talk.clone(), 1),
+                    PermissionValue::new(7u32, 2)
+                ],
                 BatchOptions::default(),
             )
             .unwrap()
             .as_deref(),
-            Some("channeladdperm cid=2 permsid=i_client_talk_power permvalue=1|permid=7 permvalue=2")
+            Some(
+                "channeladdperm cid=2 permsid=i_client_talk_power permvalue=1|permid=7 permvalue=2"
+            )
         );
         assert_eq!(
             build_add_channel_group_permissions_command(
@@ -1910,7 +1905,9 @@ mod tests {
             )
             .unwrap()
             .as_deref(),
-            Some("channelclientaddperm cid=2 cldbid=3 permsid=i_client_talk_power permvalue=1|permsid=i_client_poke_power permvalue=2")
+            Some(
+                "channelclientaddperm cid=2 cldbid=3 permsid=i_client_talk_power permvalue=1|permsid=i_client_poke_power permvalue=2"
+            )
         );
         assert_eq!(
             build_add_client_permissions_command(
@@ -1923,7 +1920,9 @@ mod tests {
             )
             .unwrap()
             .as_deref(),
-            Some("clientaddperm cldbid=3 permsid=i_client_talk_power permvalue=1 permskip=0|permsid=i_client_poke_power permvalue=2 permskip=1")
+            Some(
+                "clientaddperm cldbid=3 permsid=i_client_talk_power permvalue=1 permskip=0|permsid=i_client_poke_power permvalue=2 permskip=1"
+            )
         );
         assert_eq!(
             build_add_server_group_permissions_command(
@@ -1936,7 +1935,9 @@ mod tests {
             )
             .unwrap()
             .as_deref(),
-            Some("servergroupaddperm sgid=9 permsid=i_client_talk_power permvalue=1 permnegated=0 permskip=0|permsid=i_client_poke_power permvalue=2 permnegated=1 permskip=1")
+            Some(
+                "servergroupaddperm sgid=9 permsid=i_client_talk_power permvalue=1 permnegated=0 permskip=0|permsid=i_client_poke_power permvalue=2 permnegated=1 permskip=1"
+            )
         );
         assert_eq!(
             build_add_server_group_permissions_by_type_command(
@@ -1948,23 +1949,77 @@ mod tests {
             )
             .unwrap()
             .as_deref(),
-            Some("servergroupautoaddperm sgtype=20 permsid=i_client_talk_power permvalue=1 permnegated=0 permskip=0|permsid=i_client_poke_power permvalue=2 permnegated=0 permskip=0")
+            Some(
+                "servergroupautoaddperm sgtype=20 permsid=i_client_talk_power permvalue=1 permnegated=0 permskip=0|permsid=i_client_poke_power permvalue=2 permnegated=0 permskip=0"
+            )
         );
 
         // -continueonerror sits first on the 7 commands that document it
         let continue_cmds = [
-            build_add_channel_permissions_command(2, &[PermissionValue::new(talk.clone(), 1)], continue_flag).unwrap().unwrap(),
-            build_add_channel_group_permissions_command(4, &[PermissionValue::new(talk.clone(), 1)], continue_flag).unwrap().unwrap(),
-            build_add_channel_client_permissions_command(2, 3, &[PermissionValue::new(talk.clone(), 1)], continue_flag).unwrap().unwrap(),
-            build_add_client_permissions_command(3, &[ClientPermissionValue::new(talk.clone(), 1, false)], continue_flag).unwrap().unwrap(),
-            build_add_server_group_permissions_command(9, &[ServerGroupPermissionValue::new(talk.clone(), 1, false, false)], continue_flag).unwrap().unwrap(),
-            build_delete_channel_group_permissions_command(4, std::slice::from_ref(&talk), continue_flag).unwrap().unwrap(),
-            build_delete_server_group_permissions_command(9, std::slice::from_ref(&talk), continue_flag).unwrap().unwrap(),
+            build_add_channel_permissions_command(
+                2,
+                &[PermissionValue::new(talk.clone(), 1)],
+                continue_flag,
+            )
+            .unwrap()
+            .unwrap(),
+            build_add_channel_group_permissions_command(
+                4,
+                &[PermissionValue::new(talk.clone(), 1)],
+                continue_flag,
+            )
+            .unwrap()
+            .unwrap(),
+            build_add_channel_client_permissions_command(
+                2,
+                3,
+                &[PermissionValue::new(talk.clone(), 1)],
+                continue_flag,
+            )
+            .unwrap()
+            .unwrap(),
+            build_add_client_permissions_command(
+                3,
+                &[ClientPermissionValue::new(talk.clone(), 1, false)],
+                continue_flag,
+            )
+            .unwrap()
+            .unwrap(),
+            build_add_server_group_permissions_command(
+                9,
+                &[ServerGroupPermissionValue::new(
+                    talk.clone(),
+                    1,
+                    false,
+                    false,
+                )],
+                continue_flag,
+            )
+            .unwrap()
+            .unwrap(),
+            build_delete_channel_group_permissions_command(
+                4,
+                std::slice::from_ref(&talk),
+                continue_flag,
+            )
+            .unwrap()
+            .unwrap(),
+            build_delete_server_group_permissions_command(
+                9,
+                std::slice::from_ref(&talk),
+                continue_flag,
+            )
+            .unwrap()
+            .unwrap(),
         ];
         assert_eq!(
             continue_cmds
                 .iter()
-                .map(|line| line.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+                .map(|line| line
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" "))
                 .collect::<Vec<_>>(),
             vec![
                 "channeladdperm -continueonerror",
@@ -1980,28 +2035,51 @@ mod tests {
         // Batch deletes
         let pair = [talk.clone(), poke.clone()];
         assert_eq!(
-            build_delete_channel_permissions_command(2, &pair).unwrap().as_deref(),
+            build_delete_channel_permissions_command(2, &pair)
+                .unwrap()
+                .as_deref(),
             Some("channeldelperm cid=2 permsid=i_client_talk_power|permsid=i_client_poke_power")
         );
         assert_eq!(
-            build_delete_channel_group_permissions_command(4, &pair, BatchOptions::default()).unwrap().as_deref(),
-            Some("channelgroupdelperm cgid=4 permsid=i_client_talk_power|permsid=i_client_poke_power")
+            build_delete_channel_group_permissions_command(4, &pair, BatchOptions::default())
+                .unwrap()
+                .as_deref(),
+            Some(
+                "channelgroupdelperm cgid=4 permsid=i_client_talk_power|permsid=i_client_poke_power"
+            )
         );
         assert_eq!(
-            build_delete_channel_client_permissions_command(2, 3, &pair).unwrap().as_deref(),
-            Some("channelclientdelperm cid=2 cldbid=3 permsid=i_client_talk_power|permsid=i_client_poke_power")
+            build_delete_channel_client_permissions_command(2, 3, &pair)
+                .unwrap()
+                .as_deref(),
+            Some(
+                "channelclientdelperm cid=2 cldbid=3 permsid=i_client_talk_power|permsid=i_client_poke_power"
+            )
         );
         assert_eq!(
-            build_delete_client_permissions_command(3, &pair).unwrap().as_deref(),
+            build_delete_client_permissions_command(3, &pair)
+                .unwrap()
+                .as_deref(),
             Some("clientdelperm cldbid=3 permsid=i_client_talk_power|permsid=i_client_poke_power")
         );
         assert_eq!(
-            build_delete_server_group_permissions_command(9, &pair, BatchOptions::default()).unwrap().as_deref(),
-            Some("servergroupdelperm sgid=9 permsid=i_client_talk_power|permsid=i_client_poke_power")
+            build_delete_server_group_permissions_command(9, &pair, BatchOptions::default())
+                .unwrap()
+                .as_deref(),
+            Some(
+                "servergroupdelperm sgid=9 permsid=i_client_talk_power|permsid=i_client_poke_power"
+            )
         );
         assert_eq!(
-            build_delete_server_group_permissions_by_type_command(GroupAutoUpdateType::QueryGuest, &pair).unwrap().as_deref(),
-            Some("servergroupautodelperm sgtype=20 permsid=i_client_talk_power|permsid=i_client_poke_power")
+            build_delete_server_group_permissions_by_type_command(
+                GroupAutoUpdateType::QueryGuest,
+                &pair
+            )
+            .unwrap()
+            .as_deref(),
+            Some(
+                "servergroupautodelperm sgtype=20 permsid=i_client_talk_power|permsid=i_client_poke_power"
+            )
         );
 
         // Empty batch returns None; invalid permission in batch returns Err

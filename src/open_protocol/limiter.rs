@@ -12,7 +12,7 @@ struct CooldownKey {
     action: CooldownAction,
 }
 
-/// 按 `(peer, action)` 隔离单播冷却窗口，并以全局令牌桶限制出站 ACK 突发。
+/// Isolates unicast cooldowns per `(peer, action)` and limits outbound ACK bursts with a global token bucket.
 pub struct AckRateLimiter {
     cooldowns: HashMap<CooldownKey, Instant>,
     tokens: f64,
@@ -57,7 +57,7 @@ impl AckRateLimiter {
     }
 
     pub fn rollback(&mut self, peer: &str, action: CooldownAction, acquired_at: Instant) {
-        // 仅撤回单对端冷却；全局令牌桶刻意不退还，避免服务端 524/失败响应绕过防洪限流。
+        // Only the per-peer cooldown is refunded; the global token bucket is intentionally not, so a 524 or failed response cannot bypass flood control.
         let key = CooldownKey {
             peer: peer.to_string(),
             action,
@@ -97,7 +97,7 @@ pub enum AnnounceAttemptMode {
     Trailing,
 }
 
-/// 频道广播防抖状态机：合并短时间内连续切房，并在失败后允许单次快速重试。
+/// Channel broadcast debounce state machine: coalesces rapid channel switches and allows one fast retry after a failure.
 #[derive(Default)]
 pub struct AnnounceState {
     last_attempt: Option<Instant>,
@@ -157,7 +157,7 @@ impl AnnounceState {
     }
 }
 
-/// 发起侧 `query` 冷却记录，防止对普通客户端重复探测。
+/// Initiator-side `query` cooldown record, so ordinary clients are not probed repeatedly.
 pub struct QueryRateLimiter {
     cooldown: Duration,
     last_sent: HashMap<String, Instant>,
@@ -198,7 +198,7 @@ impl QueryRateLimiter {
     }
 }
 
-/// 在途 `list_req` 防重跟踪器，带 TTL 自动过期防止永久卡死。
+/// In-flight `list_req` duplicate tracker with TTL expiry so an entry cannot get stuck forever.
 pub struct InflightCommands {
     ttl: Duration,
     inflight: HashMap<String, Instant>,
@@ -237,7 +237,7 @@ impl InflightCommands {
     }
 }
 
-/// 低速跨频道背景探测队列：每连接每 UID 最多探测一次，遇防洪错误立即熔断清空。
+/// Slow cross-channel background probe queue: at most one probe per UID per connection, cleared immediately on a flood error.
 pub struct ProbeQueue {
     interval: Duration,
     initial_delay: Duration,
@@ -585,11 +585,11 @@ mod tests {
         assert_eq!(timer.delay, Duration::from_millis(1500));
         assert_eq!(queue.queued_len(), 3);
 
-        // 收到 announce 后反向剔除排队成员
+        // An announce removes the queued member in reverse.
         queue.mark_discovered("other-a");
         assert_eq!(queue.queued_len(), 2);
 
-        // 同频道未识别成员优先出队
+        // Unrecognized members in the same channel leave the queue first.
         let (first, next_timer) = queue.pop_next_ready(&known, t0 + Duration::from_millis(1500));
         assert_eq!(first, Some((4, "same-b".to_string())));
         assert_eq!(
@@ -597,7 +597,7 @@ mod tests {
             Some(Duration::from_millis(900))
         );
 
-        // 防洪熔断立即清空剩余队列并拒绝新入队
+        // A flood breaker clears the remaining queue immediately and rejects new entries.
         queue.halt_for_flood();
         assert!(queue.is_halted());
         assert_eq!(queue.queued_len(), 0);

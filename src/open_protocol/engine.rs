@@ -20,7 +20,7 @@ use super::types::{
 
 const MAX_CACHED_PEERS: usize = 1024;
 
-/// 纯同步、无 IO 的 OpenProtocol 协议引擎，可嵌入单线程 Actor 或被异步托管层驱动。
+/// Pure synchronous, IO-free OpenProtocol engine; it can run inside a single-threaded actor or be driven by the async managed layer.
 pub struct OpenProtocolEngine {
     config: OpenProtocolConfig,
     self_clid: Option<i32>,
@@ -199,8 +199,8 @@ impl OpenProtocolEngine {
         self.on_peer_left_with_reason(clid, None);
     }
 
-    /// 处理成员离开视图通知：总是移出探测队列；当 `reason_id` 为整服离开
-    /// （3=掉线/超时、5=踢出服务器、6=封禁、8=主动断开）且无其他在线分身时，清理缓存。
+    /// Handle a member leaving the view: always drop it from the probe queue; when `reason_id` is a whole-server leave
+    /// (3=timeout, 5=server kick, 6=ban, 8=voluntary disconnect) and no other session of the identity is online, clear the cache.
     pub fn on_peer_left_with_reason(&mut self, clid: i32, reason_id: Option<i32>) {
         self.probe_queue.remove_clid(clid);
         if matches!(reason_id, Some(3 | 5 | 6 | 8))
@@ -676,12 +676,12 @@ mod tests {
         assert_eq!(e1.outbound[1].target, PluginCommandTarget::Server);
         assert!(e1.outbound[1].data.contains(r#""noreply":true"#));
 
-        // 同频道重复通知不触发额外广播或全服公告
+        // A repeated notification in the same channel triggers no extra broadcast or server announce.
         let e2 = engine.on_self_moved(5, t0 + Duration::from_millis(100));
         assert!(e2.outbound.is_empty());
         assert!(e2.timers.is_empty());
 
-        // 真正切换频道只调度同频道尾随广播，不再重发全服单向公告
+        // An actual channel switch only schedules the same-channel trailing broadcast and does not resend the server-wide one-way announce.
         let e3 = engine.on_self_moved(6, t0 + Duration::from_millis(200));
         assert!(e3.outbound.is_empty());
         assert_eq!(e3.timers.len(), 1);
@@ -743,7 +743,7 @@ mod tests {
             Some("FlSpeak")
         );
 
-        // 即使 query 报文被伪造携带 noreply: true，也必须正常回发 announce_ack
+        // Even a forged query payload carrying noreply: true must still get an announce_ack.
         let query = PluginCommandEvent {
             name: IDENTITY_PLUGIN.to_string(),
             data: r#"{"v":1,"action":"query","noreply":true}"#.to_string(),
@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(sync.timers.len(), 1);
         assert_eq!(sync.timers[0].token, TimerToken::ProbeNext);
 
-        // 排队期间收到 peer-a 的 noreply 全服公告后，缓存更新且从待探测队列剔除
+        // While queued, peer-a's noreply server announce updates the cache and removes it from the probe queue.
         let beacon = PluginCommandEvent {
             name: IDENTITY_PLUGIN.to_string(),
             data: r#"{"v":1,"action":"announce","client_type":"flspeak","app_name":"FlSpeak","app_version":"0.1.14","noreply":true}"#.to_string(),
@@ -825,14 +825,14 @@ mod tests {
         let b_eff = engine.on_plugin_command(&beacon, None, t0 + Duration::from_millis(200));
         assert!(b_eff.outbound.is_empty());
 
-        // 定时器首次触发：探测 bot-uid，并跳过已被剔除的 peer-a，再排下一次 peer-b
+        // First timer tick: probe bot-uid, skip the removed peer-a, then schedule peer-b.
         let t1 = t0 + Duration::from_millis(1500);
         let p1 = engine.on_timer(TimerToken::ProbeNext, t1);
         assert_eq!(p1.outbound.len(), 1);
         assert_eq!(p1.outbound[0].target_id, Some(12));
         assert_eq!(p1.timers.len(), 1);
 
-        // 遇到服务端防洪错误 524：立即熔断并清空队列，后续定时器不发任何包
+        // Server flood error 524: trip the breaker and clear the queue; later timer ticks send nothing.
         let halt = engine.on_send_outcome(
             p1.outbound[0].receipt.clone(),
             SendOutcome::Failed { flood: true },

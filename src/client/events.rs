@@ -14,14 +14,14 @@ use crate::types::{
 
 use super::{Client, ClientInner};
 
-/// 串行队列单句柄容量上限（用于 voice_data / server_info_updated）。
+/// Per-handle capacity of the serial queue (used for voice_data / server_info_updated).
 pub(super) const MAX_QUEUED_SERIAL_EVENTS: usize = 256;
 
-/// 插件命令串行队列容量上限。
+/// Capacity of the serial plugin-command queue.
 const MAX_QUEUED_PLUGIN_COMMANDS: usize = 1024;
 
-/// 统一有序串行队列容量上限：所有客户端事件、频道事件、视图事件与被踢事件共享此队列，
-/// 严格按收包先后顺序依次派发，且回调执行时不持有任何内部锁。
+/// Capacity of the unified ordered serial queue: every client event, channel event, view event, and kick event shares it,
+/// dispatches strictly in packet arrival order, and runs callbacks without holding any internal lock.
 const MAX_QUEUED_ORDERED_EVENTS: usize = 4096;
 
 type OrderedEventItem = (Vec<EventHandler>, Event);
@@ -395,7 +395,7 @@ impl EventHandlers {
 // ---- ClientInner event delivery -------------------------------------------------
 
 impl ClientInner {
-    /// 视图版本推进时派发一次 `ViewChanged`；`Empty` / `Loading` 阶段静默不发。
+    /// Dispatch one `ViewChanged` when the revision advances; silent during `Empty` / `Loading`.
     pub(super) fn announce_view_changed(&mut self) {
         let revision = self.view.write().unwrap().announce();
         if let Some(revision) = revision {
@@ -675,7 +675,7 @@ impl Client {
             let sync_delivery = inner_weak
                 .upgrade()
                 .and_then(|inner| inner.lock().unwrap().deliver_event(ev));
-            // 同步回退路径同样在释放 inner 锁后执行回调，避免死锁。
+            // The synchronous fallback also runs callbacks after releasing the inner lock, to avoid deadlocks.
             if let Some((handlers, event)) = sync_delivery {
                 for h in handlers {
                     let ev = event.clone();
@@ -756,17 +756,17 @@ impl Client {
         self.push_ordered_handler(handler, |h| &mut h.client_channel_group_changed)
     }
 
-    /// 订阅视图就绪事件（`channellistfinished` 构建频道树后触发一次）。
+    /// Subscribe to view-ready (fires once after `channellistfinished` builds the channel tree).
     pub fn on_view_ready(&self, handler: EventHandler) -> &Self {
         self.push_ordered_handler(handler, |h| &mut h.view_ready)
     }
 
-    /// 订阅视图变更事件（`Loading` 阶段静默，仅在 `Live` / `Stale` 推进版本后触发）。
+    /// Subscribe to view changes (silent during `Loading`, fires after a revision advance in `Live` / `Stale`).
     pub fn on_view_changed(&self, handler: EventHandler) -> &Self {
         self.push_ordered_handler(handler, |h| &mut h.view_changed)
     }
 
-    /// 串行订阅虚拟服务器信息快照更新（涵盖 `initserver`、`notifyserveredited`、`notifyserverupdated` 及 `serverinfo` 回写）。
+    /// Subscribe serially to virtual server snapshot updates (`initserver`, `notifyserveredited`, `notifyserverupdated`, and `serverinfo` write-backs).
     pub fn on_server_info_updated(&self, handler: EventHandler) -> &Self {
         self.inner
             .lock()
@@ -777,7 +777,7 @@ impl Client {
         self
     }
 
-    /// 订阅 `notifyserveredited` 编辑事件（含操作者信息与变更键值）。
+    /// Subscribe to `notifyserveredited` (operator info and changed keys).
     pub fn on_server_edited(&self, handler: EventHandler) -> &Self {
         self.inner
             .lock()
@@ -788,53 +788,53 @@ impl Client {
         self
     }
 
-    /// 串行订阅 `notifychannelcreated`（`Event::ChannelCreated`）。
+    /// Subscribe serially to `notifychannelcreated` (`Event::ChannelCreated`).
     pub fn on_channel_created(&self, handler: EventHandler) -> &Self {
         self.push_ordered_handler(handler, |h| &mut h.channel_created)
     }
 
-    /// 串行订阅 `notifychanneledited`（`Event::ChannelEdited`）；`channelgetdescription`
-    /// 的应答不算编辑，不会触发。
+    /// Subscribe serially to `notifychanneledited` (`Event::ChannelEdited`); a `channelgetdescription`
+    /// reply is not an edit and does not fire it.
     pub fn on_channel_edited(&self, handler: EventHandler) -> &Self {
         self.push_ordered_handler(handler, |h| &mut h.channel_edited)
     }
 
-    /// 串行订阅 `notifychannelmoved`（`Event::ChannelMoved`）。
+    /// Subscribe serially to `notifychannelmoved` (`Event::ChannelMoved`).
     pub fn on_channel_moved(&self, handler: EventHandler) -> &Self {
         self.push_ordered_handler(handler, |h| &mut h.channel_moved)
     }
 
-    /// 串行订阅 `notifychanneldeleted`（`Event::ChannelDeleted`）。
+    /// Subscribe serially to `notifychanneldeleted` (`Event::ChannelDeleted`).
     pub fn on_channel_deleted(&self, handler: EventHandler) -> &Self {
         self.push_ordered_handler(handler, |h| &mut h.channel_deleted)
     }
 
-    /// 串行订阅 `notifychanneldescriptionchanged`（`Event::ChannelDescriptionChanged`）。
+    /// Subscribe serially to `notifychanneldescriptionchanged` (`Event::ChannelDescriptionChanged`).
     pub fn on_channel_description_changed(&self, handler: EventHandler) -> &Self {
         self.push_ordered_handler(handler, |h| &mut h.channel_description_changed)
     }
 
-    /// 串行订阅 `notifychannelpasswordchanged`（`Event::ChannelPasswordChanged`）。
+    /// Subscribe serially to `notifychannelpasswordchanged` (`Event::ChannelPasswordChanged`).
     pub fn on_channel_password_changed(&self, handler: EventHandler) -> &Self {
         self.push_ordered_handler(handler, |h| &mut h.channel_password_changed)
     }
 
-    /// 串行订阅 `notifychannelsubscribed`（`Event::ChannelSubscribed`）。
+    /// Subscribe serially to `notifychannelsubscribed` (`Event::ChannelSubscribed`).
     pub fn on_channel_subscribed(&self, handler: EventHandler) -> &Self {
         self.push_ordered_handler(handler, |h| &mut h.channel_subscribed)
     }
 
-    /// 串行订阅 `notifychannelunsubscribed`（`Event::ChannelUnsubscribed`）；派发前视图已移除该频道内除自身外的客户端。
+    /// Subscribe serially to `notifychannelunsubscribed` (`Event::ChannelUnsubscribed`); the view has already removed every client in that channel except this one.
     pub fn on_channel_unsubscribed(&self, handler: EventHandler) -> &Self {
         self.push_ordered_handler(handler, |h| &mut h.channel_unsubscribed)
     }
 
-    /// 串行订阅 `notifyclientchatcomposing`（`Event::ClientChatComposing`）。
+    /// Subscribe serially to `notifyclientchatcomposing` (`Event::ClientChatComposing`).
     pub fn on_client_chat_composing(&self, handler: EventHandler) -> &Self {
         self.push_ordered_handler(handler, |h| &mut h.client_chat_composing)
     }
 
-    /// 串行订阅 `notifyclientchatclosed`（`Event::ClientChatClosed`）。
+    /// Subscribe serially to `notifyclientchatclosed` (`Event::ClientChatClosed`).
     pub fn on_client_chat_closed(&self, handler: EventHandler) -> &Self {
         self.push_ordered_handler(handler, |h| &mut h.client_chat_closed)
     }

@@ -43,7 +43,7 @@ pub(crate) trait PeerHost: Send + Sync {
     fn on_warning(&self, warning: StreamWarning);
 }
 
-/// 当 SDP offer 缺失 `m=audio` 段时生成的警告。
+/// Warning produced when an SDP offer has no `m=audio` section.
 pub(crate) fn no_audio_warning(stream_id: &str, client_id: i32) -> StreamWarning {
     StreamWarning {
         code: StreamWarningCode::OfferWithoutAudio,
@@ -212,7 +212,7 @@ impl PeerInner {
     }
 }
 
-/// 发布者侧对应单一观众的信令句柄。
+/// Publisher-side signaling handle for a single viewer.
 #[derive(Clone)]
 pub struct ViewerPeer {
     pub(crate) inner: Arc<PeerInner>,
@@ -245,7 +245,7 @@ impl ViewerPeer {
         self.inner.subscribe()
     }
 
-    /// 发送重协商 SDP offer（缺少 `m=audio` 时会触发 `OfferWithoutAudio` 警告但仍透传）。
+    /// Send a renegotiation SDP offer (missing `m=audio` raises an `OfferWithoutAudio` warning but is still passed through).
     pub async fn send_offer(&self, sdp: &str) -> Result<(), StreamError> {
         if !self.closed() && !has_audio_section(sdp) {
             self.inner
@@ -263,21 +263,21 @@ impl ViewerPeer {
         self.inner.send_signal(cmd, args).await
     }
 
-    /// 仅关闭本地观众会话，不向服务端发送移除命令（与 `teamspeak-js` 语义一致）。
+    /// Close the local viewer session only; no remove command is sent to the server (same semantics as `teamspeak-js`).
     pub async fn close(&self) -> Result<(), StreamError> {
         self.inner.close().await
     }
 
-    /// 将指定观众移出流（发送 `removeclientfromstream` 并完成本地关闭）。
+    /// Remove a viewer from the stream (send `removeclientfromstream` and finish the local close).
     ///
-    /// 服务端返回 `StreamNotParticipating` (`5636`)、`CommandNotFound` (`256`)
-    /// 或流已结束 (`5635`) 时视为非致命错误并静默忽略。
+    /// `StreamNotParticipating` (`5636`), `CommandNotFound` (`256`),
+    /// and an already ended stream (`5635`) are non-fatal and silently ignored.
     pub async fn kick(&self, reason: u16) -> Result<(), StreamError> {
         self.inner.kick(reason).await
     }
 }
 
-/// 观看者侧的流观看会话句柄（包含发布者下发的初始 SDP `offer`）。
+/// Viewer-side watch session handle (including the publisher's initial SDP `offer`).
 #[derive(Clone)]
 pub struct StreamView {
     offer: String,
@@ -331,7 +331,7 @@ impl StreamView {
         self.inner.send_signal(cmd, args).await
     }
 
-    /// 离开流观看（向服务端发送 `joinstreamrequest is_remove=1` 并关闭本地会话）。
+    /// Leave the stream (send `joinstreamrequest is_remove=1` and close the local session).
     pub async fn leave(&self) -> Result<(), StreamError> {
         self.inner.close().await
     }

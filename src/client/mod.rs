@@ -45,9 +45,9 @@ use self::reconnect::{ConnectContext, WeakConnectContext};
 pub(crate) struct ClientInner {
     pub(crate) crypt: Crypt,
     pub(crate) logger: Arc<dyn Logger>,
-    /// 建连请求使用的初始昵称（重连时保持不变）。
+    /// Initial nickname for the connect request (unchanged on reconnect).
     pub(crate) requested_nickname: String,
-    /// 当前会话生效的昵称（随本端 enter / update 同步服务端重命名）。
+    /// Nickname in effect for this session (syncs with server renames via local enter / update).
     pub(crate) nickname: String,
     pub(crate) clid: i32,
     pub(crate) identity: Identity,
@@ -233,7 +233,9 @@ impl ClientInner {
         }
     }
 
-    pub(super) fn register_connected_waker(&mut self) -> (u64, oneshot::Receiver<Result<(), Error>>) {
+    pub(super) fn register_connected_waker(
+        &mut self,
+    ) -> (u64, oneshot::Receiver<Result<(), Error>>) {
         let id = self.next_waker_id;
         self.next_waker_id += 1;
         let (tx, rx) = oneshot::channel();
@@ -262,7 +264,9 @@ impl Drop for ConnectAttemptGuard {
             return;
         }
         let need_flush = if let Ok(mut inner) = self.inner.lock() {
-            inner.connected_wakers.retain(|(id, _)| *id != self.waker_id);
+            inner
+                .connected_wakers
+                .retain(|(id, _)| *id != self.waker_id);
             if inner.status == ClientStatus::Connecting {
                 inner.defer_events = true;
                 inner.fail_connection(Error::NotConnected, Some(&self.sender));
@@ -449,7 +453,7 @@ impl Client {
             .to_string()
     }
 
-    /// 返回当前会话生效的昵称（包含服务端重命名后的结果）。
+    /// Current effective nickname, including server-side renames.
     pub fn current_nickname(&self) -> String {
         self.inner.lock().unwrap().nickname.clone()
     }
@@ -458,87 +462,87 @@ impl Client {
         self.handle.channel_id()
     }
 
-    /// 视图当前生命周期状态（Empty / Loading / Live / Stale）。
+    /// Current view lifecycle state (Empty / Loading / Live / Stale).
     pub fn view_status(&self) -> ViewStatus {
         self.handle.view_status()
     }
 
-    /// 视图单调递增版本号（跨重连不回退）。
+    /// Monotonic view revision (never resets across reconnects).
     pub fn view_revision(&self) -> u64 {
         self.view.read().unwrap().revision()
     }
 
-    /// 按服务端树形先序返回频道列表。
+    /// Channels in server preorder.
     pub fn channels(&self) -> Vec<ChannelInfo> {
         self.view.read().unwrap().channels()
     }
 
-    /// 按频道 id 读取单个频道记录。
+    /// Look up one channel by id.
     pub fn channel(&self, id: u64) -> Option<ChannelInfo> {
         self.view.read().unwrap().channel(id)
     }
 
-    /// 返回直接挂在 `parent_id` 下的子频道（`0` 为顶层频道），按服务端兄弟顺序排列。
+    /// Direct children of `parent_id` (`0` for top-level), in server sibling order.
     pub fn children(&self, parent_id: u64) -> Vec<ChannelInfo> {
         self.view.read().unwrap().children(parent_id)
     }
 
-    /// 返回从根到 `id` 的频道路径（根在前，目标在后）；未知频道返回空列表。
+    /// Path from the root to `id` (root first, target last); empty for an unknown channel.
     pub fn channel_path(&self, id: u64) -> Vec<ChannelInfo> {
         self.view.read().unwrap().path(id)
     }
 
-    /// 返回视图名册中所有已知在线客户端（按 `id` 升序）。
+    /// All known online clients in the view roster, sorted by `id`.
     pub fn clients(&self) -> Vec<ClientInfo> {
         self.handle.clients()
     }
 
-    /// 按 `clid` 读取名册中的客户端记录。
+    /// Roster entry for `clid`.
     pub fn client(&self, id: i32) -> Option<ClientInfo> {
         self.handle.client(id)
     }
 
-    /// 返回指定频道内所有已知在线客户端（按 `id` 升序）。
+    /// All known online clients in a channel, sorted by `id`.
     pub fn clients_in(&self, channel_id: u64) -> Vec<ClientInfo> {
         self.view.read().unwrap().clients_in(channel_id)
     }
 
-    /// 返回本端在名册中的客户端记录。
+    /// This client's roster entry.
     pub fn self_client(&self) -> Option<ClientInfo> {
         self.view.read().unwrap().self_client()
     }
 
-    /// 返回服务端推送的服务器组定义列表（保持服务端行顺序）。
+    /// Server group definitions pushed by the server, in server row order.
     pub fn server_groups(&self) -> Vec<ServerGroup> {
         self.handle.server_groups()
     }
 
-    /// 按 `sgid` 读取单个服务器组定义。
+    /// One server group definition by `sgid`.
     pub fn server_group(&self, id: u64) -> Option<ServerGroup> {
         self.handle.server_group(id)
     }
 
-    /// 返回服务端推送的频道组定义列表（保持服务端行顺序）。
+    /// Channel group definitions pushed by the server, in server row order.
     pub fn channel_groups(&self) -> Vec<ChannelGroup> {
         self.handle.channel_groups()
     }
 
-    /// 按 `cgid` 读取单个频道组定义。
+    /// One channel group definition by `cgid`.
     pub fn channel_group(&self, id: u64) -> Option<ChannelGroup> {
         self.handle.channel_group(id)
     }
 
-    /// 当前连接的服务器组与频道组列表是否均已到达（重连清空，断线 `Stale` 保持）。
+    /// Whether both server and channel group lists arrived for this connection (cleared on reconnect, kept across a `Stale` disconnect).
     pub fn groups_loaded(&self) -> bool {
         self.handle.groups_loaded()
     }
 
-    /// 读取当前本地缓存的虚拟服务器信息快照；未连接或尚未收到 `initserver` 时返回 `None`。
+    /// Cached virtual server snapshot; `None` when disconnected or before `initserver`.
     pub fn server_info(&self) -> Option<ServerInfo> {
         self.handle.server_info()
     }
 
-    /// 服务器最近推送的本端有效权限；未报告或已撤销时为 None。
+    /// Effective local permissions most recently pushed by the server; `None` when unreported or revoked.
     pub fn permission_value(&self, permission_id: u32) -> Option<i32> {
         self.inner
             .lock()
@@ -689,8 +693,8 @@ impl Client {
         }
     }
 
-    /// 等待欢迎流完成且视图进入 `ViewStatus::Live`（对应 JS `view.whenReady`）。
-    /// `Stale` 时返回连接结束原因；`Empty` 与 `Loading` 时等待直至就绪、断线或信号取消。
+    /// Wait for the welcome stream to finish and the view to reach `ViewStatus::Live` (JS `view.whenReady`).
+    /// In `Stale`, returns the disconnect reason; in `Empty` / `Loading`, waits until ready, disconnected, or the signal cancels.
     pub async fn wait_view_ready(&self, signal: Option<&AbortSignal>) -> Result<(), Error> {
         if signal.is_some_and(AbortSignal::is_aborted) {
             return Err(Error::Teamspeak("aborted".into()));

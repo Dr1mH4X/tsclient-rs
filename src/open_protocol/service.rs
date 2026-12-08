@@ -16,11 +16,11 @@ use super::types::{
 struct ServiceState {
     epoch: u64,
     engine: OpenProtocolEngine,
-    /// 上一次同步给探测队列的 `(clid, uid, channel_id)` 快照，保证 `on_view_changed` 幂等。
+    /// Last `(clid, uid, channel_id)` snapshot synced to the probe queue, keeping `on_view_changed` idempotent.
     last_synced_peers: Vec<(i32, String, u64)>,
 }
 
-/// 面向常规异步应用（Bot/客户端）的 OpenProtocol 一键挂载句柄。
+/// One-line OpenProtocol handle for ordinary async applications (bots and clients).
 pub struct OpenProtocolHandle {
     client: ClientWeak,
     state: Mutex<ServiceState>,
@@ -28,7 +28,7 @@ pub struct OpenProtocolHandle {
 }
 
 impl OpenProtocolHandle {
-    /// 将 OpenProtocol 自动挂载到 `Client`，支持在 `connect()` 前后任意时机调用。
+    /// Mount OpenProtocol on a `Client`; callable before or after `connect()`.
     pub fn attach(client: &Client, config: OpenProtocolConfig) -> Arc<Self> {
         let (events, _) = broadcast::channel(64);
         let weak_client = client.weak_handle();
@@ -666,7 +666,7 @@ mod tests {
         let handle = OpenProtocolHandle::attach(&client, config);
         let mut rx = handle.subscribe();
 
-        // 1. 欢迎流完成：发现同行客户端 clid=20，仅发送一次 announce。
+        // 1. Welcome stream finished: discover the co-located client clid=20 and announce once.
         client.inject_open_protocol_test_line(
             7,
             "initserver aclid=7\n\
@@ -686,7 +686,7 @@ mod tests {
         let initial_count = sent_cmds.lock().unwrap().len();
         assert!(initial_count >= 1);
 
-        // 2. 无关属性更新触发 ViewChanged，但同行集合不变 -> 幂等不重复探测。
+        // 2. An unrelated property update fires ViewChanged, but the co-located set is unchanged, so the probe stays idempotent.
         sent_cmds.lock().unwrap().clear();
         client.inject_open_protocol_test_line(
             7,
@@ -698,7 +698,7 @@ mod tests {
             "unrelated property refresh must not re-probe peers"
         );
 
-        // 3. 发送者 clid=88 不在 ViewStore 名册中，plugincmd 仍零过滤正常接收与处理。
+        // 3. Sender clid=88 is not in the ViewStore roster, yet the plugincmd is still received and processed without filtering.
         assert!(client.client(88).is_none());
         client.inject_open_protocol_test_line(
             7,

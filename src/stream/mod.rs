@@ -1,6 +1,6 @@
-//! TeamSpeak 6 原生屏幕共享控制面与信令支持（需启用 `stream` feature）。
+//! TeamSpeak 6 native screen-sharing control plane and signaling support (requires the `stream` feature).
 //!
-//! 本模块严格负责 TS6 控制命令与 JSON 信令透传（不引入任何 WebRTC 或音视频媒体依赖）。
+//! This module owns TS6 control commands and JSON signaling pass-through only (no WebRTC or media dependency).
 
 mod emitter;
 mod errors;

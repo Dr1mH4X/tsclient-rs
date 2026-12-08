@@ -1588,7 +1588,7 @@ where
     }
 }
 
-/// TeamSpeak 6 屏幕共享控制面与信令管理器，独立挂载到 [`Client`]。
+/// TeamSpeak 6 screen-sharing control plane and signaling manager, mounted independently on a [`Client`].
 #[derive(Clone)]
 pub struct Streams {
     inner: Arc<StreamsInner>,
@@ -1603,10 +1603,10 @@ impl std::fmt::Debug for Streams {
 }
 
 impl Streams {
-    /// 挂载到指定 [`Client`] 并注册自动发现与通知处理回调。
+    /// Mount on a [`Client`] and register the auto-discovery and notification callbacks.
     ///
-    /// 若调用时客户端已处于连接状态且目录快照已就绪，会立即扫描其中 `is_streaming == true`
-    /// 的成员并触发 `requeststreaminfo`。
+    /// If the client is already connected and the view snapshot is ready, immediately scan members with
+    /// `is_streaming == true` and trigger `requeststreaminfo`.
     pub fn new(client: &Client, options: StreamsOptions) -> Self {
         Self::build(
             client,
@@ -1829,37 +1829,37 @@ impl Streams {
         }));
     }
 
-    /// 检查当前连接服务端是否声明 `STREAM_P2P` 能力扩展。
+    /// Whether the current server declares the `STREAM_P2P` capability extension.
     pub fn supported(&self) -> bool {
         self.inner.supported()
     }
 
-    /// 返回当前已知的活动流列表（按发现先后排序）。
+    /// Known active streams, in discovery order.
     pub fn list(&self) -> Vec<StreamInfo> {
         self.inner.state.lock().unwrap().list_infos()
     }
 
-    /// 按流 ID 查询当前已知的流描述。
+    /// Description of a known stream by ID.
     pub fn get(&self, id: &str) -> Option<StreamInfo> {
         self.inner.state.lock().unwrap().infos.get(id).cloned()
     }
 
-    /// 主动查询指定客户端的活动流信息（带在途去重与冷却限流保护的 `requeststreaminfo`）。
+    /// Actively query a client's stream info (`requeststreaminfo` with in-flight de-duplication and cooldown).
     pub fn refresh_client(&self, client_id: u16) {
         self.inner.refresh_client(i32::from(client_id));
     }
 
-    /// 订阅 [`StreamsEvent`] 事件流（`Error` 与 `Warning` 在首个订阅者接入前保留最多 256 条）。
+    /// Subscribe to [`StreamsEvent`] (`Error` and `Warning` keep up to 256 entries before the first subscriber).
     pub fn subscribe(&self) -> StreamSubscription<StreamsEvent> {
         self.inner.hub.subscribe()
     }
 
-    /// 发起新的屏幕/窗口/摄像头共享流。
+    /// Start a new screen/window/camera stream.
     pub async fn publish(&self, options: PublishOptions) -> Result<PublishedStream, StreamError> {
         self.inner.publish(options).await
     }
 
-    /// 申请观看指定流，并在发布者接受后返回携带初始 SDP `offer` 的 [`StreamView`]。
+    /// Request to watch a stream and return a [`StreamView`] carrying the initial SDP `offer` once the publisher accepts.
     pub async fn watch<'a, T: Into<WatchTarget<'a>>>(
         &self,
         target: T,
@@ -1868,8 +1868,8 @@ impl Streams {
         self.inner.watch(target.into(), options).await
     }
 
-    /// 停止监听客户端并清理所有本地流会话；若仍已连接，会尽力向服务端发送
-    /// `stopstream` 与 `joinstreamrequest is_remove=1`。
+    /// Stop listening to clients and clean up every local stream session; while still connected it makes a best effort to send
+    /// `stopstream` and `joinstreamrequest is_remove=1`.
     pub fn dispose(&self) {
         if self.inner.state.lock().unwrap().disposed {
             return;

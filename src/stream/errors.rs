@@ -2,11 +2,11 @@ use std::fmt;
 
 use crate::{Error, ErrorCode, ServerError};
 
-/// TeamSpeak 6 服务端可接收的单条 stream 命令行最大字节数（不含随后附加的
-/// ` return_code=<N>` 后缀；按转义后的 UTF-8 字节长度计算）。
+/// Maximum bytes of one stream command line the TeamSpeak 6 server accepts (excluding the
+/// trailing ` return_code=<N>` suffix; measured in escaped UTF-8 bytes).
 pub const MAX_COMMAND_LINE_BYTES: usize = 9_150;
 
-/// 当前服务器未在 `virtualserver_capability_extensions` 中声明 `STREAM_P2P`。
+/// The current server does not declare `STREAM_P2P` in `virtualserver_capability_extensions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamsUnsupportedError {
     pub version: String,
@@ -37,7 +37,7 @@ impl fmt::Display for StreamsUnsupportedError {
 
 impl std::error::Error for StreamsUnsupportedError {}
 
-/// 流发布者拒绝了加入请求。
+/// The stream publisher denied the join request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamJoinDeniedError {
     pub stream_id: String,
@@ -60,7 +60,7 @@ impl fmt::Display for StreamJoinDeniedError {
 
 impl std::error::Error for StreamJoinDeniedError {}
 
-/// 转义后的 stream 命令行超过 [`MAX_COMMAND_LINE_BYTES`]，在发送前即拒绝。
+/// The escaped stream command line exceeds [`MAX_COMMAND_LINE_BYTES`] and is rejected before sending.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamPayloadTooLargeError {
     pub command: String,
@@ -80,7 +80,7 @@ impl fmt::Display for StreamPayloadTooLargeError {
 
 impl std::error::Error for StreamPayloadTooLargeError {}
 
-/// 流已结束、未知或服务端返回 `5635` (`StreamNotFound`)。
+/// The stream ended, is unknown, or the server returned `5635` (`StreamNotFound`).
 #[derive(Debug, Clone)]
 pub struct StreamEndedError {
     pub stream_id: String,
@@ -95,7 +95,7 @@ impl fmt::Display for StreamEndedError {
 
 impl std::error::Error for StreamEndedError {}
 
-/// 流使用的传输模式不是当前库支持的点对点 (`mode=1`) 模式。
+/// The stream uses a transport mode other than the supported peer-to-peer mode (`mode=1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamTransportUnsupportedError {
     pub stream_id: String,
@@ -114,7 +114,7 @@ impl fmt::Display for StreamTransportUnsupportedError {
 
 impl std::error::Error for StreamTransportUnsupportedError {}
 
-/// `stream` 模块的统一错误枚举。
+/// Unified error enum for the `stream` module.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum StreamError {
     #[error(transparent)]
@@ -149,12 +149,12 @@ pub enum StreamError {
 }
 
 impl StreamError {
-    /// 判断是否为断线类错误（用于 best-effort 清理时静默忽略）。
+    /// Whether this is a disconnect-class error (silently ignored during best-effort cleanup).
     pub fn is_not_connected(&self) -> bool {
         matches!(self, Self::NotConnected)
     }
 
-    /// 如果是服务端返回的错误，尝试解析其数字错误码。
+    /// Parse the numeric server error code when the error came from the server.
     pub fn server_error_code(&self) -> Option<u32> {
         match self {
             Self::Ended(e) => e.cause.as_ref().and_then(ServerError::code),
@@ -163,7 +163,7 @@ impl StreamError {
         }
     }
 
-    /// 检查是否匹配指定的 [`ErrorCode`]。
+    /// Whether the error matches the given [`ErrorCode`].
     pub fn is_server_error_code(&self, code: ErrorCode) -> bool {
         self.server_error_code() == Some(code.code())
     }

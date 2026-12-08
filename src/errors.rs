@@ -307,7 +307,7 @@ impl fmt::Display for NotConnectedError {
 
 impl std::error::Error for NotConnectedError {}
 
-/// 服务端主动结束了当前会话（服务器踢出、封禁或停服）。
+/// The server ended the session (kick, ban, or shutdown).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovedError {
     pub reason_id: i32,
@@ -725,9 +725,7 @@ pub enum Error {
     #[error("connection stalled: a command from the server never arrived")]
     ConnectionStalled,
 
-    #[error(
-        "a voice frame is at most {max_size} bytes, not {size}: the server drops a larger one"
-    )]
+    #[error("a voice frame is at most {max_size} bytes, not {size}: the server drops a larger one")]
     VoiceFrameTooLarge { size: usize, max_size: usize },
 }
 
@@ -1120,7 +1118,11 @@ mod tests {
             (ErrorCode::PermissionEmptyResult, 0x0a03, "2563"),
             (ErrorCode::PermissionsGroupNotEmpty, 0x0a07, "2567"),
             (ErrorCode::PermissionsInsufficientGroupPower, 0x0a09, "2569"),
-            (ErrorCode::PermissionsInsufficientPermissionPower, 0x0a0a, "2570"),
+            (
+                ErrorCode::PermissionsInsufficientPermissionPower,
+                0x0a0a,
+                "2570",
+            ),
             (ErrorCode::BanInvalidID, 0x0d00, "3328"),
             (ErrorCode::RenameFailedBanned, 0x0d02, "3330"),
         ];
@@ -1153,12 +1155,9 @@ mod tests {
             assert_eq!(ErrorCode::from_id(wire_id), Some(variant));
         }
 
-        let unsupported: Error = S3UnsupportedError::new(
-            crate::server_info::ServerFamily::Ts3,
-            "3.13.8",
-            Vec::new(),
-        )
-        .into();
+        let unsupported: Error =
+            S3UnsupportedError::new(crate::server_info::ServerFamily::Ts3, "3.13.8", Vec::new())
+                .into();
         assert!(matches!(unsupported, Error::S3Unsupported(_)));
         assert_eq!(
             unsupported.to_string(),

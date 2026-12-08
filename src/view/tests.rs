@@ -125,33 +125,33 @@ fn view_lifecycle_status_revision_and_loading_silence() {
     view.reset();
     assert_eq!(view.status(), ViewStatus::Loading);
     assert!(view.revision() > 0);
-    // Loading 阶段 announce() 必须静默。
+    // announce() must be silent during Loading.
     assert_eq!(view.announce(), None);
 
     view.collect_channel(parse_channel(&tree_row(1, 0, 0)).unwrap());
-    // 欢迎完成前不暴露频道树。
+    // The channel tree is not exposed before the welcome stream finishes.
     assert!(view.channels().is_empty());
     assert_eq!(view.announce(), None);
 
-    view.enter_client(parse_client(&row(&[("clid", "5"), ("ctid", "1")] )).unwrap());
+    view.enter_client(parse_client(&row(&[("clid", "5"), ("ctid", "1")])).unwrap());
     assert_eq!(view.announce(), None);
 
     let ready_rev = view.finish().expect("finish produces revision");
     assert_eq!(view.status(), ViewStatus::Live);
     assert_eq!(view.revision(), ready_rev);
     assert_eq!(view.channels().len(), 1);
-    // finish 已对齐 announced，紧接着 announce() 返回 None。
+    // finish() has caught up with announced, so announce() now returns None.
     assert_eq!(view.announce(), None);
-    // 重复 finish 返回 None。
+    // A repeated finish returns None.
     assert_eq!(view.finish(), None);
 
-    // Live 期间修改名册会推进 revision 并可 announce。
+    // Changing the roster while Live advances the revision and can announce.
     view.enter_client(parse_client(&row(&[("clid", "6"), ("ctid", "1")])).unwrap());
     let changed_rev = view.announce().expect("viewChanged revision");
     assert!(changed_rev > ready_rev);
     assert_eq!(view.announce(), None);
 
-    // 断线切入 Stale，保留最后数据并可 announce。
+    // A disconnect switches to Stale, keeps the last data, and can still announce.
     view.end(None);
     assert_eq!(view.status(), ViewStatus::Stale);
     assert_eq!(view.channels().len(), 1);
@@ -159,7 +159,7 @@ fn view_lifecycle_status_revision_and_loading_silence() {
     let stale_rev = view.announce().expect("stale viewChanged");
     assert!(stale_rev > changed_rev);
 
-    // 下次 connect 触发 reset，revision 单调递增不回退，清空数据并恢复静默。
+    // The next connect resets, the revision keeps increasing, data clears, and silence returns.
     view.reset();
     assert_eq!(view.status(), ViewStatus::Loading);
     assert!(view.revision() > stale_rev);
@@ -173,11 +173,19 @@ fn channel_events_wait_for_live_and_default_missing_parent() {
     let r = row(&[("cid", "42"), ("channel_name", "Lobby")]);
     let mut view = ViewStore::default();
     view.reset();
-    assert!(!apply_channel_notification("notifychannelcreated", &r, &mut view));
+    assert!(!apply_channel_notification(
+        "notifychannelcreated",
+        &r,
+        &mut view
+    ));
     assert!(view.channels().is_empty());
 
     view.finish();
-    assert!(apply_channel_notification("notifychannelcreated", &r, &mut view));
+    assert!(apply_channel_notification(
+        "notifychannelcreated",
+        &r,
+        &mut view
+    ));
     let channels = view.channels();
     assert_eq!(channels.len(), 1);
     assert_eq!((channels[0].id, channels[0].parent_id), (42, 0));
@@ -476,7 +484,7 @@ fn parse_client_all_fields_and_clear_semantics() {
     assert_eq!(full.user_tag.as_deref(), Some("tag"));
     assert_eq!(full.is_streaming, Some(true));
 
-    // 显式清空 icon_id=0、avatar=""、talk_request=0。
+    // Explicit clears: icon_id=0, avatar="", talk_request=0.
     let clear = parse_client_changes(&row(&[
         ("clid", "40"),
         ("client_icon_id", "0"),
@@ -497,7 +505,7 @@ fn parse_client_all_fields_and_clear_semantics() {
     assert_eq!(cleared.is_requesting_talk, Some(false));
     assert_eq!(cleared.talk_requested_at_ms, None);
     assert_eq!(cleared.server_groups, Some(Vec::new()));
-    // 未出现在变更里的字段保持原值。
+    // Fields absent from the change keep their previous values.
     assert_eq!(cleared.description.as_deref(), Some("hello"));
     assert_eq!(cleared.talk_power, Some(75));
 }
@@ -571,13 +579,19 @@ fn parse_channel_all_fields_changes_and_clear_semantics() {
         ("channel_needed_subscribe_power", "25"),
         ("channel_needed_talk_power", "50"),
         ("channel_icon_id", "-1285107717"),
-        ("channel_unique_identifier", "96fd8883-d846-4c13-88a8-680c2d4cad19"),
+        (
+            "channel_unique_identifier",
+            "96fd8883-d846-4c13-88a8-680c2d4cad19",
+        ),
         ("channel_codec_latency_factor", "2"),
         ("channel_codec_is_unencrypted", "1"),
         ("channel_delete_delay", "30"),
         ("channel_name_phonetic", "al-fa"),
         ("channel_forced_silence", "1"),
-        ("channel_banner_gfx_url", "https://example.invalid/banner.png"),
+        (
+            "channel_banner_gfx_url",
+            "https://example.invalid/banner.png",
+        ),
         ("channel_banner_mode", "2"),
         ("seconds_empty", "45"),
         ("channel_storage_quota", "4294967295"),
@@ -628,7 +642,7 @@ fn parse_channel_all_fields_changes_and_clear_semantics() {
         Some("files/virtualserver_1/channel_9")
     );
 
-    // 仅携带变更键的差量，置 0 / 负值 / 空串产出 Patch::Clear。
+    // A diff with only changed keys: 0 / negative / empty values produce Patch::Clear.
     let clear = parse_channel_changes(&row(&[
         ("cid", "9"),
         ("channel_icon_id", "0"),
@@ -649,12 +663,12 @@ fn parse_channel_all_fields_changes_and_clear_semantics() {
     assert_eq!(cleared.empty_for_ms, None);
     assert_eq!(cleared.banner_url, None);
     assert_eq!(cleared.uid, None);
-    // 原记录不被原地修改，未变更字段保持原值。
+    // The original record is not mutated; unchanged fields keep their values.
     assert_eq!(full.icon_id, Some(3_009_859_579));
     assert_eq!(cleared.topic.as_deref(), Some("Topic text"));
     assert_eq!(cleared.is_unencrypted, Some(true));
 
-    // 未携带 icon_id 的编辑不会清空已有 icon_id。
+    // An edit without icon_id does not clear an existing icon_id.
     let topic_only = parse_channel_changes(&row(&[("channel_topic", "New Topic")]));
     let edited = apply_channel_changes(&full, &topic_only);
     assert_eq!(edited.topic.as_deref(), Some("New Topic"));
@@ -713,7 +727,7 @@ fn view_store_groups_lifecycle_dedup_stale_and_reset() {
     };
 
     let mut view = ViewStore::default();
-    // Empty 状态拒绝写入群组。
+    // Group writes are rejected in Empty.
     view.set_server_groups(vec![sg(6, "Admin")]);
     assert!(view.server_groups().is_empty());
     assert!(!view.groups_loaded());
@@ -723,13 +737,13 @@ fn view_store_groups_lifecycle_dedup_stale_and_reset() {
     assert!(!view.groups_loaded());
     let ready_rev = view.revision();
 
-    // 先到频道组：groups_loaded 仍为 false，但 revision 推进。
+    // Channel groups arrive first: groups_loaded stays false but the revision advances.
     view.set_channel_groups(vec![cg(5, "Channel Admin")]);
     assert!(!view.groups_loaded());
     assert_eq!(view.revision(), ready_rev + 1);
     assert_eq!(view.channel_group(5).unwrap().name, "Channel Admin");
 
-    // 再到服务器组：跳过 id=0，重复 id 保留首次位置并覆写为最后一条，groups_loaded 变 true。
+    // Then server groups: skip id=0, keep the first position of a duplicate id and overwrite it with the last row, groups_loaded becomes true.
     view.set_server_groups(vec![sg(4, "A"), sg(0, "NoId"), sg(4, "B"), sg(2, "C")]);
     assert!(view.groups_loaded());
     assert_eq!(view.revision(), ready_rev + 2);
@@ -742,13 +756,13 @@ fn view_store_groups_lifecycle_dedup_stale_and_reset() {
     assert_eq!(view.server_group(4).unwrap().name, "B");
     assert_eq!(view.server_group(99), None);
 
-    // 相同列表不推进 revision。
+    // An identical list does not advance the revision.
     let same_rev = view.revision();
     view.set_server_groups(vec![sg(4, "B"), sg(2, "C")]);
     view.set_channel_groups(vec![cg(5, "Channel Admin")]);
     assert_eq!(view.revision(), same_rev);
 
-    // 断线切 Stale：保留已有群组和 groups_loaded=true，并忽略后续写入。
+    // Disconnect switches to Stale: existing groups and groups_loaded=true survive, and later writes are ignored.
     view.end(None);
     assert_eq!(view.status(), ViewStatus::Stale);
     assert!(view.groups_loaded());
@@ -757,7 +771,7 @@ fn view_store_groups_lifecycle_dedup_stale_and_reset() {
     assert_eq!(view.revision(), stale_rev);
     assert_eq!(view.server_groups().len(), 2);
 
-    // 重连 reset 清空群组并重置 groups_loaded=false。
+    // Reconnect reset clears groups and resets groups_loaded=false.
     view.reset();
     assert!(!view.groups_loaded());
     assert!(view.server_groups().is_empty());

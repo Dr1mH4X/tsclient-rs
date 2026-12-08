@@ -233,12 +233,7 @@ mod tests {
             Some("clientmove -continueonerror cid=3 clid=5|clid=6")
         );
         assert_eq!(
-            build_command_rows(
-                "clientmute",
-                &[],
-                &[vec![("clid".into(), "9".into())]],
-            )
-            .as_deref(),
+            build_command_rows("clientmute", &[], &[vec![("clid".into(), "9".into())]],).as_deref(),
             Some("clientmute clid=9")
         );
     }

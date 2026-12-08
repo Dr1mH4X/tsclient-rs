@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 
-
 impl Client {
     pub(crate) fn process_packet_for_test(&self, sender: &PacketSender, p: Packet) {
         {
@@ -115,7 +114,9 @@ impl Client {
     pub(crate) fn trigger_stream_test_disconnect(&self, err: Option<Error>) {
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.cmd_track.reset(err.clone().unwrap_or(Error::NotConnected));
+            inner
+                .cmd_track
+                .reset(err.clone().unwrap_or(Error::NotConnected));
             inner.defer_events = true;
             inner.handle_connection_closed(err);
         }
@@ -249,7 +250,7 @@ fn live_view_ignores_channellist_and_tracks_enter_and_update() {
     let rev_after_update = client.view_revision();
     assert!(rev_after_update > rev_after_enter);
 
-    // Live 状态收到的 channellist 行必须忽略，不篡改已有频道树也不推进 revision。
+    // A channellist row arriving in Live must be ignored: it must not touch the tree or advance the revision.
     client.inner.lock().unwrap().handle_command_str(
         "channellist cid=7 pid=0 channel_order=0 channel_name=Stale",
         &sender,
@@ -287,7 +288,7 @@ async fn view_waits_for_the_welcome_to_finish() {
         "channellist cid=1 pid=0 channel_order=0 channel_name=Lobby",
         &sender,
     );
-    // 欢迎完成前频道树不暴露且仍为 Loading。
+    // The channel tree is not exposed before the welcome stream finishes and the state is still Loading.
     assert_eq!(client.view_status(), ViewStatus::Loading);
     assert!(client.channels().is_empty());
 
@@ -321,7 +322,7 @@ async fn cancelled_waits_take_their_wakers_back() {
     signal.abort();
     fut.await.expect_err("aborted");
     assert_eq!(view_waiters(), 0);
-    // 已取消的信号立即拒绝，且不改动 Empty 状态。
+    // An already cancelled signal rejects immediately and does not change Empty.
     client
         .wait_view_ready(Some(&signal))
         .await
@@ -386,7 +387,7 @@ async fn client_updates_and_group_events_follow_view_store_rules() {
         }
     }));
 
-    // 1. 已知客户端更新：更新名册并派发带 current 的事件。
+    // 1. A known client update refreshes the roster and dispatches an event with current set.
     client
         .inner
         .lock()
@@ -402,7 +403,7 @@ async fn client_updates_and_group_events_follow_view_store_rules() {
     assert_eq!(cur.nickname, "Alice");
     assert_eq!(cur.input_muted, Some(true));
 
-    // 2. notifyservergroupclientadded 只派发强类型事件，不改写名册 server_groups。
+    // 2. notifyservergroupclientadded only dispatches the typed event and does not rewrite roster server_groups.
     let rev_before_sg = client.view_revision();
     client.inner.lock().unwrap().handle_command_lines(
         "notifyservergroupclientadded clid=7 sgid=8 name=Alice cluid=u7=",
@@ -420,7 +421,7 @@ async fn client_updates_and_group_events_follow_view_store_rules() {
     );
     assert_eq!(client.view_revision(), rev_before_sg);
 
-    // 3. 未知客户端更新：不插入名册、不推进 revision，但照常派发 current=None 的事件。
+    // 3. An unknown client update does not insert or advance the revision, but still dispatches with current=None.
     let rev_before_unknown = client.view_revision();
     client
         .inner
@@ -474,7 +475,7 @@ async fn notifyclientupdated_updates_avatar_hash_and_skips_raw_notification() {
         }
     }));
 
-    // 1. 新增 avatar_hash
+    // 1. avatar_hash is added.
     client.inner.lock().unwrap().handle_command_lines(
         "notifyclientupdated clid=7 client_flag_avatar=hash_one",
         &sender,
@@ -489,7 +490,7 @@ async fn notifyclientupdated_updates_avatar_hash_and_skips_raw_notification() {
         Some("hash_one")
     );
 
-    // 2. 不带 client_flag_avatar 仅改昵称 -> Patch::Unchanged，保留原有 avatar_hash
+    // 2. A nickname-only update without client_flag_avatar -> Patch::Unchanged, keeping the old avatar_hash.
     client
         .inner
         .lock()
@@ -504,7 +505,7 @@ async fn notifyclientupdated_updates_avatar_hash_and_skips_raw_notification() {
     assert_eq!(cur2.nickname, "Alice2");
     assert_eq!(cur2.avatar_hash.as_deref(), Some("hash_one"));
 
-    // 3. 变更 avatar_hash
+    // 3. avatar_hash changes.
     client.inner.lock().unwrap().handle_command_lines(
         "notifyclientupdated clid=7 client_flag_avatar=hash_two",
         &sender,
@@ -519,7 +520,7 @@ async fn notifyclientupdated_updates_avatar_hash_and_skips_raw_notification() {
         Some("hash_two")
     );
 
-    // 4. 空值 client_flag_avatar= 产出 Patch::Clear 并显式清空为 None
+    // 4. An empty client_flag_avatar= produces Patch::Clear and clears to None explicitly.
     client
         .inner
         .lock()
@@ -588,7 +589,7 @@ async fn server_group_notifications_in_either_order_agree_with_invoker_groups() 
         .unwrap();
     assert_eq!(g0.as_deref(), Some(&[8][..]));
 
-    // 顺序 A：先 notifyservergroupclientadded，再 notifyclientupdated
+    // Order A: notifyservergroupclientadded, then notifyclientupdated.
     client.inner.lock().unwrap().handle_command_lines(
         &format!(
             "notifyservergroupclientadded sgid=6 clid=30 name=n30 cluid=uid30\n\
@@ -613,7 +614,7 @@ async fn server_group_notifications_in_either_order_agree_with_invoker_groups() 
         Some(&[6, 8][..])
     );
 
-    // 顺序 B：先 notifyclientupdated，再 notifyservergroupclientdeleted
+    // Order B: notifyclientupdated, then notifyservergroupclientdeleted.
     client.inner.lock().unwrap().handle_command_lines(
         &format!(
             "notifyclientupdated clid=30 client_servergroups=8\n\
@@ -767,7 +768,7 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
     let (done_tx, done_rx) = oneshot::channel();
     let done_tx = Arc::new(Mutex::new(Some(done_tx)));
 
-    // 每个回调内部同步调用 client.clients() / client.channels() / client.view_status()，验证无死锁。
+    // Each callback calls client.clients() / client.channels() / client.view_status() synchronously to prove there is no deadlock.
     {
         let log = Arc::clone(&log);
         let probe = Arc::clone(&client);
@@ -849,7 +850,7 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
         }));
     }
 
-    // 在同一个收包批次内交错写入频道与客户端事件。
+    // Interleave channel and client events inside one receive batch.
     client.inner.lock().unwrap().handle_command_lines(
         "notifychannelcreated cid=2 cpid=0 channel_order=1 channel_name=Room\\s2 invokerid=1\n\
          notifycliententerview cfid=0 ctid=1 reasonid=0 clid=30 client_nickname=Bob\n\
@@ -903,7 +904,7 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
     }));
 
     let sender = client.handler.lock().unwrap().create_packet_sender();
-    // initserver -> Connected，建立 aclid=12。
+    // initserver -> Connected, establishing aclid=12.
     {
         let mut inner = client.inner.lock().unwrap();
         inner.status = ClientStatus::Connecting;
@@ -916,7 +917,7 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
     assert_eq!(client.status(), ClientStatus::Connected);
     assert_eq!(client.client_id(), 12);
 
-    // 欢迎流期间推送无序频道与 enterview：频道树不暴露，ViewChanged 必须保持静默。
+    // Out-of-order channels and enterview during the welcome stream: the tree stays hidden and ViewChanged stays silent.
     client.inner.lock().unwrap().handle_command_lines(
         "channellist cid=2 pid=0 channel_order=1 channel_name=Alpha\n\
          channellist cid=1 pid=0 channel_order=0 channel_name=Lobby\n\
@@ -934,7 +935,7 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
         "ViewChanged must stay silent during Loading"
     );
 
-    // channellistfinished -> finish() -> ViewReady -> welcome_complete。
+    // channellistfinished -> finish() -> ViewReady -> welcome_complete.
     client
         .inner
         .lock()
@@ -972,7 +973,7 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
     assert_eq!(client.channel_id(), 2);
     assert_eq!(client.clients_in(2).len(), 2);
 
-    // Live 阶段变更派发 ViewChanged 且 revision 单调递增。
+    // Changes in Live dispatch ViewChanged and the revision increases monotonically.
     client
         .inner
         .lock()
@@ -985,7 +986,7 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
     assert_eq!(kind, "changed");
     assert!(live_rev > ready_rev);
 
-    // 断线切入 Stale，保留最后一份数据，wait_view_ready 返回 NotConnected。
+    // A disconnect switches to Stale, keeps the last data, and wait_view_ready returns NotConnected.
     client.inner.lock().unwrap().handle_connection_closed(None);
     let (kind, stale_rev) = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
         .await
@@ -1002,7 +1003,7 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
         Err(Error::NotConnected)
     ));
 
-    // 重连触发 reset_for_connect：清空旧数据并回到 Loading，revision 继续递增。
+    // Reconnect triggers reset_for_connect: old data clears, state returns to Loading, and the revision keeps increasing.
     client.reset_for_connect();
     assert_eq!(client.view_status(), ViewStatus::Loading);
     assert!(client.view_revision() > stale_rev);
@@ -1022,11 +1023,10 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
             &sender,
         );
     }
-    let (kind, second_ready_rev) =
-        tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
-            .await
-            .expect("second ViewReady timeout")
-            .unwrap();
+    let (kind, second_ready_rev) = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+        .await
+        .expect("second ViewReady timeout")
+        .unwrap();
     assert_eq!(kind, "ready");
     assert!(second_ready_rev > stale_rev);
     assert_eq!(client.self_client().unwrap().id, 25);
@@ -1056,7 +1056,7 @@ async fn channellistfinished_is_ignored_before_connected_and_duplicate_is_noop()
         ready_count_cb.fetch_add(1, Ordering::SeqCst);
     }));
 
-    // Connecting 阶段（initserver 尚未完成）收到 channellistfinished 必须忽略。
+    // channellistfinished during Connecting (before initserver) must be ignored.
     client
         .inner
         .lock()
@@ -1066,7 +1066,7 @@ async fn channellistfinished_is_ignored_before_connected_and_duplicate_is_noop()
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(ready_count.load(Ordering::SeqCst), 0);
 
-    // 连接建立后首次 channellistfinished 触发一次 ViewReady，第二次忽略。
+    // The first channellistfinished after connect fires ViewReady once; the second is ignored.
     client.inner.lock().unwrap().handle_command_lines(
         "initserver aclid=3 acn=watcher\nchannellistfinished\nchannellistfinished",
         &sender,
@@ -1078,7 +1078,7 @@ async fn channellistfinished_is_ignored_before_connected_and_duplicate_is_noop()
 
 #[tokio::test]
 async fn self_identification_uses_only_aclid_and_syncs_nickname_on_enter_and_update() {
-    // 1. 缺失或非法 aclid 不得回退到 clid 字段。
+    // 1. A missing or invalid aclid must not fall back to the clid field.
     let no_aclid = Client::new(
         crate::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
@@ -1095,7 +1095,7 @@ async fn self_identification_uses_only_aclid_and_syncs_nickname_on_enter_and_upd
     assert_eq!(no_aclid.client_id(), 0);
     assert_eq!(no_aclid.status(), ClientStatus::Disconnected);
 
-    // 2. 合法 aclid=7：其他客户端使用 bot1 昵称绝不能覆盖本端 clid；本端 enter/update 同步昵称。
+    // 2. Valid aclid=7: another client using the bot1 nickname must never overwrite the local clid; local enter/update sync the nickname.
     let mut client = Client::new(
         crate::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
@@ -1138,7 +1138,7 @@ async fn self_identification_uses_only_aclid_and_syncs_nickname_on_enter_and_upd
 
 #[tokio::test]
 async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
-    // A. 频道踢（reasonid=4）在 ClientMoved 触发 Kicked，不断开连接；随后服务器踢（reasonid=5）在 ClientLeave 触发 Kicked 并断开。
+    // A. A channel kick (reasonid=4) fires Kicked on ClientMoved without disconnecting; a later server kick (reasonid=5) fires Kicked on ClientLeave and disconnects.
     let mut client = Client::new(
         crate::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
@@ -1174,7 +1174,7 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
         );
     }
 
-    // 频道踢（reasonid=4）
+    // Channel kick (reasonid=4)
     client.inner.lock().unwrap().handle_command_lines(
         "notifyclientmoved clid=7 cfid=2 ctid=1 reasonid=4 reasonmsg=moved\\sout invokerid=2 invokername=Mod invokeruid=mod=",
         &sender,
@@ -1193,7 +1193,7 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
     assert_eq!(client.channel_id(), 1);
     assert!(disc_rx.try_recv().is_err());
 
-    // 服务器踢（reasonid=5）
+    // Server kick (reasonid=5)
     client.inner.lock().unwrap().handle_command_lines(
         "notifyclientleftview clid=7 cfid=1 ctid=0 reasonid=5 reasonmsg=kicked\\sout invokerid=2 invokername=Mod invokeruid=mod=",
         &sender,
@@ -1216,7 +1216,7 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
     assert_eq!(client.status(), ClientStatus::Disconnected);
     assert_eq!(client.view_status(), ViewStatus::Stale);
 
-    // B. 封禁（reasonid=6）带 bantime，触发 Kicked 并断开，同时拒绝挂起的 wait_view_ready。
+    // B. A ban (reasonid=6) with bantime fires Kicked and disconnects, and rejects a pending wait_view_ready.
     let mut banned_client = Client::new(
         crate::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
@@ -1302,7 +1302,7 @@ async fn clid_zero_icon_clear_and_channel_group_changed_semantics() {
         }
     }));
 
-    // 1. clid=0 在 enter / leave / move / update 均被丢弃为 RawNotification，不污染名册。
+    // 1. clid=0 is dropped to RawNotification on enter / leave / move / update and never pollutes the roster.
     let rev0 = client.view_revision();
     for line in [
         "notifycliententerview clid=0 ctid=1 client_nickname=zero",
@@ -1331,7 +1331,7 @@ async fn clid_zero_icon_clear_and_channel_group_changed_semantics() {
     assert!(client.clients().is_empty());
     assert_eq!(client.view_revision(), rev0);
 
-    // 2. icon_id 设置与置 0 清空（Patch::Clear）。
+    // 2. icon_id is set and cleared by 0 (Patch::Clear).
     client.inner.lock().unwrap().handle_command_lines(
         "notifycliententerview cfid=0 ctid=3 reasonid=0 clid=40 client_nickname=n40 client_icon_id=123",
         &sender,
@@ -1351,7 +1351,7 @@ async fn clid_zero_icon_clear_and_channel_group_changed_semantics() {
     assert_eq!(u1.current.unwrap().icon_id, None);
     assert_eq!(client.client(40).unwrap().icon_id, None);
 
-    // 3. notifyclientchannelgroupchanged 仅在 cid 与当前所在频道一致时改写名册。
+    // 3. notifyclientchannelgroupchanged rewrites the roster only when cid matches the current channel.
     client.inner.lock().unwrap().handle_command_lines(
         "notifyclientchannelgroupchanged cgid=8 cid=99 clid=40 invokerid=1 invokername=Admin invokeruid=adm=",
         &sender,
@@ -1454,10 +1454,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
             );
             inner.cmd_track.resolve(rc, None);
         } else if line.starts_with("clientgetuidfromclid ") {
-            inner.handle_command_lines(
-                "cluid=uid7= clid=7 nickname=Alice\\sOne",
-                &sender_for_mock,
-            );
+            inner.handle_command_lines("cluid=uid7= clid=7 nickname=Alice\\sOne", &sender_for_mock);
             inner.cmd_track.resolve(rc, None);
         } else if line.starts_with("clientgetids cluid=none") {
             inner.cmd_track.resolve(
@@ -1480,7 +1477,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
         Box::pin(async { Ok(()) })
     });
 
-    // 1. 欢迎完成不自动发订阅命令。
+    // 1. Finishing the welcome stream sends no subscribe command automatically.
     let sender = client.handler.lock().unwrap().create_packet_sender();
     {
         let mut inner = client.inner.lock().unwrap();
@@ -1494,7 +1491,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(sent.lock().unwrap().is_empty());
 
-    // 2. 频道订阅/退订命令及报错原样透传。
+    // 2. Channel subscribe/unsubscribe commands and their errors pass through unchanged.
     client.subscribe_channel(5).await.unwrap();
     assert!(
         sent.lock()
@@ -1530,7 +1527,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
     let sub_err = client.subscribe_channel(99).await.unwrap_err();
     assert!(matches!(sub_err, Error::ServerError { id, .. } if id == "2568"));
 
-    // 3. list_clients 支持 ClientListOptions 且不再对 client_nickname 做二次 unescape。
+    // 3. list_clients honors ClientListOptions and no longer unescapes client_nickname twice.
     let listed = client
         .list_clients(ClientListOptions {
             uid: true,
@@ -1551,7 +1548,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
     assert_eq!(listed[0].icon_id, None);
     assert_eq!(listed[0].avatar_hash, None);
 
-    // 4. find_clients 支持可选 -cid / -chuid，且 512 / 1281 返回空列表，其他错误透传。
+    // 4. find_clients honors optional -cid / -chuid, returns an empty list for 512 / 1281, and passes other errors through.
     let found = client
         .find_clients(
             "Alice",
@@ -1607,7 +1604,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
         Err(Error::ServerError { id, .. }) if id == "2568"
     ));
 
-    // 5. get_client_uid_info_by_id & get_client_ids（含 1281 返回空）。
+    // 5. get_client_uid_info_by_id and get_client_ids (including 1281 returning empty).
     let uid_info = client.get_client_uid_info_by_id(7).await.unwrap();
     assert_eq!(
         uid_info,
@@ -2248,9 +2245,7 @@ async fn send_plugin_command_executes_correct_command() {
     .await
     .expect("send_plugin_command succeeded");
     let executed = seen_cmd.lock().unwrap().clone();
-    assert!(
-        executed.starts_with("plugincmd name=test_cmd data=val\\s1 targetmode=2 target=15")
-    );
+    assert!(executed.starts_with("plugincmd name=test_cmd data=val\\s1 targetmode=2 target=15"));
 
     // 2. Channel target (targetmode=0)
     crate::api::send_plugin_command(
@@ -2468,8 +2463,7 @@ async fn raw_notifications_maintain_strict_fifo_order() {
         })
     };
 
-    let mut serial =
-        SerialRawNotificationHandler::new(handler, Arc::new(crate::types::NoopLogger));
+    let mut serial = SerialRawNotificationHandler::new(handler, Arc::new(crate::types::NoopLogger));
     for i in 1..=20 {
         serial.enqueue(Event::RawNotification {
             name: "notifystreamsignaling".to_string(),
@@ -2508,8 +2502,7 @@ async fn raw_notification_queue_overflow_resets_and_emits_notification_overflow(
         })
     };
 
-    let mut serial =
-        SerialRawNotificationHandler::new(handler, Arc::new(crate::types::NoopLogger));
+    let mut serial = SerialRawNotificationHandler::new(handler, Arc::new(crate::types::NoopLogger));
     for i in 0..(MAX_QUEUED_RAW_NOTIFICATIONS + 10) {
         serial.enqueue(Event::RawNotification {
             name: "notifystream".to_string(),
@@ -2695,7 +2688,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
 
     let sender = client.handler.lock().unwrap().create_packet_sender();
 
-    // 1. initserver 写入初始快照（不含 unique_identifier），且在 on_connected 之前可读
+    // 1. initserver writes the initial snapshot (without unique_identifier) and it is readable before on_connected.
     {
         let mut inner = client.inner.lock().unwrap();
         inner.status = ClientStatus::Connecting;
@@ -2739,7 +2732,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
         .unwrap();
     assert_eq!(first_evt, connected_info);
 
-    // 2. notifyserveredited 局部更新 + 空变更（TS6 修改欢迎语场景）
+    // 2. notifyserveredited partial update plus empty change (TS6 welcome-message edit).
     client.inner.lock().unwrap().handle_command_str(
         "notifyserveredited invokerid=5 invokername=Admin\\sOne invokeruid=uid5= \
          virtualserver_name=Beta\\sServer virtualserver_icon_id=18446744072424443899",
@@ -2765,7 +2758,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     assert_eq!(updated.icon_id, Some(3009859579));
     assert_eq!(updated.welcome_message, "Hello\nWorld");
 
-    // 重复内容不会再触发 ServerInfoUpdated，空 changes 仍触发 ServerEdited
+    // Repeated identical content no longer fires ServerInfoUpdated; empty changes still fire ServerEdited.
     client.inner.lock().unwrap().handle_command_str(
         "notifyserveredited invokerid=5 invokername=Admin\\sOne invokeruid=uid5=",
         &sender,
@@ -2778,7 +2771,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(info_rx.try_recv().is_err());
 
-    // 3. notifyserverupdated 合并非计数器字段并过滤计数器
+    // 3. notifyserverupdated merges non-counter fields and filters counters.
     client.inner.lock().unwrap().handle_command_str(
         "notifyserverupdated virtualserver_welcomemessage=New\\sWelcome \
          virtualserver_maxclients=64 virtualserver_clientsonline=9 virtualserver_uptime=420",
@@ -2794,7 +2787,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     assert_eq!(after_vars.get_raw("virtualserver_clientsonline"), None);
     assert_eq!(after_vars.get_raw("virtualserver_uptime"), None);
 
-    // 仅计数器变化时不派发 ServerInfoUpdated
+    // Counter-only changes do not dispatch ServerInfoUpdated.
     client.inner.lock().unwrap().handle_command_str(
         "notifyserverupdated virtualserver_clientsonline=10 virtualserver_uptime=425",
         &sender,
@@ -2802,7 +2795,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(info_rx.try_recv().is_err());
 
-    // 4. get_server_info (serverinfo) 补齐 unique_identifier，返回值保留计数器，缓存过滤计数器
+    // 4. get_server_info (serverinfo) fills in unique_identifier; the return value keeps counters, the cache filters them.
     client
         .inner
         .lock()
@@ -2855,7 +2848,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     assert_eq!(after_query.icon_id, Some(0));
     assert_eq!(after_query.get_raw("virtualserver_uptime"), None);
 
-    // 5. get_server_variables (servergetvariables) 保留已缓存的 name/unique_identifier
+    // 5. get_server_variables (servergetvariables) keeps the cached name/unique_identifier.
     let vars_info = client.get_server_variables().await.unwrap();
     assert!(
         seen_cmd
@@ -2872,10 +2865,10 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
         .unwrap();
     assert_eq!(after_get_vars, vars_info);
 
-    // notifyserveredited 与 notifyserverupdated 均不落入 RawNotification
+    // Neither notifyserveredited nor notifyserverupdated falls through to RawNotification.
     assert!(raw_rx.try_recv().is_err());
 
-    // 6. 断开后清空缓存，且迟到的 notifyserveredited 不会复活 server_info()
+    // 6. Disconnect clears the cache, and a late notifyserveredited cannot revive server_info().
     client.inner.lock().unwrap().handle_connection_closed(None);
     assert!(client.server_info().is_none());
     client
@@ -3574,9 +3567,7 @@ async fn send_text_message_waits_for_server_error_acknowledgement() {
         .parse()
         .unwrap();
     client.inner.lock().unwrap().handle_command_str(
-        &format!(
-            "error id=2568 msg=insufficient\\sclient\\spermissions return_code={rc2}"
-        ),
+        &format!("error id=2568 msg=insufficient\\sclient\\spermissions return_code={rc2}"),
         &sender,
     );
     match err_task.await.unwrap() {
@@ -3648,7 +3639,14 @@ async fn voice_data_session_increments_across_reconnects() {
     assert_eq!(client.session(), 1);
     client.process_packet_for_test(
         &sender,
-        make_voice_packet(PacketType::Voice, 10, 7, 4, &[1, 2], std::time::Instant::now()),
+        make_voice_packet(
+            PacketType::Voice,
+            10,
+            7,
+            4,
+            &[1, 2],
+            std::time::Instant::now(),
+        ),
     );
     let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
         .await
@@ -3661,7 +3659,14 @@ async fn voice_data_session_increments_across_reconnects() {
     assert_eq!(client.session(), 2);
     client.process_packet_for_test(
         &sender,
-        make_voice_packet(PacketType::Voice, 10, 7, 4, &[3, 4], std::time::Instant::now()),
+        make_voice_packet(
+            PacketType::Voice,
+            10,
+            7,
+            4,
+            &[3, 4],
+            std::time::Instant::now(),
+        ),
     );
     let second = tokio::time::timeout(Duration::from_secs(1), rx.recv())
         .await
@@ -3744,7 +3749,10 @@ async fn connect_rejects_invalid_address_without_mutating_state_or_emitting_disc
             d.store(true, Ordering::SeqCst);
         }));
 
-        let err = client.connect().await.expect_err("invalid address must fail");
+        let err = client
+            .connect()
+            .await
+            .expect_err("invalid address must fail");
         assert!(
             matches!(err, Error::InvalidAddress(_)),
             "expected InvalidAddress for {bad:?}, got {err:?}"
@@ -3765,9 +3773,7 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
         let server_task = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             let (_, peer) = server.recv_from(&mut buf).await.unwrap();
-            let step3 = build_s2c_init1_step3_datagram(
-                crate::crypto::MAX_RSA_CHALLENGE_LEVEL + 1,
-            );
+            let step3 = build_s2c_init1_step3_datagram(crate::crypto::MAX_RSA_CHALLENGE_LEVEL + 1);
             let _ = server.send_to(&step3, peer).await;
         });
 
@@ -3899,9 +3905,8 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
                 .unwrap();
             let beta_b64 = base64::engine::general_purpose::STANDARD.encode([0x24u8; 10]);
 
-            let iv_cmd = format!(
-                "clientinitiv alpha={alpha_b64} beta={beta_b64} omega={server_omega}"
-            );
+            let iv_cmd =
+                format!("clientinitiv alpha={alpha_b64} beta={beta_b64} omega={server_omega}");
             let iv_pkt = build_s2c_encrypted_datagram(
                 &mut server_crypt,
                 PacketType::Command,
@@ -3952,7 +3957,8 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
 }
 
 #[tokio::test]
-async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_sends_no_auto_clientupdate() {
+async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_sends_no_auto_clientupdate()
+ {
     use base64::Engine;
 
     let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -3989,9 +3995,7 @@ async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_send
         let beta_b64 = base64::engine::general_purpose::STANDARD.encode(beta_bytes);
 
         // Send dummy-encrypted S2C clientinitiv (pid=0).
-        let iv_cmd = format!(
-            "clientinitiv alpha={alpha_b64} beta={beta_b64} omega={server_omega}"
-        );
+        let iv_cmd = format!("clientinitiv alpha={alpha_b64} beta={beta_b64} omega={server_omega}");
         let iv_pkt = build_s2c_encrypted_datagram(
             &mut server_crypt,
             PacketType::Command,
@@ -4090,7 +4094,10 @@ async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_send
         },
     );
     // Before connect: unknown capabilities and SHA-1 fallback UID.
-    assert_eq!(client.server_capabilities().family, crate::server_info::ServerFamily::Unknown);
+    assert_eq!(
+        client.server_capabilities().family,
+        crate::server_info::ServerFamily::Unknown
+    );
     assert_eq!(client.uid(), expected_sha1_uid);
 
     // Ensure Client::connect() future is Send (can be spawned on multi-threaded runtime).
@@ -4125,7 +4132,10 @@ async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_send
     let parsed_init = crate::command::parse_command(&sent_init).unwrap();
     assert_eq!(parsed_init.name, "clientinit");
     assert_eq!(
-        parsed_init.params.get("client_server_password").map(String::as_str),
+        parsed_init
+            .params
+            .get("client_server_password")
+            .map(String::as_str),
         Some(crate::helpers::hash_password("secret").as_str())
     );
     assert_eq!(
@@ -4170,7 +4180,8 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
     });
 
     let c1 = Arc::clone(&client);
-    let pending = tokio::spawn(async move { c1.exec_command_with_response("banlist", 5_000).await });
+    let pending =
+        tokio::spawn(async move { c1.exec_command_with_response("banlist", 5_000).await });
     let sent_line = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
         .await
         .unwrap()
@@ -4203,8 +4214,10 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
         .cmd_track
         .signal_welcome_complete();
     let c2 = Arc::clone(&client);
-    let next_task =
-        tokio::spawn(async move { c2.exec_command_with_response("servergrouplist", 5_000).await });
+    let next_task = tokio::spawn(async move {
+        c2.exec_command_with_response("servergrouplist", 5_000)
+            .await
+    });
     let sent_line2 = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
         .await
         .unwrap()
@@ -4215,13 +4228,11 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(rc2 > rc1, "return_code must stay strictly monotonic after reset");
-    client
-        .inner
-        .lock()
-        .unwrap()
-        .cmd_track
-        .resolve(rc2, None);
+    assert!(
+        rc2 > rc1,
+        "return_code must stay strictly monotonic after reset"
+    );
+    client.inner.lock().unwrap().cmd_track.resolve(rc2, None);
     assert!(next_task.await.unwrap().is_ok());
 }
 
@@ -4259,7 +4270,7 @@ async fn view_groups_absorption_coalescing_and_list_apis() {
         }
     }));
 
-    // 同一数据包内同时到达频道组列表、客户端进房与服务器组列表，仅触发一次 ViewChanged。
+    // Channel group list, client enter, and server group list arrive in one packet: ViewChanged fires once.
     let packet_text = concat!(
         "notifychannelgrouplist cgid=5 name=Channel\\sAdmin type=1 iconid=100 savedb=1 sortid=0 namemode=0 n_modifyp=75 n_member_addp=50 n_member_removep=50",
         "|cgid=8 name=Guest type=1 iconid=0 savedb=0 sortid=0 namemode=0 n_modifyp=75 n_member_addp=0 n_member_removep=0\n",
@@ -4280,7 +4291,10 @@ async fn view_groups_absorption_coalescing_and_list_apis() {
         .unwrap();
     assert_eq!(rev, client.view_revision());
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(vc_rx.try_recv().is_err(), "same-packet updates coalesce into one ViewChanged");
+    assert!(
+        vc_rx.try_recv().is_err(),
+        "same-packet updates coalesce into one ViewChanged"
+    );
 
     assert!(client.groups_loaded());
     assert!(client.handle.groups_loaded());
@@ -4299,9 +4313,12 @@ async fn view_groups_absorption_coalescing_and_list_apis() {
     assert_eq!(sg6.modify_power, 75);
     assert_eq!(client.handle.server_group(6), Some(sg6));
     assert_eq!(client.server_group(8).unwrap().icon_id, None);
-    assert_eq!(client.handle.channel_group(5).unwrap().name, "Channel Admin");
+    assert_eq!(
+        client.handle.channel_group(5).unwrap().name,
+        "Channel Admin"
+    );
 
-    // 重复收到完全一致的列表不推进 revision 也不发 ViewChanged。
+    // Receiving an identical list again neither advances the revision nor fires ViewChanged.
     let before_rev = client.view_revision();
     {
         let mut inner = client.inner.lock().unwrap();
@@ -4316,7 +4333,7 @@ async fn view_groups_absorption_coalescing_and_list_apis() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(vc_rx.try_recv().is_err());
 
-    // list_channels / list_server_groups / list_channel_groups 均解析行并兼容 1281 空结果。
+    // list_channels / list_server_groups / list_channel_groups parse rows and tolerate an empty 1281 result.
     let inner_arc = Arc::clone(&client.inner);
     let sender_cmd = client.handler.lock().unwrap().create_packet_sender();
     *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
@@ -4347,7 +4364,10 @@ async fn view_groups_absorption_coalescing_and_list_apis() {
         Box::pin(async { Ok(()) })
     });
 
-    let channels = client.list_channels(ChannelListOptions::default()).await.unwrap();
+    let channels = client
+        .list_channels(ChannelListOptions::default())
+        .await
+        .unwrap();
     assert_eq!(channels.len(), 1);
     assert_eq!(channels[0].topic.as_deref(), Some("Welcome"));
     assert_eq!(channels[0].description, None);
@@ -4360,10 +4380,10 @@ async fn view_groups_absorption_coalescing_and_list_apis() {
     assert_eq!(sgs[0].id, 10);
     assert_eq!(sgs[0].name, "Mod");
     assert_eq!(sgs[0].icon_id, Some(55));
-    // 响应同时刷新 ViewStore 缓存。
+    // The response also refreshes the ViewStore cache.
     assert_eq!(client.server_group(10).unwrap().name, "Mod");
 
-    // 1281 空结果返回空列表。
+    // 1281 empty result returns an empty list.
     let cgs = client.list_channel_groups().await.unwrap();
     assert!(cgs.is_empty());
 }
@@ -4447,7 +4467,7 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
     );
     let sender = client.handler.lock().unwrap().create_packet_sender();
 
-    // 首次发送 clientinit 携带完整建连参数与一次性特权密钥，且在收到 initserver 前不会提前清空 privilege_key。
+    // The first clientinit carries the full connection parameters and the one-shot privilege key, and does not clear privilege_key before initserver.
     let first_cmd = {
         let mut inner = client.inner.lock().unwrap();
         let cmd = crate::handshake::build_client_init_command(&inner);
@@ -4458,27 +4478,42 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
     let parsed_first = parse_command(&first_cmd).expect("valid first clientinit");
     assert_eq!(parsed_first.name, "clientinit");
     assert_eq!(
-        parsed_first.params.get("client_default_token").map(String::as_str),
+        parsed_first
+            .params
+            .get("client_default_token")
+            .map(String::as_str),
         Some("abc DEF+/=")
     );
     assert_eq!(
-        parsed_first.params.get("client_meta_data").map(String::as_str),
+        parsed_first
+            .params
+            .get("client_meta_data")
+            .map(String::as_str),
         Some("{\"role\":\"bot\"}")
     );
     assert_eq!(
-        parsed_first.params.get("client_version").map(String::as_str),
+        parsed_first
+            .params
+            .get("client_version")
+            .map(String::as_str),
         Some("3.6.3 [Build: 1701166057]")
     );
     assert_eq!(
-        parsed_first.params.get("client_platform").map(String::as_str),
+        parsed_first
+            .params
+            .get("client_platform")
+            .map(String::as_str),
         Some("Linux")
     );
     assert_eq!(
-        parsed_first.params.get("client_version_sign").map(String::as_str),
+        parsed_first
+            .params
+            .get("client_version_sign")
+            .map(String::as_str),
         Some(custom_sign.as_str())
     );
 
-    // 收到 initserver 握手成功后才消费清空 privilege_key，后续重连不再携带特权密钥，但保留 meta_data / version / platform。
+    // After initserver succeeds the privilege key is consumed and cleared; later reconnects carry no privilege key but keep meta_data / version / platform.
     {
         let mut inner = client.inner.lock().unwrap();
         inner.status = ClientStatus::Connecting;
@@ -4494,23 +4529,35 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
     };
     let parsed_second = parse_command(&second_cmd).expect("valid second clientinit");
     assert_eq!(
-        parsed_second.params.get("client_default_token").map(String::as_str),
+        parsed_second
+            .params
+            .get("client_default_token")
+            .map(String::as_str),
         Some("")
     );
     assert_eq!(
-        parsed_second.params.get("client_meta_data").map(String::as_str),
+        parsed_second
+            .params
+            .get("client_meta_data")
+            .map(String::as_str),
         Some("{\"role\":\"bot\"}")
     );
     assert_eq!(
-        parsed_second.params.get("client_version").map(String::as_str),
+        parsed_second
+            .params
+            .get("client_version")
+            .map(String::as_str),
         Some("3.6.3 [Build: 1701166057]")
     );
     assert_eq!(
-        parsed_second.params.get("client_platform").map(String::as_str),
+        parsed_second
+            .params
+            .get("client_platform")
+            .map(String::as_str),
         Some("Linux")
     );
 
-    // 默认选项回退内置 Windows 版本、空 token 与空 meta_data。
+    // Default options fall back to the built-in Windows version, an empty token, and empty meta_data.
     let default_client = Client::new(
         crate::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
@@ -4521,19 +4568,31 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
         crate::handshake::build_client_init_command(&default_client.inner.lock().unwrap());
     let parsed_default = parse_command(&default_cmd).expect("valid default clientinit");
     assert_eq!(
-        parsed_default.params.get("client_platform").map(String::as_str),
+        parsed_default
+            .params
+            .get("client_platform")
+            .map(String::as_str),
         Some("Windows")
     );
     assert_eq!(
-        parsed_default.params.get("client_version").map(String::as_str),
+        parsed_default
+            .params
+            .get("client_version")
+            .map(String::as_str),
         Some("3.?.? [Build: 5680278000]")
     );
     assert_eq!(
-        parsed_default.params.get("client_default_token").map(String::as_str),
+        parsed_default
+            .params
+            .get("client_default_token")
+            .map(String::as_str),
         Some("")
     );
     assert_eq!(
-        parsed_default.params.get("client_meta_data").map(String::as_str),
+        parsed_default
+            .params
+            .get("client_meta_data")
+            .map(String::as_str),
         Some("")
     );
 }
@@ -4582,9 +4641,7 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
             .unwrap();
         let beta_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 10]);
 
-        let iv_cmd = format!(
-            "clientinitiv alpha={alpha_b64} beta={beta_b64} omega={server_omega}"
-        );
+        let iv_cmd = format!("clientinitiv alpha={alpha_b64} beta={beta_b64} omega={server_omega}");
         let iv_pkt = build_s2c_encrypted_datagram(
             &mut server_crypt,
             PacketType::Command,
@@ -4730,7 +4787,12 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
         .expect_err("attempt 1 must fail with ServerError 1028");
     assert!(matches!(err1, Error::ServerError { ref id, .. } if id == "1028"));
     assert_eq!(
-        client.inner.lock().unwrap().client_init_options.privilege_key,
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .client_init_options
+            .privilege_key,
         "tok-123+/="
     );
 
@@ -4746,7 +4808,12 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
     .expect_err("attempt 2 must fail with ConnectionTimeout");
     assert!(matches!(err2, Error::ConnectionTimeout));
     assert_eq!(
-        client.inner.lock().unwrap().client_init_options.privilege_key,
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .client_init_options
+            .privilege_key,
         "tok-123+/="
     );
 
@@ -4756,13 +4823,15 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
         .expect("attempt 3 timed out")
         .expect("attempt 3 must succeed");
     assert_eq!(client.status(), ClientStatus::Connected);
-    assert!(client
-        .inner
-        .lock()
-        .unwrap()
-        .client_init_options
-        .privilege_key
-        .is_empty());
+    assert!(
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .client_init_options
+            .privilege_key
+            .is_empty()
+    );
 
     // 4. Trigger drop -> automatic reconnect must send empty client_default_token.
     let _ = attempt3_ready_tx.send(());
@@ -4784,7 +4853,10 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
     for idx in 0..3 {
         let parsed = parse_command(&seen[idx]).expect("valid clientinit");
         assert_eq!(
-            parsed.params.get("client_default_token").map(String::as_str),
+            parsed
+                .params
+                .get("client_default_token")
+                .map(String::as_str),
             Some("tok-123+/="),
             "attempt {} must still carry privilege_key",
             idx + 1
@@ -4792,7 +4864,10 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
     }
     let parsed4 = parse_command(&seen[3]).expect("valid reconnect clientinit");
     assert_eq!(
-        parsed4.params.get("client_default_token").map(String::as_str),
+        parsed4
+            .params
+            .get("client_default_token")
+            .map(String::as_str),
         Some("")
     );
     assert_eq!(
@@ -4839,7 +4914,9 @@ async fn inbound_loop_prioritizes_terminal_packet_over_close_signal() {
             })
             .unwrap();
         close_tx
-            .send(Some(Error::Teamspeak("socket recv error: econnrefused".into())))
+            .send(Some(Error::Teamspeak(
+                "socket recv error: econnrefused".into(),
+            )))
             .unwrap();
 
         let handle = Client::spawn_inbound_loop_parts(
@@ -4899,7 +4976,9 @@ async fn inbound_loop_prioritizes_terminal_packet_over_close_signal() {
             })
             .unwrap();
         close_tx
-            .send(Some(Error::Teamspeak("socket recv error: econnreset".into())))
+            .send(Some(Error::Teamspeak(
+                "socket recv error: econnreset".into(),
+            )))
             .unwrap();
 
         let handle = Client::spawn_inbound_loop_parts(
@@ -5646,7 +5725,10 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
             let mut inner = inner_ref.lock().unwrap();
             if cmd.starts_with("verifyserverpassword ") {
                 if cmd.contains("5en6G6MezRroT3XKqkdPOmY") {
-                    inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+                    inner.handle_command_lines(
+                        &format!("error id=0 msg=ok return_code={rc}"),
+                        &sender,
+                    );
                 } else if cmd.contains("badperm") {
                     inner.handle_command_lines(
                         &format!("error id=2568 msg=denied return_code={rc}"),
@@ -5665,7 +5747,10 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
                         &sender,
                     );
                 } else if cmd.contains("5en6G6MezRroT3XKqkdPOmY") {
-                    inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+                    inner.handle_command_lines(
+                        &format!("error id=0 msg=ok return_code={rc}"),
+                        &sender,
+                    );
                 } else {
                     inner.handle_command_lines(
                         &format!("error id=781 msg=invalid\\schannel\\spassword return_code={rc}"),
@@ -5717,7 +5802,10 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
                     );
                 } else {
                     // Omit notifychannelcreated to exercise list_channels fallback recovery.
-                    inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+                    inner.handle_command_lines(
+                        &format!("error id=0 msg=ok return_code={rc}"),
+                        &sender,
+                    );
                 }
             } else if cmd.starts_with("channellist ") {
                 inner.handle_command_lines(
@@ -5772,7 +5860,10 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
                     );
                 } else {
                     // Empty answer -> triggers list_server_groups fallback recovery.
-                    inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+                    inner.handle_command_lines(
+                        &format!("error id=0 msg=ok return_code={rc}"),
+                        &sender,
+                    );
                 }
             } else if cmd.starts_with("servergrouplist ") {
                 inner.handle_command_lines(
@@ -5810,7 +5901,10 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
                     );
                 } else {
                     // Voice protocol: no banid row on success.
-                    inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+                    inner.handle_command_lines(
+                        &format!("error id=0 msg=ok return_code={rc}"),
+                        &sender,
+                    );
                 }
             } else if cmd.starts_with("banclient ") {
                 inner.handle_command_lines(
@@ -5890,8 +5984,18 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
     assert_eq!(cli_conn.connected_time_ms, 5000);
     assert_eq!(cli_conn.port, Some(40000));
     assert_eq!(client.get_client_dbid_by_uid("u7=").await.unwrap(), 77);
-    assert_eq!(client.get_client_name_by_dbid(77).await.unwrap().name, "Alice");
-    assert_eq!(client.get_client_name_by_uid("u7=").await.unwrap().database_id, 77);
+    assert_eq!(
+        client.get_client_name_by_dbid(77).await.unwrap().name,
+        "Alice"
+    );
+    assert_eq!(
+        client
+            .get_client_name_by_uid("u7=")
+            .await
+            .unwrap()
+            .database_id,
+        77
+    );
 
     // 5. Server/channel group creation: full notifyservergrouplist feeds BOTH command caller AND ViewStore!
     let created_sg = client
@@ -5928,8 +6032,20 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
     assert!(client.channel_group(21).is_some());
 
     // 6. 1281 empty fallbacks on group memberships and bans.
-    assert!(client.list_server_group_clients(6, true).await.unwrap().is_empty());
-    assert!(client.get_server_groups_by_client(77).await.unwrap().is_empty());
+    assert!(
+        client
+            .list_server_group_clients(6, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        client
+            .get_server_groups_by_client(77)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         client
             .list_channel_group_clients(ChannelGroupClientListOptions::default())
@@ -5937,7 +6053,13 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
             .unwrap()
             .is_empty()
     );
-    assert!(client.list_bans(BanListOptions::default()).await.unwrap().is_empty());
+    assert!(
+        client
+            .list_bans(BanListOptions::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         client
             .find_bans(&BanCriteria {
@@ -6041,14 +6163,20 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
         Box::pin(async move {
             sent_ref.lock().unwrap().push(cmd.clone());
             let parsed = crate::command::parse_command(&cmd).unwrap();
-            let rc = parsed.params.get("return_code").cloned().unwrap_or_default();
+            let rc = parsed
+                .params
+                .get("return_code")
+                .cloned()
+                .unwrap_or_default();
             let mut inner = inner_ref.lock().unwrap();
             if cmd.starts_with("ftgetfilelist ") {
                 let cid = parsed.params.get("cid").map(String::as_str).unwrap_or("");
                 let path = parsed.params.get("path").map(String::as_str).unwrap_or("");
                 if cid == "99" {
                     inner.handle_command_lines(
-                        &format!("error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"),
+                        &format!(
+                            "error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"
+                        ),
                         &sender,
                     );
                 } else if path == "/" {
@@ -6078,7 +6206,9 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
                     );
                 } else {
                     inner.handle_command_lines(
-                        &format!("error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"),
+                        &format!(
+                            "error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"
+                        ),
                         &sender,
                     );
                 }
@@ -6101,7 +6231,14 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
                     );
                 }
             } else if cmd.starts_with("ftlist ") {
-                if sent_ref.lock().unwrap().iter().filter(|c| c.starts_with("ftlist ")).count() == 1 {
+                if sent_ref
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| c.starts_with("ftlist "))
+                    .count()
+                    == 1
+                {
                     inner.handle_command_lines(
                         &format!(
                             "notifyfiletransferlist clid=3 path=\\/ name=up.bin size=100 sizedone=40 clientftfid=1 serverftfid=8 sender=1 status=1 current_speed=50 average_speed=40 runtime=3\n\
@@ -6111,7 +6248,9 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
                     );
                 } else {
                     inner.handle_command_lines(
-                        &format!("error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"),
+                        &format!(
+                            "error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"
+                        ),
                         &sender,
                     );
                 }
@@ -6124,7 +6263,14 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
 
     // 1. list_files filters mismatched cid and falls back to [] on 1281.
     let entries = client
-        .list_files(5, "/", &FileOptions { password: Some("pw".into()), timeout_ms: None })
+        .list_files(
+            5,
+            "/",
+            &FileOptions {
+                password: Some("pw".into()),
+                timeout_ms: None,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(entries.len(), 2);
@@ -6154,7 +6300,10 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
         .await
         .unwrap();
     let shallow_paths: Vec<&str> = shallow.iter().map(|e| e.path.as_str()).collect();
-    assert_eq!(shallow_paths, vec!["/docs", "/docs/sub", "/docs/a.md", "/root.txt"]);
+    assert_eq!(
+        shallow_paths,
+        vec!["/docs", "/docs/sub", "/docs/a.md", "/root.txt"]
+    );
 
     let deep = client
         .list_files_recursive(5, "/", &FileTreeOptions::default())
@@ -6163,7 +6312,13 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
     let deep_paths: Vec<&str> = deep.iter().map(|e| e.path.as_str()).collect();
     assert_eq!(
         deep_paths,
-        vec!["/docs", "/docs/sub", "/docs/sub/deep.bin", "/docs/a.md", "/root.txt"]
+        vec![
+            "/docs",
+            "/docs/sub",
+            "/docs/sub/deep.bin",
+            "/docs/a.md",
+            "/root.txt"
+        ]
     );
     assert!(
         client
@@ -6188,7 +6343,11 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
     assert_eq!(single.modified_at_ms, Some(1_700_000_000_123));
 
     let batch = client
-        .get_file_infos(5, &["a.txt".into(), "/b.txt".into()], &FileOptions::default())
+        .get_file_infos(
+            5,
+            &["a.txt".into(), "/b.txt".into()],
+            &FileOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(batch.len(), 2);
@@ -6204,7 +6363,14 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
 
     // 4. create_directory, rename_file (cross-channel), delete_file, stop_file_transfer, list_active_transfers.
     client
-        .create_directory(5, "dir", &FileOptions { password: Some("pw".into()), timeout_ms: None })
+        .create_directory(
+            5,
+            "dir",
+            &FileOptions {
+                password: Some("pw".into()),
+                timeout_ms: None,
+            },
+        )
         .await
         .unwrap();
     client
@@ -6225,7 +6391,10 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
         .delete_file(
             5,
             &["a.txt".into(), "/b.txt".into()],
-            &FileOptions { password: Some("pw".into()), timeout_ms: None },
+            &FileOptions {
+                password: Some("pw".into()),
+                timeout_ms: None,
+            },
         )
         .await
         .unwrap();
@@ -6246,8 +6415,14 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
     assert!(client.list_active_transfers().await.unwrap().is_empty());
 
     let log = sent.lock().unwrap();
-    assert!(log.iter().any(|c| c.starts_with("ftrenamefile ") && c.contains("tcid=7") && c.contains("tcpw=")));
-    assert!(log.iter().any(|c| c.starts_with("ftstop serverftfid=8 delete=1")));
+    assert!(
+        log.iter()
+            .any(|c| c.starts_with("ftrenamefile ") && c.contains("tcid=7") && c.contains("tcpw="))
+    );
+    assert!(
+        log.iter()
+            .any(|c| c.starts_with("ftstop serverftfid=8 delete=1"))
+    );
 }
 
 #[tokio::test]
@@ -6300,12 +6475,24 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
         Box::pin(async move {
             sent_ref.lock().unwrap().push(cmd.clone());
             let parsed = crate::command::parse_command(&cmd).unwrap();
-            let rc = parsed.params.get("return_code").cloned().unwrap_or_default();
+            let rc = parsed
+                .params
+                .get("return_code")
+                .cloned()
+                .unwrap_or_default();
             let mut inner = inner_ref.lock().unwrap();
             if cmd.starts_with("ftinitupload ") {
-                let cftid = parsed.params.get("clientftfid").cloned().unwrap_or_default();
+                let cftid = parsed
+                    .params
+                    .get("clientftfid")
+                    .cloned()
+                    .unwrap_or_default();
                 let name = parsed.params.get("name").cloned().unwrap_or_default();
-                let port = if name == "/unreachable.bin" { 1 } else { up_port };
+                let port = if name == "/unreachable.bin" {
+                    1
+                } else {
+                    up_port
+                };
                 // Server reports wildcard ip=0.0.0.0 -> client must auto-fill client.host() ("127.0.0.1").
                 inner.handle_command_lines(
                     &format!(
@@ -6323,7 +6510,11 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
                     &sender,
                 );
             } else if cmd.starts_with("ftinitdownload ") {
-                let cftid = parsed.params.get("clientftfid").cloned().unwrap_or_default();
+                let cftid = parsed
+                    .params
+                    .get("clientftfid")
+                    .cloned()
+                    .unwrap_or_default();
                 let name = parsed.params.get("name").cloned().unwrap_or_default();
                 let size = if name == "/huge.bin" { 10_000 } else { 11 };
                 // Server reports wildcard ip=:: -> client must auto-fill client.host() ("127.0.0.1").
@@ -6398,8 +6589,14 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
     assert!(matches!(dial_err, Error::FileTransfer(_)));
 
     let cmds = sent.lock().unwrap();
-    assert!(cmds.iter().any(|c| c.starts_with("ftstop serverftfid=22 delete=0")));
-    assert!(cmds.iter().any(|c| c.starts_with("ftstop serverftfid=15 delete=0")));
+    assert!(
+        cmds.iter()
+            .any(|c| c.starts_with("ftstop serverftfid=22 delete=0"))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c.starts_with("ftstop serverftfid=15 delete=0"))
+    );
 }
 
 #[tokio::test]
@@ -6465,10 +6662,18 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
         Box::pin(async move {
             sent_ref.lock().unwrap().push(cmd.clone());
             let parsed = crate::command::parse_command(&cmd).unwrap();
-            let rc = parsed.params.get("return_code").cloned().unwrap_or_default();
+            let rc = parsed
+                .params
+                .get("return_code")
+                .cloned()
+                .unwrap_or_default();
             let mut inner = inner_ref.lock().unwrap();
             if cmd.starts_with("ftinitupload ") {
-                let cftid = parsed.params.get("clientftfid").cloned().unwrap_or_default();
+                let cftid = parsed
+                    .params
+                    .get("clientftfid")
+                    .cloned()
+                    .unwrap_or_default();
                 inner.handle_command_lines(
                     &format!(
                         "error id=0 msg=ok return_code={rc}\n\
@@ -6493,7 +6698,11 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
                     &sender,
                 );
             } else if cmd.starts_with("ftinitdownload ") {
-                let cftid = parsed.params.get("clientftfid").cloned().unwrap_or_default();
+                let cftid = parsed
+                    .params
+                    .get("clientftfid")
+                    .cloned()
+                    .unwrap_or_default();
                 let name = parsed.params.get("name").cloned().unwrap_or_default();
                 if name == "/icon_777" {
                     inner.handle_command_lines(
@@ -6562,11 +6771,20 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
 
     // 2. All 5 icon binding commands (set + clear).
     client.set_server_icon(Some(3_009_859_579)).await.unwrap();
-    client.set_channel_icon(2, Some(3_009_859_579)).await.unwrap();
+    client
+        .set_channel_icon(2, Some(3_009_859_579))
+        .await
+        .unwrap();
     client.set_channel_icon(2, None).await.unwrap();
-    client.set_server_group_icon(6, Some(3_009_859_579)).await.unwrap();
+    client
+        .set_server_group_icon(6, Some(3_009_859_579))
+        .await
+        .unwrap();
     client.set_channel_group_icon(8, Some(42)).await.unwrap();
-    client.set_client_icon(19, Some(3_009_859_579)).await.unwrap();
+    client
+        .set_client_icon(19, Some(3_009_859_579))
+        .await
+        .unwrap();
     client.set_client_icon(19, Some(0)).await.unwrap();
 
     // 3. upload_avatar (auto-host + auto-uid) & remove_avatar (2054 -> false).
@@ -6582,14 +6800,36 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
     assert_eq!(&uploaded_payloads[1][8..], avatar_bytes);
 
     let cmds = sent.lock().unwrap();
-    assert!(cmds.iter().any(|c| c.starts_with("serveredit virtualserver_icon_id=3009859579")));
-    assert!(cmds.iter().any(|c| c.starts_with("channeladdperm cid=2 permsid=i_icon_id permvalue=-1285107717")));
-    assert!(cmds.iter().any(|c| c.starts_with("channeldelperm cid=2 permsid=i_icon_id")));
-    assert!(cmds.iter().any(|c| c.starts_with("servergroupaddperm sgid=6 permsid=i_icon_id permvalue=-1285107717 permnegated=0 permskip=0")));
-    assert!(cmds.iter().any(|c| c.starts_with("channelgroupaddperm cgid=8 permsid=i_icon_id permvalue=42")));
-    assert!(cmds.iter().any(|c| c.starts_with("clientaddperm cldbid=19 permsid=i_icon_id permvalue=-1285107717 permskip=0")));
-    assert!(cmds.iter().any(|c| c.starts_with("clientdelperm cldbid=19 permsid=i_icon_id")));
-    assert!(cmds.iter().any(|c| c.starts_with(&format!("clientupdate client_flag_avatar={md5}"))));
+    assert!(
+        cmds.iter()
+            .any(|c| c.starts_with("serveredit virtualserver_icon_id=3009859579"))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c.starts_with("channeladdperm cid=2 permsid=i_icon_id permvalue=-1285107717"))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c.starts_with("channeldelperm cid=2 permsid=i_icon_id"))
+    );
+    assert!(cmds.iter().any(|c| c.starts_with(
+        "servergroupaddperm sgid=6 permsid=i_icon_id permvalue=-1285107717 permnegated=0 permskip=0"
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| c.starts_with("channelgroupaddperm cgid=8 permsid=i_icon_id permvalue=42"))
+    );
+    assert!(cmds.iter().any(|c| c.starts_with(
+        "clientaddperm cldbid=19 permsid=i_icon_id permvalue=-1285107717 permskip=0"
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| c.starts_with("clientdelperm cldbid=19 permsid=i_icon_id"))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c.starts_with(&format!("clientupdate client_flag_avatar={md5}")))
+    );
 }
 
 #[cfg(feature = "s3")]
@@ -6617,27 +6857,39 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
         Err(Error::S3Unsupported(_))
     ));
     assert!(matches!(
-        no_s3.init_s3_file_upload(1, "/a", 1, &S3FileOptions::default()).await,
+        no_s3
+            .init_s3_file_upload(1, "/a", 1, &S3FileOptions::default())
+            .await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(matches!(
-        no_s3.init_s3_file_download(1, "/a", &S3FileOptions::default()).await,
+        no_s3
+            .init_s3_file_download(1, "/a", &S3FileOptions::default())
+            .await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(matches!(
-        no_s3.delete_s3_file(1, &["/a".into()], &S3FileOptions::default()).await,
+        no_s3
+            .delete_s3_file(1, &["/a".into()], &S3FileOptions::default())
+            .await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(matches!(
-        no_s3.rename_s3_file(1, "/a", "/b", &S3FileOptions::default()).await,
+        no_s3
+            .rename_s3_file(1, "/a", "/b", &S3FileOptions::default())
+            .await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(matches!(
-        no_s3.upload_s3_avatar(b"img", &crate::S3AvatarOptions::default()).await,
+        no_s3
+            .upload_s3_avatar(b"img", &crate::S3AvatarOptions::default())
+            .await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(matches!(
-        no_s3.download_s3_icon(1, &crate::S3AvatarOptions::default()).await,
+        no_s3
+            .download_s3_icon(1, &crate::S3AvatarOptions::default())
+            .await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(sent_no_s3.lock().unwrap().is_empty());
@@ -6689,13 +6941,19 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
                 let mut parts = first_line.split_whitespace();
                 let method = parts.next().unwrap_or("");
                 let raw_target = parts.next().unwrap_or("/");
-                let path_only = raw_target.split('?').next().unwrap_or(raw_target).to_string();
+                let path_only = raw_target
+                    .split('?')
+                    .next()
+                    .unwrap_or(raw_target)
+                    .to_string();
                 let body = req_buf[end..end + content_len].to_vec();
 
                 if method == "PUT" {
                     store.lock().unwrap().insert(path_only, body);
                     let _ = sock
-                        .write_all(b"HTTP/1.1 200 OK\r\nETag: \"etag-ok\"\r\nContent-Length: 0\r\n\r\n")
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nETag: \"etag-ok\"\r\nContent-Length: 0\r\n\r\n",
+                        )
                         .await;
                 } else if method == "GET" {
                     let maybe = store.lock().unwrap().get(&path_only).cloned();
@@ -6735,7 +6993,10 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
         inner.status = ClientStatus::Connected;
         inner.capabilities = crate::parse_server_capabilities(&HashMap::from([
             ("virtualserver_version".into(), "6.0.0-beta13.1".into()),
-            ("virtualserver_capability_extensions".into(), "FILETIME, s3".into()),
+            (
+                "virtualserver_capability_extensions".into(),
+                "FILETIME, s3".into(),
+            ),
         ]));
         inner.cmd_track.signal_welcome_complete();
     }
@@ -6753,7 +7014,11 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
             sent_ref.lock().unwrap().push(cmd.clone());
             let rows = crate::helpers::split_command_rows(&cmd);
             let parsed_last = crate::command::parse_command(rows.last().unwrap()).unwrap();
-            let rc = parsed_last.params.get("return_code").cloned().unwrap_or_default();
+            let rc = parsed_last
+                .params
+                .get("return_code")
+                .cloned()
+                .unwrap_or_default();
             let mut inner = inner_ref.lock().unwrap();
             if cmd.starts_with("s3ft_getpresignedurl ") {
                 let key = parsed_last.params.get("key").cloned().unwrap_or_default();
@@ -6804,12 +7069,20 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
 
     // Upload + list + download + seek download + writer download.
     let up_res = client
-        .upload_s3_file(1, "docs/a.txt", b"hello world", &crate::UploadS3FileOptions::default())
+        .upload_s3_file(
+            1,
+            "docs/a.txt",
+            b"hello world",
+            &crate::UploadS3FileOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(up_res.etag.as_deref(), Some("\"etag-ok\""));
 
-    let listed = client.list_s3_files(1, &S3FileOptions::default()).await.unwrap();
+    let listed = client
+        .list_s3_files(1, &S3FileOptions::default())
+        .await
+        .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, "/docs/a.txt");
     assert_eq!(listed[0].size, 11);
@@ -7171,7 +7444,10 @@ async fn batch4_permissions_end_to_end() {
         Some(204)
     );
     assert_eq!(
-        client.get_permission_id_by_name("missing_ok").await.unwrap(),
+        client
+            .get_permission_id_by_name("missing_ok")
+            .await
+            .unwrap(),
         None
     );
     assert!(
@@ -7182,7 +7458,10 @@ async fn batch4_permissions_end_to_end() {
             .is_server_error_code(crate::ErrorCode::PermissionInvalidPermID)
     );
     assert_eq!(
-        client.get_permission_ids_by_name(&["a", "b"]).await.unwrap(),
+        client
+            .get_permission_ids_by_name(&["a", "b"])
+            .await
+            .unwrap(),
         vec![
             crate::PermissionIdMapping {
                 name: "a".into(),
@@ -7270,7 +7549,10 @@ async fn batch4_permissions_end_to_end() {
         .await
         .unwrap();
     assert_eq!(sg_perms.len(), 1);
-    assert_eq!(sg_perms[0].permission, crate::PermissionKey::from("i_icon_id"));
+    assert_eq!(
+        sg_perms[0].permission,
+        crate::PermissionKey::from("i_icon_id")
+    );
     assert!(sg_perms[0].negated && sg_perms[0].skip);
 
     assert_eq!(
@@ -7360,7 +7642,9 @@ async fn batch4_permissions_end_to_end() {
     client
         .add_server_group_permissions_by_type(
             crate::GroupAutoUpdateType::QueryGuest,
-            &[crate::ServerGroupPermissionValue::new(7u32, 1, false, false)],
+            &[crate::ServerGroupPermissionValue::new(
+                7u32, 1, false, false,
+            )],
         )
         .await
         .unwrap();
@@ -7474,7 +7758,13 @@ async fn batch4_permissions_end_to_end() {
     empty_mode.store(true, std::sync::atomic::Ordering::Release);
     assert!(client.list_permissions().await.unwrap().is_empty());
     assert!(client.find_permission(204u32).await.unwrap().is_empty());
-    assert!(client.get_permission_overview(1, 3).await.unwrap().is_empty());
+    assert!(
+        client
+            .get_permission_overview(1, 3)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         client
             .list_server_group_permissions(6, crate::PermissionListOptions::default())
@@ -8039,11 +8329,9 @@ async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_en
         .await
         .unwrap();
     assert!(
-        sent.lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .contains("pw=temp123 desc=guest duration=1 tcid=2 tcpw=5en6G6MezRroT3XKqkdPOmY\\/BfQ=")
+        sent.lock().unwrap().last().unwrap().contains(
+            "pw=temp123 desc=guest duration=1 tcid=2 tcpw=5en6G6MezRroT3XKqkdPOmY\\/BfQ="
+        )
     );
     let tps = client.list_temp_passwords().await.unwrap();
     assert_eq!(tps.len(), 1);
@@ -8148,7 +8436,10 @@ async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_en
             .is_empty()
     );
     assert_eq!(
-        client.view_log(crate::LogViewOptions::default()).await.unwrap(),
+        client
+            .view_log(crate::LogViewOptions::default())
+            .await
+            .unwrap(),
         crate::LogPage::default()
     );
 }

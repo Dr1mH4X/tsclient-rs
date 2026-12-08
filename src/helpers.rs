@@ -63,9 +63,7 @@ pub(crate) fn split_host_port<'a>(address: &'a str, default_port: &'a str) -> (&
 
 fn has_invalid_host_char(host: &str) -> bool {
     host.chars().any(|c| {
-        c.is_whitespace()
-            || c.is_control()
-            || matches!(c, '/' | '?' | '#' | '@' | '[' | ']' | '\\')
+        c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '[' | ']' | '\\')
     })
 }
 

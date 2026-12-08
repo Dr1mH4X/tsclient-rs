@@ -1,4 +1,4 @@
-//! 服务端频道树与在线客户端名册视图 —— 对齐 `teamspeak-js/src/client/view.ts` 与 `core/api/parse.ts`
+//! Server channel tree and online-client roster view, aligned with `teamspeak-js/src/client/view.ts` and `core/api/parse.ts`
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,7 +11,7 @@ use crate::types::{
     ViewStatus,
 };
 
-/// 视图与名册状态容器，统一管理频道树、客户端名册、群组定义、状态机、版本号与就绪等待者。
+/// View and roster state container: owns the channel tree, client roster, group definitions, state machine, revision, and ready waiters.
 #[derive(Default)]
 pub(crate) struct ViewStore {
     status: ViewStatus,
@@ -77,7 +77,7 @@ impl ViewStore {
         self.revision += 1;
     }
 
-    /// 变更路径 #7：发起新连接，清空上次连接留下的状态并进入 `Loading`。
+    /// Change path #7: start a new connection, clear state left by the previous one, and enter `Loading`.
     pub(crate) fn reset(&mut self) {
         self.clients.clear();
         self.welcome_rows.clear();
@@ -96,14 +96,14 @@ impl ViewStore {
         self.bump();
     }
 
-    /// 欢迎流阶段收集 `channellist` 行；完成前不暴露频道树。
+    /// Collect `channellist` rows during the welcome stream; the tree is not exposed until it finishes.
     pub(crate) fn collect_channel(&mut self, channel: ChannelInfo) {
         if self.status == ViewStatus::Loading {
             self.welcome_rows.push(channel);
         }
     }
 
-    /// 收到 `channellistfinished`：清理欢迎期静态在线计数、构建频道树、切入 `Live` 并唤醒等待者。
+    /// `channellistfinished` arrived: drop welcome-time static counts, build the channel tree, switch to `Live`, and wake waiters.
     pub(crate) fn finish(&mut self) -> Option<u64> {
         if self.status != ViewStatus::Loading {
             return None;
@@ -123,7 +123,7 @@ impl ViewStore {
         Some(self.revision)
     }
 
-    /// 报告视图是否推进；`Empty` 与 `Loading` 阶段保持静默，确保 `ViewReady` 前不发 `ViewChanged`。
+    /// Report whether the view advanced; `Empty` and `Loading` stay silent so no `ViewChanged` precedes `ViewReady`.
     pub(crate) fn announce(&mut self) -> Option<u64> {
         if matches!(self.status, ViewStatus::Empty | ViewStatus::Loading) {
             return None;
@@ -135,7 +135,7 @@ impl ViewStore {
         Some(self.revision)
     }
 
-    /// 连接结束：切入 `Stale` 保留最后数据，唤醒所有等待者返回断线原因。
+    /// Connection ended: switch to `Stale`, keep the last data, and wake every waiter with the disconnect reason.
     pub(crate) fn end(&mut self, error: Option<Error>) {
         if !matches!(self.status, ViewStatus::Loading | ViewStatus::Live) {
             return;
@@ -149,15 +149,15 @@ impl ViewStore {
         }
     }
 
-    // ---- 7 条名册写入路径（除 reset 外其余 6 条在此） ----------------------------
+    // ---- 7 roster write paths (all but reset live here) ----------------------------
 
-    /// 变更路径 #1：`notifycliententerview` 插入或替换客户端记录。
+    /// Change path #1: `notifycliententerview` inserts or replaces a client record.
     pub(crate) fn enter_client(&mut self, client: ClientInfo) {
         self.clients.insert(client.id, client);
         self.bump();
     }
 
-    /// 变更路径 #2：`notifyclientmoved` 更新已知客户端频道，返回移动前频道 id（用于 TS3 回填 `from_channel_id`）。
+    /// Change path #2: `notifyclientmoved` updates a known client's channel and returns the previous channel id (used to fill `from_channel_id` on TS3).
     pub(crate) fn move_client(&mut self, id: i32, channel_id: u64) -> Option<u64> {
         let existing = self.clients.get_mut(&id)?;
         let previous_channel_id = existing.channel_id;
@@ -166,7 +166,7 @@ impl ViewStore {
         Some(previous_channel_id)
     }
 
-    /// 变更路径 #3：`notifyclientupdated` 仅更新已知客户端；不在名册中则不插入、不推进 revision。
+    /// Change path #3: `notifyclientupdated` only updates known clients; an unknown client is not inserted and revision does not advance.
     pub(crate) fn update_client(&mut self, id: i32, changes: &ClientChanges) -> Option<ClientInfo> {
         let existing = self.clients.get(&id)?;
         let next = apply_client_changes(existing, changes);
@@ -175,7 +175,7 @@ impl ViewStore {
         Some(next)
     }
 
-    /// 变更路径 #4：`notifyclientchannelgroupchanged` 仅在目标频道等于当前频道时更新频道组。
+    /// Change path #4: `notifyclientchannelgroupchanged` updates the channel group only when the target channel is the current channel.
     pub(crate) fn set_client_channel_group(
         &mut self,
         id: i32,
@@ -194,14 +194,14 @@ impl ViewStore {
         self.bump();
     }
 
-    /// 变更路径 #5：`notifyclientleftview` 从名册移除客户端并返回离开前记录。
+    /// Change path #5: `notifyclientleftview` removes a client from the roster and returns the record before removal.
     pub(crate) fn leave_client(&mut self, id: i32) -> Option<ClientInfo> {
         let removed = self.clients.remove(&id)?;
         self.bump();
         Some(removed)
     }
 
-    /// 变更路径 #6：`notifychannelunsubscribed` 移除该频道下除本端外的所有客户端。
+    /// Change path #6: `notifychannelunsubscribed` removes every client in that channel except this client.
     pub(crate) fn drop_channel(&mut self, channel_id: u64) -> bool {
         let self_id = self.self_clid;
         let ids: Vec<i32> = self
@@ -221,7 +221,7 @@ impl ViewStore {
         true
     }
 
-    // ---- 视图只读查询 -----------------------------------------------------------
+    // ---- Read-only view queries ---------------------------------------------------
 
     pub(crate) fn channels(&self) -> Vec<ChannelInfo> {
         ordered_channels_from_index(&self.channels, &self.children)
@@ -288,7 +288,7 @@ impl ViewStore {
             .flatten()
     }
 
-    // ---- 服务器组与频道组缓存（对齐 JS `serverGroups` / `channelGroups` / `groupsLoaded`） ----
+    // ---- Server and channel group caches (aligned with JS `serverGroups` / `channelGroups` / `groupsLoaded`) ----
 
     fn accepting(&self) -> bool {
         matches!(self.status, ViewStatus::Loading | ViewStatus::Live)
@@ -320,7 +320,7 @@ impl ViewStore {
             .cloned()
     }
 
-    /// 整表替换服务器组缓存；跳过 `id == 0`，同 id 保留首次位置并覆写为最后一条。
+    /// Replace the whole server group cache; skip `id == 0`, keep the first position of an id, and overwrite it with the last row.
     pub(crate) fn set_server_groups(&mut self, groups: Vec<ServerGroup>) {
         if !self.accepting() {
             return;
@@ -351,7 +351,7 @@ impl ViewStore {
         }
     }
 
-    /// 整表替换频道组缓存；规则与 [`Self::set_server_groups`] 一致。
+    /// Replace the whole channel group cache; same rules as [`Self::set_server_groups`].
     pub(crate) fn set_channel_groups(&mut self, groups: Vec<ChannelGroup>) {
         if !self.accepting() {
             return;
@@ -427,7 +427,7 @@ impl ViewStore {
         previous
     }
 
-    // ---- 频道树维护（对齐 JS `ChannelTree`） -------------------------------------
+    // ---- Channel tree maintenance (aligned with JS `ChannelTree`) ------------------
 
     fn build_channel_tree(&mut self, rows: Vec<ChannelInfo>) {
         self.channels.clear();
@@ -719,9 +719,9 @@ impl ViewStore {
     }
 }
 
-// ---- 频道行、差量解析与群组行解析 --------------------------------------------
+// ---- Channel rows, diff parsing, and group row parsing -------------------------
 
-/// 解析单条 `channellist` 行；`cid` 缺失或为 0 时返回 `None`。
+/// Parse one `channellist` row; returns `None` when `cid` is missing or 0.
 pub fn parse_channel(params: &HashMap<String, String>) -> Option<ChannelInfo> {
     let id = parse_u64(params.get("cid")?);
     if id == 0 {
@@ -730,7 +730,7 @@ pub fn parse_channel(params: &HashMap<String, String>) -> Option<ChannelInfo> {
     Some(parse_channel_info(id, params))
 }
 
-/// 解析单条 `channelinfo` 行（`channelinfo` 省略 `cid`，由调用方传入）。
+/// Parse one `channelinfo` row (`channelinfo` omits `cid`, so the caller passes it in).
 pub fn parse_channel_info(id: u64, params: &HashMap<String, String>) -> ChannelInfo {
     let base = ChannelInfo {
         id,
@@ -774,7 +774,7 @@ pub(crate) fn build_created_channel(id: u64, changes: &ChannelChanges) -> Channe
     apply_channel_changes(&base, changes)
 }
 
-/// 仅解析行中实际出现的频道属性键为 [`ChannelChanges`]；支持清空的字段在置空/置 0/负值时产出 [`Patch::Clear`]。
+/// Parse only the channel attribute keys present in the row into [`ChannelChanges`]; clearable fields produce [`Patch::Clear`] for empty / 0 / negative values.
 pub fn parse_channel_changes(params: &HashMap<String, String>) -> ChannelChanges {
     let mut c = ChannelChanges::default();
 
@@ -898,7 +898,7 @@ pub fn parse_channel_changes(params: &HashMap<String, String>) -> ChannelChanges
     c
 }
 
-/// 不可变地将 [`ChannelChanges`] 合并到 [`ChannelInfo`]，返回新记录。
+/// Merge [`ChannelChanges`] into [`ChannelInfo`] without mutation and return a new record.
 pub fn apply_channel_changes(entry: &ChannelInfo, changes: &ChannelChanges) -> ChannelInfo {
     let mut next = entry.clone();
 
@@ -967,7 +967,7 @@ pub fn apply_channel_changes(entry: &ChannelInfo, changes: &ChannelChanges) -> C
     next
 }
 
-/// 解析 `servergrouplist` / `notifyservergrouplist` 单行；`sgid` 缺失或为 0 时返回 `None`。
+/// Parse one `servergrouplist` / `notifyservergrouplist` row; returns `None` when `sgid` is missing or 0.
 pub fn parse_server_group(params: &HashMap<String, String>) -> Option<ServerGroup> {
     let id = parse_u64(params.get("sgid")?);
     if id == 0 {
@@ -980,13 +980,8 @@ pub fn parse_server_group(params: &HashMap<String, String>) -> Option<ServerGrou
             .get("type")
             .map(|v| parse_i32_num(v))
             .unwrap_or_default(),
-        icon_id: params
-            .get("iconid")
-            .and_then(|v| parse_nonzero_icon_id(v)),
-        save_db: params
-            .get("savedb")
-            .map(|v| parse_flag(v))
-            .unwrap_or(false),
+        icon_id: params.get("iconid").and_then(|v| parse_nonzero_icon_id(v)),
+        save_db: params.get("savedb").map(|v| parse_flag(v)).unwrap_or(false),
         sort_id: params
             .get("sortid")
             .map(|v| parse_i32_num(v))
@@ -1010,7 +1005,7 @@ pub fn parse_server_group(params: &HashMap<String, String>) -> Option<ServerGrou
     })
 }
 
-/// 解析 `channelgrouplist` / `notifychannelgrouplist` 单行；`cgid` 缺失或为 0 时返回 `None`。
+/// Parse one `channelgrouplist` / `notifychannelgrouplist` row; returns `None` when `cgid` is missing or 0.
 pub fn parse_channel_group(params: &HashMap<String, String>) -> Option<ChannelGroup> {
     let id = parse_u64(params.get("cgid")?);
     if id == 0 {
@@ -1023,13 +1018,8 @@ pub fn parse_channel_group(params: &HashMap<String, String>) -> Option<ChannelGr
             .get("type")
             .map(|v| parse_i32_num(v))
             .unwrap_or_default(),
-        icon_id: params
-            .get("iconid")
-            .and_then(|v| parse_nonzero_icon_id(v)),
-        save_db: params
-            .get("savedb")
-            .map(|v| parse_flag(v))
-            .unwrap_or(false),
+        icon_id: params.get("iconid").and_then(|v| parse_nonzero_icon_id(v)),
+        save_db: params.get("savedb").map(|v| parse_flag(v)).unwrap_or(false),
         sort_id: params
             .get("sortid")
             .map(|v| parse_i32_num(v))
@@ -1053,7 +1043,7 @@ pub fn parse_channel_group(params: &HashMap<String, String>) -> Option<ChannelGr
     })
 }
 
-/// 将 4 类频道生命周期通知应用到处于 `Live` 状态的 `ViewStore`。
+/// Apply the 4 channel lifecycle notifications to a `ViewStore` in `Live` state.
 #[cfg(test)]
 pub(crate) fn apply_channel_notification(
     name: &str,
@@ -1110,9 +1100,9 @@ pub(crate) fn apply_channel_notification(
     }
 }
 
-// ---- 客户端行、差量解析与合并（对齐 JS `parseClient` / `parseClientChanges` / `applyClientChanges`） ----
+// ---- Client rows, diff parsing, and merging (aligned with JS `parseClient` / `parseClientChanges` / `applyClientChanges`) ----
 
-/// 从 `clientlist` 行或 `notifycliententerview` 行解析完整 [`ClientInfo`]；`clid` 缺失或为 0 返回 `None`。
+/// Parse a full [`ClientInfo`] from a `clientlist` or `notifycliententerview` row; returns `None` when `clid` is missing or 0.
 pub fn parse_client(params: &HashMap<String, String>) -> Option<ClientInfo> {
     let id = parse_client_id(params)?;
     let base = ClientInfo {
@@ -1123,7 +1113,7 @@ pub fn parse_client(params: &HashMap<String, String>) -> Option<ClientInfo> {
     Some(apply_client_changes(&base, &changes))
 }
 
-/// 仅解析行中实际出现的客户端属性键为 [`ClientChanges`]；支持清空的字段在置空/置 0 时产出 [`Patch::Clear`]。
+/// Parse only the client attribute keys present in the row into [`ClientChanges`]; clearable fields produce [`Patch::Clear`] for empty / 0 values.
 pub fn parse_client_changes(params: &HashMap<String, String>) -> ClientChanges {
     let mut c = ClientChanges::default();
 
@@ -1278,7 +1268,7 @@ pub fn parse_client_changes(params: &HashMap<String, String>) -> ClientChanges {
     c
 }
 
-/// 不可变地将 [`ClientChanges`] 合并到 [`ClientInfo`]，返回新记录。
+/// Merge [`ClientChanges`] into [`ClientInfo`] without mutation and return a new record.
 pub fn apply_client_changes(entry: &ClientInfo, changes: &ClientChanges) -> ClientInfo {
     let mut next = entry.clone();
 
@@ -1363,9 +1353,9 @@ pub fn apply_client_changes(entry: &ClientInfo, changes: &ClientChanges) -> Clie
     next
 }
 
-// ---- 解析辅助函数 -------------------------------------------------------------
+// ---- Parsing helpers -----------------------------------------------------------
 
-/// 频道与服务器图标解析：保留明确的 `0` 为 `Some(0)`，兼容有符号 32 位与 64 位符号扩展形式。
+/// Channel and server icon parsing: an explicit `0` stays `Some(0)`; signed 32-bit and sign-extended 64-bit forms are accepted.
 pub(crate) fn parse_icon_id(value: &str) -> Option<u32> {
     let value = value.trim().parse::<i128>().ok()?;
     const SIGN_EXTENDED_MIN: i128 = (u64::MAX as i128) - (1 << 31) + 1;
@@ -1380,7 +1370,7 @@ pub(crate) fn parse_icon_id(value: &str) -> Option<u32> {
     Some(value as i64 as u32)
 }
 
-/// 客户端、频道与群组图标解析：0 与非法值视作无图标（`None`），对齐 JS `parseIconID`。
+/// Client, channel, and group icon parsing: 0 and invalid values mean no icon (`None`), aligned with JS `parseIconID`.
 fn parse_nonzero_icon_id(value: &str) -> Option<u32> {
     parse_icon_id(value).filter(|&id| id != 0)
 }
@@ -1466,10 +1456,7 @@ fn parse_server_groups(value: &str) -> Vec<u64> {
     value
         .split(',')
         .filter_map(|token| {
-            if token.is_empty()
-                || token.len() > 20
-                || !token.bytes().all(|b| b.is_ascii_digit())
-            {
+            if token.is_empty() || token.len() > 20 || !token.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             token.parse::<u64>().ok()
@@ -1477,7 +1464,7 @@ fn parse_server_groups(value: &str) -> Vec<u64> {
         .collect()
 }
 
-/// 解析多单位 Unix 时间戳（秒 / 毫秒 / 微秒 / 纳秒）为 epoch 毫秒，对齐 JS `date()`。
+/// Parse a multi-unit Unix timestamp (seconds / milliseconds / microseconds / nanoseconds) into epoch milliseconds, aligned with JS `date()`.
 pub(crate) fn parse_timestamp_ms(raw: &str) -> Option<i64> {
     const MAX_UNIX_SECONDS: i128 = 100_000_000_000;
     const MAX_UNIX_MILLIS: i128 = 100_000_000_000_000;
@@ -1545,7 +1532,6 @@ fn ordered_channels_from_index(
     }
     ordered
 }
-
 
 #[cfg(test)]
 mod tests;

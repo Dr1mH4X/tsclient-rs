@@ -64,7 +64,7 @@ pub(crate) fn build_move_clients_command(
     build_command_rows("clientmove", &common, &rows)
 }
 
-/// 批量移动多个客户端到指定频道（`clientmove`）；空列表直接返回 `Ok(())` 不发包，明文密码自动哈希。
+/// Move several clients to a channel (`clientmove`); an empty list returns `Ok(())` without sending, and plaintext passwords are hashed automatically.
 pub async fn move_clients(
     client: &Client,
     client_ids: &[i32],
@@ -131,7 +131,7 @@ pub(crate) fn build_list_clients_command(options: ClientListOptions) -> String {
     parts.join(" ")
 }
 
-/// 列出当前在线客户端，按 [`ClientListOptions`] 控制服务端附加字段，共用 `view::parse_client` 解析。
+/// List online clients, with extra server fields controlled by [`ClientListOptions`], parsed by the shared `view::parse_client`.
 pub async fn list_clients(
     client: &Client,
     options: ClientListOptions,
@@ -161,7 +161,7 @@ pub(crate) fn build_find_clients_command(pattern: &str, options: ClientFindOptio
     cmd
 }
 
-/// 按昵称子串模糊查询在线客户端（`clientfind`）；无匹配（512 / 1281）返回空列表。
+/// Fuzzy-search online clients by nickname substring (`clientfind`); no match (512 / 1281) returns an empty list.
 pub async fn find_clients(
     client: &Client,
     pattern: &str,
@@ -192,7 +192,7 @@ pub async fn find_clients(
         .collect())
 }
 
-/// 按 `clid` 跨频道点查在线客户端的 UID、昵称与 myTeamSpeak ID（`clientgetuidfromclid`）。
+/// Look up UID, nickname, and myTeamSpeak ID of an online client by `clid` (`clientgetuidfromclid`).
 pub async fn get_client_uid_info_by_id(client: &Client, clid: i32) -> Result<ClientUidInfo, Error> {
     let clid_str = clid.to_string();
     let cmd = build_command_ordered("clientgetuidfromclid", &[("clid", clid_str.as_str())]);
@@ -213,7 +213,7 @@ pub async fn get_client_uid_info_by_id(client: &Client, clid: i32) -> Result<Cli
     })
 }
 
-/// 按 `clid` 点查在线客户端的 UID（`clientgetuidfromclid`）。
+/// Look up the UID of an online client by `clid` (`clientgetuidfromclid`).
 pub async fn get_client_uid_by_id(client: &Client, clid: i32) -> Result<String, Error> {
     get_client_uid_info_by_id(client, clid)
         .await
@@ -230,7 +230,7 @@ pub(crate) fn parse_client_dbid_row(
         .ok_or_else(|| Error::Teamspeak(format!("no data returned for clientgetdbidfromuid {uid}")))
 }
 
-/// 按 `uid` 点查持久化数据库 id（`clientgetdbidfromuid`）。
+/// Look up a persistent database id by `uid` (`clientgetdbidfromuid`).
 pub async fn get_client_dbid_by_uid(client: &Client, uid: &str) -> Result<u64, Error> {
     let cmd = build_command_ordered("clientgetdbidfromuid", &[("cluid", uid)]);
     let data = client
@@ -254,7 +254,7 @@ pub(crate) fn parse_client_database_name(
     })
 }
 
-/// 按 `cldbid` 点查数据库记录中的昵称与 UID（`clientgetnamefromdbid`）。
+/// Look up nickname and UID in a database record by `cldbid` (`clientgetnamefromdbid`).
 pub async fn get_client_name_by_dbid(
     client: &Client,
     client_db_id: u64,
@@ -267,7 +267,7 @@ pub async fn get_client_name_by_dbid(
     parse_client_database_name(&data, "clientgetnamefromdbid")
 }
 
-/// 按 `uid` 点查数据库记录中的数据库 id 与昵称（`clientgetnamefromuid`）。
+/// Look up database id and nickname by `uid` (`clientgetnamefromuid`).
 pub async fn get_client_name_by_uid(
     client: &Client,
     uid: &str,
@@ -279,7 +279,7 @@ pub async fn get_client_name_by_uid(
     parse_client_database_name(&data, "clientgetnamefromuid")
 }
 
-/// 按 `uid` 跨频道查询该身份当前所有在线会话的 `clid` 与昵称（`clientgetids`）。
+/// Look up every online session (`clid` and nickname) for a UID across channels (`clientgetids`).
 pub async fn get_client_ids(client: &Client, uid: &str) -> Result<Vec<ClientMatch>, Error> {
     let cmd = build_command_ordered("clientgetids", &[("cluid", uid)]);
     let data = match client
@@ -303,11 +303,7 @@ pub async fn get_client_ids(client: &Client, uid: &str) -> Result<Vec<ClientMatc
         .collect())
 }
 
-pub(crate) fn build_client_kick_command(
-    clid: i32,
-    reason: KickReason,
-    reasonmsg: &str,
-) -> String {
+pub(crate) fn build_client_kick_command(clid: i32, reason: KickReason, reasonmsg: &str) -> String {
     let clid_str = clid.to_string();
     let reasonid_str = (reason as i32).to_string();
     let mut params = vec![
@@ -359,7 +355,7 @@ pub(crate) fn build_kick_clients_command(
     build_command_rows("clientkick", &common, &rows)
 }
 
-/// 批量踢出多个客户端（`clientkick`）；空列表直接返回 `Ok(())` 不发包。
+/// Kick several clients (`clientkick`); an empty list returns `Ok(())` without sending.
 pub async fn kick_clients(
     client: &Client,
     client_ids: &[i32],
@@ -383,7 +379,7 @@ pub(crate) fn build_mute_clients_command(cmd: &str, client_ids: &[i32]) -> Optio
     build_command_rows(cmd, &[], &rows)
 }
 
-/// 本地屏蔽一个或多个客户端的语音（`clientmute`）；空列表直接返回 `Ok(())` 不发包。
+/// Locally mute voice from one or more clients (`clientmute`); an empty list returns `Ok(())` without sending.
 pub async fn mute_clients(client: &Client, client_ids: &[i32]) -> Result<(), Error> {
     let Some(cmd) = build_mute_clients_command("clientmute", client_ids) else {
         return Ok(());
@@ -391,7 +387,7 @@ pub async fn mute_clients(client: &Client, client_ids: &[i32]) -> Result<(), Err
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
-/// 取消本地屏蔽一个或多个客户端的语音（`clientunmute`）；空列表直接返回 `Ok(())` 不发包。
+/// Locally unmute one or more clients (`clientunmute`); an empty list returns `Ok(())` without sending.
 pub async fn unmute_clients(client: &Client, client_ids: &[i32]) -> Result<(), Error> {
     let Some(cmd) = build_mute_clients_command("clientunmute", client_ids) else {
         return Ok(());
@@ -455,7 +451,7 @@ pub(crate) fn build_update_client_command(props: &ClientUpdateProperties) -> Str
     build_command_owned("clientupdate", &params)
 }
 
-/// 类型化修改本端状态（`clientupdate`）；仅发送 `Some(...)` 字段，`Some("")` 表示清空。
+/// Typed update of local state (`clientupdate`); only `Some(...)` fields are sent, and `Some("")` clears.
 pub async fn update_client(
     client: &Client,
     properties: &ClientUpdateProperties,
@@ -472,7 +468,7 @@ pub async fn client_update(client: &Client, params: &[(&str, &str)]) -> Result<(
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
 
-/// 原始键值切片版 `clientupdate` 辅助封装，与 [`client_update`] 等价。
+/// Raw key/value slice variant of `clientupdate`, equivalent to [`client_update`].
 pub async fn update_client_raw(client: &Client, params: &[(&str, &str)]) -> Result<(), Error> {
     client_update(client, params).await
 }
@@ -491,7 +487,7 @@ pub(crate) fn build_edit_client_command(clid: i32, props: &ClientEditProperties)
     build_command_owned("clientedit", &params)
 }
 
-/// 修改其他客户端的可编辑属性（`clientedit`）。
+/// Edit editable properties of another client (`clientedit`).
 pub async fn edit_client(
     client: &Client,
     clid: i32,
@@ -536,14 +532,8 @@ fn read_packet_loss(row: &HashMap<String, String>, way: &str) -> PacketLoss {
     }
 }
 
-pub(crate) fn parse_client_connection_info(
-    row: &HashMap<String, String>,
-) -> ClientConnectionInfo {
-    let u64_field = |key: &str| {
-        row.get(key)
-            .map(|s| helpers::parse_u64_num(s))
-            .unwrap_or(0)
-    };
+pub(crate) fn parse_client_connection_info(row: &HashMap<String, String>) -> ClientConnectionInfo {
+    let u64_field = |key: &str| row.get(key).map(|s| helpers::parse_u64_num(s)).unwrap_or(0);
     let f64_field = |key: &str| row.get(key).map(|s| helpers::parse_f64(s)).unwrap_or(0.0);
     ClientConnectionInfo {
         id: helpers::parse_u16(row.get("clid").map(String::as_str).unwrap_or("")),
@@ -564,7 +554,7 @@ pub(crate) fn parse_client_connection_info(
     }
 }
 
-/// 查询指定客户端的连接统计信息（`getconnectioninfo clid=...` -> `notifyconnectioninfo`）。
+/// Query connection statistics for a client (`getconnectioninfo clid=...` -> `notifyconnectioninfo`).
 pub async fn get_client_connection_info(
     client: &Client,
     clid: i32,
@@ -574,9 +564,9 @@ pub async fn get_client_connection_info(
     let data = client
         .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
         .await?;
-    let row = data
-        .first()
-        .ok_or_else(|| Error::Teamspeak(format!("no data returned for getconnectioninfo {clid}")))?;
+    let row = data.first().ok_or_else(|| {
+        Error::Teamspeak(format!("no data returned for getconnectioninfo {clid}"))
+    })?;
     Ok(parse_client_connection_info(row))
 }
 
@@ -584,7 +574,7 @@ pub(crate) fn build_chat_composing_command(clid: i32) -> String {
     build_command_ordered("clientchatcomposing", &[("clid", &clid.to_string())])
 }
 
-/// 通知对端本端正在输入私聊消息（`clientchatcomposing`）。
+/// Tell a peer this client is typing a private message (`clientchatcomposing`).
 pub async fn send_chat_composing(client: &Client, clid: i32) -> Result<(), Error> {
     let cmd = build_chat_composing_command(clid);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
@@ -594,7 +584,7 @@ pub(crate) fn build_close_private_chat_command(clid: i32) -> String {
     build_command_ordered("clientchatclosed", &[("clid", &clid.to_string())])
 }
 
-/// 通知对端本端关闭了与其私聊窗口（`clientchatclosed`）。
+/// Tell a peer this client closed the private chat window (`clientchatclosed`).
 pub async fn close_private_chat(client: &Client, clid: i32) -> Result<(), Error> {
     let cmd = build_close_private_chat_command(clid);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
@@ -613,12 +603,8 @@ pub(crate) fn build_private_message_command(clid: i32, message: &str) -> String 
     )
 }
 
-/// 发送私聊文本消息（`sendtextmessage targetmode=1 target=<clid> msg=...`）。
-pub async fn send_private_message(
-    client: &Client,
-    clid: i32,
-    message: &str,
-) -> Result<(), Error> {
+/// Send a private text message (`sendtextmessage targetmode=1 target=<clid> msg=...`).
+pub async fn send_private_message(client: &Client, clid: i32, message: &str) -> Result<(), Error> {
     let cmd = build_private_message_command(clid, message);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
 }
@@ -631,7 +617,7 @@ pub(crate) fn build_channel_message_command(message: &str) -> String {
     )
 }
 
-/// 发送当前频道文本消息（`sendtextmessage targetmode=2 msg=...`，不携带 `target` 参数）。
+/// Send a channel text message (`sendtextmessage targetmode=2 msg=...`, no `target`).
 pub async fn send_channel_message(client: &Client, message: &str) -> Result<(), Error> {
     let cmd = build_channel_message_command(message);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
@@ -645,7 +631,7 @@ pub(crate) fn build_server_message_command(message: &str) -> String {
     )
 }
 
-/// 发送全服文本消息（`sendtextmessage targetmode=3 msg=...`，不携带 `target` 参数）。
+/// Send a server-wide text message (`sendtextmessage targetmode=3 msg=...`, no `target`).
 pub async fn send_server_message(client: &Client, message: &str) -> Result<(), Error> {
     let cmd = build_server_message_command(message);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
@@ -828,8 +814,14 @@ mod tests {
             "clientedit clid=9 client_description=VIP client_is_talker=0"
         );
 
-        assert_eq!(build_chat_composing_command(7), "clientchatcomposing clid=7");
-        assert_eq!(build_close_private_chat_command(7), "clientchatclosed clid=7");
+        assert_eq!(
+            build_chat_composing_command(7),
+            "clientchatcomposing clid=7"
+        );
+        assert_eq!(
+            build_close_private_chat_command(7),
+            "clientchatclosed clid=7"
+        );
         assert_eq!(
             build_private_message_command(7, "hi there"),
             "sendtextmessage targetmode=1 target=7 msg=hi\\sthere"

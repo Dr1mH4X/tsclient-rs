@@ -11,19 +11,17 @@ use tokio::sync::oneshot;
 use crate::Error;
 use crate::api::{
     ApiKey, ApiKeyCreated, ApiKeyListOptions, ApiKeyOptions, AvatarTransferOptions,
-    ClientDatabaseEditOptions, ClientDatabaseEntry, ClientDatabasePageOptions,
-    ClientDatabasePager, ClientPermissionOptions, ClientPermissionValue, Complaint,
-    ComplaintListOptions, CustomProperty, CustomPropertyMatch, DownloadFileOptions, LogPage,
-    LogViewOptions, MessageFlags, OfflineMessage, OwnPermission, PagingOptions, PermissionEntry,
+    ClientDatabaseEditOptions, ClientDatabaseEntry, ClientDatabasePageOptions, ClientDatabasePager,
+    ClientPermissionOptions, ClientPermissionValue, Complaint, ComplaintListOptions,
+    CustomProperty, CustomPropertyMatch, DownloadFileOptions, LogPage, LogViewOptions,
+    MessageFlags, OfflineMessage, OwnPermission, PagingOptions, PermissionEntry,
     PermissionIdMapping, PermissionInfo, PermissionKey, PermissionListOptions, PermissionLocation,
     PermissionOverviewEntry, PermissionValue, PrivilegeKey, PrivilegeKeyOptions,
     ServerGroupPermissionOptions, ServerGroupPermissionValue, ServerVersion, TempPassword,
     TempPasswordOptions, UploadFileOptions, WhoAmI,
 };
 #[cfg(feature = "s3")]
-use crate::api::{
-    DownloadS3FileOptions, S3AvatarOptions, UploadS3FileOptions,
-};
+use crate::api::{DownloadS3FileOptions, S3AvatarOptions, UploadS3FileOptions};
 use crate::commands;
 use crate::events::build_command_chain;
 use crate::throttle::CommandThrottle;
@@ -88,7 +86,9 @@ impl Client {
         cmd: &str,
         timeout_ms: u64,
     ) -> Result<Vec<HashMap<String, String>>, Error> {
-        self.handle.exec_command_with_response(cmd, timeout_ms).await
+        self.handle
+            .exec_command_with_response(cmd, timeout_ms)
+            .await
     }
 
     pub fn use_command_middleware(&self, mw: Vec<Box<dyn CommandMiddleware>>) -> &Self {
@@ -133,7 +133,7 @@ impl Client {
         crate::api::get_channel_info(self, channel_id).await
     }
 
-    /// 列出服务器上全部频道，按 [`ChannelListOptions`] 控制附加字段（默认全开）。
+    /// List every channel on the server, with extra fields controlled by [`ChannelListOptions`] (all on by default).
     pub async fn list_channels(
         &self,
         options: ChannelListOptions,
@@ -141,12 +141,12 @@ impl Client {
         crate::api::list_channels(self, options).await
     }
 
-    /// 列出服务器上全部服务器组（`servergrouplist`）。
+    /// List every server group (`servergrouplist`).
     pub async fn list_server_groups(&self) -> Result<Vec<ServerGroup>, Error> {
         crate::api::list_server_groups(self).await
     }
 
-    /// 列出服务器上全部频道组（`channelgrouplist`）。
+    /// List every channel group (`channelgrouplist`).
     pub async fn list_channel_groups(&self) -> Result<Vec<ChannelGroup>, Error> {
         crate::api::list_channel_groups(self).await
     }
@@ -156,12 +156,12 @@ impl Client {
         crate::api::get_channel_description(self, channel_id).await
     }
 
-    /// 主动查询 `serverinfo`，同步刷新本地非计数器缓存并返回完整 [`ServerInfo`]。
+    /// Query `serverinfo`, refresh the local non-counter cache, and return the full [`ServerInfo`].
     pub async fn get_server_info(&self) -> Result<ServerInfo, Error> {
         crate::api::get_server_info(self).await
     }
 
-    /// 主动查询 `servergetvariables`，刷新本地非计数器缓存并返回合并后的 [`ServerInfo`]。
+    /// Query `servergetvariables`, refresh the local non-counter cache, and return the merged [`ServerInfo`].
     pub async fn get_server_variables(&self) -> Result<ServerInfo, Error> {
         crate::api::get_server_variables(self).await
     }
@@ -293,7 +293,10 @@ impl Client {
         crate::api::edit_client(self, clid, properties).await
     }
 
-    pub async fn get_client_connection_info(&self, clid: i32) -> Result<ClientConnectionInfo, Error> {
+    pub async fn get_client_connection_info(
+        &self,
+        clid: i32,
+    ) -> Result<ClientConnectionInfo, Error> {
         crate::api::get_client_connection_info(self, clid).await
     }
 
@@ -592,8 +595,10 @@ impl Client {
         value: i32,
         options: ServerGroupPermissionOptions,
     ) -> Result<(), Error> {
-        crate::api::add_server_group_permission_by_type(self, group_type, permission, value, options)
-            .await
+        crate::api::add_server_group_permission_by_type(
+            self, group_type, permission, value, options,
+        )
+        .await
     }
 
     pub async fn add_server_group_permissions_by_type(
@@ -1383,7 +1388,7 @@ impl Client {
         crate::api::download_file_to_writer(self, channel_id, path, dest, options).await
     }
 
-    /// 上传自定义图标至频道 0，返回无符号 CRC-32 图标 ID（主机默认取自当前连接）。
+    /// Upload a custom icon to channel 0 and return the unsigned CRC-32 icon ID (host defaults to the current connection).
     pub async fn upload_icon(
         &self,
         data: &[u8],
@@ -1392,7 +1397,7 @@ impl Client {
         crate::api::upload_icon(self, data, options).await
     }
 
-    /// 下载服务器文件区中的自定义图标；无该图标时返回 `Ok(None)`（主机默认取自当前连接）。
+    /// Download a custom icon from the server file area; returns `Ok(None)` when absent (host defaults to the current connection).
     pub async fn download_icon(
         &self,
         icon_id: u32,
@@ -1441,7 +1446,7 @@ impl Client {
         crate::api::set_client_icon(self, client_db_id, icon_id).await
     }
 
-    /// 下载服务器文件区中的客户端头像；无头像时返回 `Ok(None)`（主机默认取自当前连接）。
+    /// Download a client avatar from the server file area; returns `Ok(None)` when absent (host defaults to the current connection).
     pub async fn download_avatar(
         &self,
         uid: &str,
@@ -1450,7 +1455,7 @@ impl Client {
         crate::api::download_avatar(self, uid, options).await
     }
 
-    /// 上传并设置本端头像，返回上传字节的小写十六进制 MD5（主机与 UID 默认取自当前连接）。
+    /// Upload and set the local avatar; returns the lowercase hex MD5 (host and UID default to the current connection).
     pub async fn upload_avatar(
         &self,
         data: &[u8],
@@ -1459,7 +1464,7 @@ impl Client {
         crate::api::upload_avatar(self, data, options).await
     }
 
-    /// 删除本端头像；服务器上本来没有头像时返回 `Ok(false)`。
+    /// Delete the local avatar; returns `Ok(false)` when the server has none.
     pub async fn remove_avatar(&self) -> Result<bool, Error> {
         crate::api::remove_avatar(self).await
     }
@@ -1615,11 +1620,7 @@ impl Client {
     }
 
     #[cfg(feature = "s3")]
-    pub async fn remove_s3_icon(
-        &self,
-        icon_id: u32,
-        options: &S3FileOptions,
-    ) -> Result<(), Error> {
+    pub async fn remove_s3_icon(&self, icon_id: u32, options: &S3FileOptions) -> Result<(), Error> {
         crate::api::remove_s3_icon(self, icon_id, options).await
     }
 }

@@ -1,12 +1,14 @@
-# TS6 屏幕共享（`stream` feature）
+# TS6 screen sharing (`stream` feature)
 
-`tsclient_rs::stream` 是 TeamSpeak 6 屏幕共享的控制面封装：负责 `setupstream`、观看申请、SDP/ICE 信令透传与生命周期清理。模块不包含 WebRTC、编解码器或任何媒体实现，`offer` / `answer` / `candidate` 仍需交给调用方的 WebRTC 端点。
+[Back to README](../README.md)
 
-完整可运行代码见 [`examples/stream_publish.rs`](../examples/stream_publish.rs) 与 [`examples/stream_watch.rs`](../examples/stream_watch.rs)。
+`tsclient_rs::stream` is the control-plane wrapper for TeamSpeak 6 screen sharing: it handles `setupstream`, watch requests, SDP/ICE signaling pass-through, and lifecycle cleanup. The module contains no WebRTC, codec, or media code; `offer` / `answer` / `candidate` still go to the caller's WebRTC endpoint.
 
-## 启用与前提
+Runnable code: [`examples/stream_publish.rs`](../examples/stream_publish.rs) and [`examples/stream_watch.rs`](../examples/stream_watch.rs).
 
-`stream` 是可选 feature，默认关闭，只在该 feature 下拉入 `serde` / `serde_json`：
+## Enable and prerequisites
+
+`stream` is optional and off by default. Only this feature pulls in `serde` / `serde_json`:
 
 ```toml
 [dependencies.tsclient-rs]
@@ -14,60 +16,60 @@ version = "<latest>"
 features = ["stream"]
 ```
 
-服务端必须在 `virtualserver_capability_extensions` 中声明 `STREAM_P2P`（常量 `tsclient_rs::STREAM_P2P_EXTENSION`）。`Streams::supported()` 以缓存的 `ServerInfo` 为准：`ServerInfo` 尚未就绪或缺少该扩展时返回 `false`，此时 `publish` / `watch` 返回 `StreamError::Unsupported`。断线后缓存可能仍在，但命令发送会以 `NotConnected` 失败。
+The server must declare `STREAM_P2P` in `virtualserver_capability_extensions` (constant `tsclient_rs::STREAM_P2P_EXTENSION`). `Streams::supported()` reads the cached `ServerInfo`: it returns `false` while `ServerInfo` is not ready or the extension is missing, and `publish` / `watch` then return `StreamError::Unsupported`. The cache can survive a disconnect, but command sends still fail with `NotConnected`.
 
-核心层无需 feature 即可读取直播状态：
+The core layer reads live-stream state without any feature:
 
-- `ClientInfo::is_streaming: Option<bool>` 在 `clientlist`（`list_clients`）、`notifycliententerview` 与 `notifyclientupdated` 中解析 `client_is_streaming`。`None` 表示服务端未上报，`Some(false)` 才是明确的“未在直播”。
-- `ServerInfo::supports_stream_p2p()` 检查能力扩展；`ServerInfo::capability_extensions()` 返回去重后的扩展列表。
+- `ClientInfo::is_streaming: Option<bool>` parses `client_is_streaming` in `clientlist` (`list_clients`), `notifycliententerview`, and `notifyclientupdated`. `None` means the server did not report it; only `Some(false)` means it is not streaming.
+- `ServerInfo::supports_stream_p2p()` checks the capability extension; `ServerInfo::capability_extensions()` returns the de-duplicated extension list.
 
-## Rust 可运行示例
+## Runnable Rust examples
 
-库本身不包含 WebRTC。仓库里的两个示例用 [`webrtc`](https://crates.io/crates/webrtc) crate 处理媒体，通过 `stream-example` feature 启用；该 feature 只服务于示例，启用它才会拉入 `webrtc` / `rtc`。仅启用 `stream` 时库仍然只有 `serde` / `serde_json`：
+The library contains no WebRTC. The two examples use the [`webrtc`](https://crates.io/crates/webrtc) crate for media behind the `stream-example` feature, which exists only for the examples and is the only thing that pulls in `webrtc` / `rtc`. With only `stream` enabled the library still depends on nothing beyond `serde` / `serde_json`:
 
-- [`examples/stream_watch.rs`](../examples/stream_watch.rs)：观看第一条流，或 `STREAM_ID` 指定的流；打印收到的轨道与 RTP 包计数，不渲染画面。
-- [`examples/stream_publish.rs`](../examples/stream_publish.rs)：把 VP8 IVF 文件循环发布为屏幕共享；处理观看申请、SDP answer、ICE 与断流。
+- [`examples/stream_watch.rs`](../examples/stream_watch.rs): watch the first stream or the one named by `STREAM_ID`; prints received tracks and RTP packet counts, no rendering.
+- [`examples/stream_publish.rs`](../examples/stream_publish.rs): loop a VP8 IVF file as a screen share; handles watch requests, SDP answers, ICE, and stream end.
 
 ```sh
-# 终端 1：从 macOS 屏幕采集 VP8 IVF（Linux/Windows 换成对应采集器）
+# Terminal 1: capture VP8 IVF from the macOS screen (use the platform capture tool on Linux/Windows)
 ffmpeg -f avfoundation -framerate 30 -i "1:none" -t 30 \
   -c:v libvpx -b:v 5M -f ivf /tmp/screen.ivf
 
-# 终端 2：发布
+# Terminal 2: publish
 STREAM_IVF=/tmp/screen.ivf TEAMSPEAK_ADDR=127.0.0.1:9987 \
   cargo run --example stream_publish --features stream-example
 
-# 终端 3：观看
+# Terminal 3: watch
 TEAMSPEAK_ADDR=127.0.0.1:9987 \
   cargo run --example stream_watch --features stream-example
 ```
 
-发布示例会先加载整个 IVF 文件再循环播放，适合一段可重复的录屏。需要长时间直播时，把文件读取换成持续的采集 / 编码输出即可；控制面与 WebRTC 协商部分不用改。
+The publish example loads the whole IVF file and loops it, which suits a repeatable recording. For long live sessions, replace the file reader with a continuous capture / encode output; the control plane and WebRTC negotiation do not change.
 
-Flutter 端可以用 `flutter_webrtc` 直接照搬同一套流程：控制面调用与 Rust 示例一致，媒体实现可参考 [FlSpeak](https://github.com/Dr1mH4X/FlSpeak) 的 `lib/core/stream_publisher.dart` 与 `lib/core/stream_viewer.dart`。
+A Flutter client can follow the same flow: the control-plane calls match the Rust example, and [FlSpeak](https://github.com/Dr1mH4X/FlSpeak) provides media references in `lib/core/stream_publisher.dart` and `lib/core/stream_viewer.dart`.
 
-### 媒体层约束
+### Media-layer constraints
 
-发布端：
+Publisher:
 
-- 先创建 WebRTC offer，再调用 `JoinRequest::accept(offer, message)`；`accept` 会把 offer 转发给观众。
-- 视频轨必须第一个加入（MID 0），音频段第二个（MID 1）。没有音轨时也要加一个 send-only 的 `m=audio`；TeamSpeak 6 客户端不会应答缺少音频段的 offer。用 webrtc-rs 的 `add_transceiver_from_kind(Audio, Sendonly)` 时必须提供 `send_encodings`，否则返回 `ErrInvalidDirection`。
-- 只注册 VP8 + Opus 通常足以把 offer 控制在几 KB，远低于 9 150 字节上限。需要 H.264 时同时注册 H.264 并调整编码优先级。
-- 本地 ICE candidate 缓存在 `accept` 之前，拿到 `ViewerPeer` 后再 trickle；观众 answer 到达前不要发送。
-- 处理 `PeerEvent::Answer`（`set_remote_description`）、`Candidate`（`add_ice_candidate`）与 `Closed`（关闭 peer）。每个观众一个独立 peer connection。
+- Create the WebRTC offer first, then call `JoinRequest::accept(offer, message)`; `accept` forwards the offer to the viewer.
+- The video track must be added first (MID 0), the audio section second (MID 1). With no audio track, still add a send-only `m=audio`; TeamSpeak 6 clients do not answer an offer without an audio section. With webrtc-rs, `add_transceiver_from_kind(Audio, Sendonly)` requires `send_encodings`, otherwise it returns `ErrInvalidDirection`.
+- Registering VP8 + Opus usually keeps the offer within a few KB, well under the 9,150-byte limit. Register H.264 as well and adjust codec priority when it is needed.
+- Buffer local ICE candidates before `accept`; trickle them once `ViewerPeer` exists. Do not send before the viewer's answer arrives.
+- Handle `PeerEvent::Answer` (`set_remote_description`), `Candidate` (`add_ice_candidate`), and `Closed` (close the peer). One peer connection per viewer.
 
-观看端：
+Viewer:
 
-- 先加 recvonly 视频 transceiver，再把发布者 offer 交给 `set_remote_description`；offer 自带的音频段会创建对应 transceiver。
-- 设置 remote description 后先应用已缓存的远端 candidate，再 `create_answer`、`set_local_description`，最后调用 `StreamView::answer`。
-- 本地 candidate 在 answer 发出后再 trickle；远端 candidate 在 remote description 就绪前先缓存。
-- 重协商通过 `PeerEvent::Offer` 到达，回答仍用 `StreamView::answer`。
+- Add a recvonly video transceiver first, then hand the publisher offer to `set_remote_description`; the audio section in the offer creates the matching transceiver.
+- After setting the remote description, apply buffered remote candidates, then `create_answer`, `set_local_description`, and finally `StreamView::answer`.
+- Trickle local candidates after the answer is sent; buffer remote candidates until the remote description is set.
+- Renegotiation arrives as `PeerEvent::Offer`; answer it through `StreamView::answer`.
 
-两端都使用 Teamspeak 的 STUN 对（`stun:turn.teamspeak.com:3478`、`stun:turn2.teamspeak.com:3478`）。SDP 只有在转义后超过 9 150 字节时才需要裁剪；优先保留 VP8/H264 与 Opus，并保留 `m=audio` 与 MID 顺序。
+Both sides use the TeamSpeak STUN pair (`stun:turn.teamspeak.com:3478`, `stun:turn2.teamspeak.com:3478`). SDP only needs trimming when the escaped form exceeds 9,150 bytes; keep VP8/H264 and Opus first, and keep `m=audio` and the MID order.
 
-这些约束来自与 TeamSpeak 6 客户端的互操作实践，可参考 [FlSpeak](https://github.com/Dr1mH4X/FlSpeak) 的 `lib/core/stream_publisher.dart` / `lib/core/stream_viewer.dart`，以及上游 [teamspeak-js Streams 文档](https://github.com/honeybbq/teamspeak-js/blob/main/docs/streams.md)。
+These constraints come from interop testing against TeamSpeak 6 clients. References: [FlSpeak](https://github.com/Dr1mH4X/FlSpeak) `lib/core/stream_publisher.dart` / `lib/core/stream_viewer.dart`, and the upstream [teamspeak-js Streams documentation](https://github.com/honeybbq/teamspeak-js/blob/main/docs/streams.md).
 
-## 发布流
+## Publishing a stream
 
 ```rust
 use tsclient_rs::stream::{
@@ -75,7 +77,7 @@ use tsclient_rs::stream::{
 };
 
 let streams = Streams::new(&client, StreamsOptions::default());
-// offer_sdp 由调用方的 WebRTC 端点生成。
+// offer_sdp is produced by the caller's WebRTC endpoint.
 let published = streams.publish(PublishOptions::new("Desktop")).await?;
 let mut requests = published.subscribe();
 
@@ -84,7 +86,7 @@ while let Some(PublishedStreamEvent::Request(request)) = requests.recv().await {
     let mut signals = peer.subscribe();
     while let Some(event) = signals.recv().await {
         if let PeerEvent::Candidate(candidate) = event {
-            // 交给 WebRTC 端点
+            // hand off to the WebRTC endpoint
         }
     }
 }
@@ -92,43 +94,43 @@ while let Some(PublishedStreamEvent::Request(request)) = requests.recv().await {
 published.stop(0).await?;
 ```
 
-`Streams::new` 注册客户端事件回调。若挂载时客户端已连接且视图已进入 `ViewStatus::Live`，会立即扫描 `is_streaming == Some(true)` 的成员并发送 `requeststreaminfo`。
+`Streams::new` registers client event callbacks. If the client is already connected and the view is `ViewStatus::Live` at mount time, it immediately scans for members with `is_streaming == Some(true)` and sends `requeststreaminfo`.
 
-`PublishOptions` 的默认值：
+`PublishOptions` defaults:
 
-| 字段 | 默认值 | 约束 |
+| Field | Default | Constraint |
 |------|--------|------|
-| `name` | 空字符串 | — |
-| `source` | `StreamSource::Screen` | `Unknown` 在发送前返回 `InvalidOption` |
-| `audio` | `false` | 映射为 `audio=0/1` |
-| `bitrate` | `1_500_000` | 不得超过 `i32::MAX` |
-| `accessibility` | `StreamAccessibility::Public` | `Unknown` 在发送前返回 `InvalidOption` |
-| `viewer_limit` | `0` | `0` 表示不限 |
-| `timeout_ms` | `10_000` | 覆盖默认等待时长 |
-| `abort` | `None` | 中止后返回 `StreamError::Aborted` |
+| `name` | empty string | none |
+| `source` | `StreamSource::Screen` | `Unknown` returns `InvalidOption` before sending |
+| `audio` | `false` | maps to `audio=0/1` |
+| `bitrate` | `1_500_000` | must not exceed `i32::MAX` |
+| `accessibility` | `StreamAccessibility::Public` | `Unknown` returns `InvalidOption` before sending |
+| `viewer_limit` | `0` | `0` means unlimited |
+| `timeout_ms` | `10_000` | overrides the default wait |
+| `abort` | `None` | abort returns `StreamError::Aborted` |
 
-传输模式固定为 `mode=1`（P2P）。`publish` 等待 `setupstream` 与带匹配 `return_code` 的 `notifystreamstarted`；超时返回 `StreamError::Client`，断线返回 `NotConnected`，已 `dispose` 返回 `Disposed`。
+The transport mode is fixed to `mode=1` (P2P). `publish` waits for `setupstream` and for `notifystreamstarted` with a matching `return_code`; a timeout returns `StreamError::Client`, a disconnect returns `NotConnected`, and an already disposed `Streams` returns `Disposed`.
 
-### 处理观看申请
+### Handling watch requests
 
-`PublishedStreamEvent::Request(JoinRequest)` 携带 `viewer()`（`ViewerIdentity { client_id, uid, nickname }`）、`message()` 与 `state()`。
+`PublishedStreamEvent::Request(JoinRequest)` carries `viewer()` (`ViewerIdentity { client_id, uid, nickname }`), `message()`, and `state()`.
 
-- `accept(offer, message)`：`offer` 必须非空，发送 `respondjoinstreamrequest decision=1`，返回对应的 `ViewerPeer`。发送失败时请求状态变为 `Failed`，同时该 peer 以 `PeerCloseCause::Closed` 结束。
-- `deny(reason)`：发送 `decision=0`，协议要求 `offer` 为空串。启用 `remember_denied` 后按观众 UID 记录拒绝（上限 1024），同一 UID 后续申请不再派发 `Request`。
-- 同一 `viewer_clid` 重新申请时，旧的 `ViewerPeer` 先收到 `PeerEvent::Closed { cause: PeerCloseCause::Left }`，随后新申请照常派发。旧句柄的 `closed()` 变为 `true`，后续发送返回错误。
-- `deny` 与 `accept` 只能调用一次；状态已不是 `Pending` 时返回 `StreamError::Client`。
+- `accept(offer, message)`: `offer` must be non-empty. Sends `respondjoinstreamrequest decision=1` and returns the matching `ViewerPeer`. If the send fails, the request state becomes `Failed` and the peer ends with `PeerCloseCause::Closed`.
+- `deny(reason)`: sends `decision=0`; the protocol requires an empty `offer`. With `remember_denied` enabled, denials are remembered per viewer UID (up to 1024) and later requests from the same UID are not dispatched.
+- When the same `viewer_clid` requests again, the old `ViewerPeer` first receives `PeerEvent::Closed { cause: PeerCloseCause::Left }`, then the new request is dispatched normally. The old handle's `closed()` returns `true` and later sends fail.
+- `deny` and `accept` are single-use; once the state is no longer `Pending`, they return `StreamError::Client`.
 
-`ViewerPeer` 是发布者侧对单个观众的信令句柄：
+`ViewerPeer` is the publisher-side signaling handle for one viewer:
 
-- `send_offer(sdp)`：重协商，缺少 `m=audio` 时发出 `StreamWarningCode::OfferWithoutAudio` 警告但仍发送。
-- `send_candidate(&IceCandidate)`、`send_signal(cmd, args)`：透传 ICE 或自定义 JSON。
-- `close()`：只关闭本地会话，不发送服务端命令。
-- `kick(reason)`：发送 `removeclientfromstream` 并完成本地关闭；服务端返回 `StreamNotFound`、`StreamNotParticipating`、`CommandNotFound` 时视为非致命错误静默忽略。
-- `subscribe()` 接收 `PeerEvent::{Offer, Answer, Candidate, Signal, Closed}`。
+- `send_offer(sdp)`: renegotiation. Emits a `StreamWarningCode::OfferWithoutAudio` warning when `m=audio` is missing, but still sends.
+- `send_candidate(&IceCandidate)`, `send_signal(cmd, args)`: pass through ICE or custom JSON.
+- `close()`: closes the local session only, no server command.
+- `kick(reason)`: sends `removeclientfromstream` and closes locally; `StreamNotFound`, `StreamNotParticipating`, and `CommandNotFound` from the server are non-fatal and ignored.
+- `subscribe()` receives `PeerEvent::{Offer, Answer, Candidate, Signal, Closed}`.
 
-`PublishedStream::stop(reason)` 发送 `stopstream`。即使服务端返回非 `5635` 错误或超时，也会清理本地发布流与全部观众会话，再把错误返回给调用方；已经结束时直接返回 `Ok(())`。
+`PublishedStream::stop(reason)` sends `stopstream`. Even when the server returns a non-`5635` error or times out, it cleans up the local stream and all viewer sessions before returning the error; an already ended stream returns `Ok(())`.
 
-## 观看流
+## Watching a stream
 
 ```rust
 use tsclient_rs::stream::{Streams, StreamsOptions, WatchOptions};
@@ -142,109 +144,109 @@ if let Some(info) = streams.list().first() {
 }
 ```
 
-- `list()` 返回按发现顺序排列的 `StreamInfo`，`get(id)` 按 ID 查询。
-- `refresh_client(client_id)` 主动发送 `requeststreaminfo`，用于目录里刚出现或信息过期的客户端。请求有在途去重与 2 秒冷却；自身、`clid == 0`、未连接或服务端不支持时静默忽略。结果通过 `StreamsEvent` 与 `list()` 更新，不返回 `Result`。
-- `watch(target, options)` 接受流 ID（`&str` / `&String`）或 `&StreamInfo`。未知 ID 返回 `StreamError::Ended`；`StreamTransport::Unknown(mode)` 返回 `TransportUnsupported`；同一流重复观看返回 `StreamError::Client`。
-- 默认等待发布者决定 60 秒，可用 `WatchOptions { message, timeout_ms, abort }` 覆盖。
-- 发布者拒绝时返回 `StreamError::JoinDenied { stream_id, server_message }`；接受但 `offer` 为空时返回 `Client` 错误并尽力发送离开命令。
-- 发布者决定前到达的信令按流缓存，最多 256 条；溢出时丢弃最旧一条并通过 `StreamsEvent::Error` 报告。
+- `list()` returns `StreamInfo` in discovery order; `get(id)` looks one up by ID.
+- `refresh_client(client_id)` sends `requeststreaminfo` for a client that just appeared or holds stale data. Requests are de-duplicated while in flight and cooled down for 2 seconds; self, `clid == 0`, disconnected, or unsupported servers are ignored silently. Results arrive through `StreamsEvent` and `list()`; the call does not return `Result`.
+- `watch(target, options)` accepts a stream ID (`&str` / `&String`) or `&StreamInfo`. Unknown IDs return `StreamError::Ended`; `StreamTransport::Unknown(mode)` returns `TransportUnsupported`; watching the same stream twice returns `StreamError::Client`.
+- By default it waits 60 seconds for the publisher; override with `WatchOptions { message, timeout_ms, abort }`.
+- A publisher denial returns `StreamError::JoinDenied { stream_id, server_message }`; an accepted request with an empty `offer` returns a `Client` error after a best-effort leave command.
+- Signaling that arrives before the publisher decides is buffered per stream, up to 256 entries; on overflow the oldest entry is dropped and reported through `StreamsEvent::Error`.
 
-`StreamView` 是观看者侧句柄：
+`StreamView` is the viewer-side handle:
 
-- `offer()` 返回发布者的初始 SDP；它不会作为 `PeerEvent::Offer` 再派发一次。
-- `answer(sdp)`、`send_candidate(&IceCandidate)`、`send_signal(cmd, args)`、`leave()`。`leave()` 发送 `joinstreamrequest is_remove=1` 并关闭本地会话。
-- `subscribe()` 接收后续 `PeerEvent`；`closed()` 与 `stream_id()` / `client_id()` 查询会话状态。
+- `offer()` returns the publisher's initial SDP; it is not dispatched again as `PeerEvent::Offer`.
+- `answer(sdp)`, `send_candidate(&IceCandidate)`, `send_signal(cmd, args)`, `leave()`. `leave()` sends `joinstreamrequest is_remove=1` and closes the local session.
+- `subscribe()` receives later `PeerEvent`s; `closed()`, `stream_id()`, and `client_id()` expose session state.
 
-## 事件与生命周期
+## Events and lifecycle
 
-`StreamsEvent`：
+`StreamsEvent` events:
 
-| 事件 | 触发 |
+| Event | Fires when |
 |------|------|
-| `Started(StreamInfo)` / `Updated(StreamInfo)` | 发现新流或流描述变化 |
-| `Stopped(StreamStoppedEvent)` | 本端 `stop()`、服务端 `notifystreamstopped`、停止失败后的本地清理，或 2 秒宽限到期；`cause` 区分 `Stopped` / `Server` / `Gone` |
+| `Started(StreamInfo)` / `Updated(StreamInfo)` | A new stream is discovered or its description changes |
+| `Stopped(StreamStoppedEvent)` | Local `stop()`, server `notifystreamstopped`, local cleanup after a failed stop, or the 2-second grace period expires; `cause` distinguishes `Stopped` / `Server` / `Gone` |
 | `ViewerJoined` / `ViewerLeft` | `notifystreamclientjoined` / `notifystreamclientleft` |
-| `Warning(StreamWarning)` | `OfferWithoutAudio` 等非致命检查 |
-| `Error(StreamError)` | 后台发现、信令缓存溢出等异步错误 |
+| `Warning(StreamWarning)` | Non-fatal checks such as `OfferWithoutAudio` |
+| `Error(StreamError)` | Asynchronous errors such as background discovery or signaling buffer overflow |
 
-`StreamEndCause` 区分 `Stopped`、`Server`、`Gone`、`Disconnected`、`Disposed`。`PeerEvent::Closed` 的 `PeerCloseCause` 区分 `Closed`、`Left`、`Stopped`、`Disconnected`、`Disposed`。断线与 `dispose()` 不逐条派发 `StreamsEvent::Stopped`；它们以 `Disconnected` / `Disposed` 结束 `PublishedStream` 与 `StreamView` 句柄。
+`StreamEndCause` distinguishes `Stopped`, `Server`, `Gone`, `Disconnected`, and `Disposed`. `PeerEvent::Closed` uses `PeerCloseCause` with `Closed`, `Left`, `Stopped`, `Disconnected`, and `Disposed`. Disconnects and `dispose()` do not emit `StreamsEvent::Stopped` per stream; they end `PublishedStream` and `StreamView` handles with `Disconnected` / `Disposed`.
 
-自动发现覆盖以下入口：
+Auto-discovery covers these entry points:
 
-- `Streams::new` 挂载时的当前视图名册（`ViewStatus::Live`）。
-- `ViewReady` 与 `ViewChanged` 事件（幂等扫描，避免重复查询）。
-- `ClientEnter` 与 `ClientUpdated`。自身 `clid` 被忽略；`is_streaming == Some(true)` 会取消待执行的清理并查询该客户端。
-- `NotificationOverflow` 会重新扫描当前视图名册。
+- The current view roster when `Streams::new` mounts (`ViewStatus::Live`).
+- `ViewReady` and `ViewChanged` events (idempotent scan, avoids duplicate queries).
+- `ClientEnter` and `ClientUpdated`. The client's own `clid` is ignored; `is_streaming == Some(true)` cancels a pending cleanup and queries that client.
+- `NotificationOverflow` rescans the current view roster.
 
-### 2 秒宽限期
+### The 2-second grace period
 
-`client_is_streaming` 变为 `false` 时，客户端不会立刻删除该发布者的流，而是等待 `notifystreamstopped`：
+When `client_is_streaming` turns `false`, the client does not delete that publisher's stream immediately; it waits for `notifystreamstopped`:
 
-- 2 秒内收到 `notifystreamstopped`：按 `StreamEndCause::Server` 立即结束，携带服务端 `reason`。
-- 2 秒内没有收到：宽限期到期，按 `StreamEndCause::Gone` 清理该客户端已知的流。
-- 新的 `notifystreamstarted` / `is_streaming == Some(true)` 会取消计时器。
-- 本端 `clid` 与本地正在发布的流（`published` 中的 ID）不受 `Gone` 清理影响。
+- `notifystreamstopped` within 2 seconds: end immediately with `StreamEndCause::Server`, carrying the server `reason`.
+- Nothing within 2 seconds: the grace period expires and known streams for that client are cleaned up with `StreamEndCause::Gone`.
+- A new `notifystreamstarted` / `is_streaming == Some(true)` cancels the timer.
+- The local `clid` and locally published streams (IDs in `published`) are exempt from `Gone` cleanup.
 
-`dispose()` 停止监听并清理所有本地会话；仍连接时会尽力发送 `stopstream` 与 `joinstreamrequest is_remove=1`，并清空拒绝记忆。仅丢弃 `Streams` 不会主动通知服务端。
+`dispose()` stops listeners and cleans up all local sessions; while still connected it makes a best effort to send `stopstream` and `joinstreamrequest is_remove=1`, then clears the deny memory. Dropping `Streams` alone does not notify the server.
 
-`StreamsEvent::Error` 与 `Warning` 在首个订阅者接入前各保留最多 256 条；`PublishedStreamEvent` 的 `Request` / `Ended` 同样各保留最多 256 条。`JoinRequestEvent::Closed { cause }` 使用 `JoinRequestCloseCause::{Withdrawn, Ended}`。
+`StreamsEvent::Error` and `Warning` each retain up to 256 entries before the first subscriber; `PublishedStreamEvent` `Request` / `Ended` do the same. `JoinRequestEvent::Closed { cause }` uses `JoinRequestCloseCause::{Withdrawn, Ended}`.
 
-## 线缆约束
+## Wire constraints
 
-| 命令 | 方向 | 用途 |
+| Command | Direction | Purpose |
 |------|------|------|
-| `setupstream` | C→S | 创建发布，固定 `mode=1` |
-| `joinstreamrequest` | C→S | 申请观看；`is_remove=1` 离开或撤回 |
-| `respondjoinstreamrequest` | C→S | 接受 / 拒绝观看申请 |
-| `streamsignaling` | C→S | 透传 SDP / ICE JSON |
-| `stopstream` | C→S | 停止发布 |
-| `removeclientfromstream` | C→S | 将观众移出流 |
-| `requeststreaminfo` | C→S | 查询指定客户端的活动流 |
-| `notifystream*` | S→C | 流状态与信令通知 |
+| `setupstream` | C→S | Create a publication, always `mode=1` |
+| `joinstreamrequest` | C→S | Request to watch; `is_remove=1` leaves or withdraws |
+| `respondjoinstreamrequest` | C→S | Accept or deny a watch request |
+| `streamsignaling` | C→S | Pass through SDP / ICE JSON |
+| `stopstream` | C→S | Stop publishing |
+| `removeclientfromstream` | C→S | Remove a viewer from a stream |
+| `requeststreaminfo` | C→S | Query a client's active stream |
+| `notifystream*` | S→C | Stream state and signaling notifications |
 
-所有命令通过带 `return_code` 与限流重试的 `exec_command` 通道发送。发送前按转义后的 UTF-8 字节数检查 `MAX_COMMAND_LINE_BYTES = 9_150`（不含随后追加的 `return_code` 后缀）；超限返回 `StreamError::PayloadTooLarge`，不会发出截断命令。
+All commands go through `exec_command`, which handles `return_code` and throttled retries. Before sending, the escaped UTF-8 byte count is checked against `MAX_COMMAND_LINE_BYTES = 9_150` (excluding the `return_code` suffix appended afterwards); over the limit returns `StreamError::PayloadTooLarge` and no truncated command is sent.
 
-`has_audio_section(sdp)` 在 SDP 缺少 `m=audio` 时产生 `StreamWarningCode::OfferWithoutAudio`。该检查只告警，不拒绝发送。
+`has_audio_section(sdp)` emits `StreamWarningCode::OfferWithoutAudio` when the SDP has no `m=audio`. The check only warns; it does not block the send.
 
-`parse_signal` 对 TS6 客户端的实际载荷做宽松解析：
+`parse_signal` is lenient with real TS6 client payloads:
 
-- `offer` / `reconnectOffer`：`args` 可以是 SDP 字符串，也可以是含 `offer` 或 `sdp` 键的对象。
-- `answer`：读取 `answer`，回退到 `sdp`。
-- `iceCandidate`：候选文本读取 `sdp`，回退到 `candidate`；`mid` / `sdpMid` 接受字符串或数字；`mLine` / `sdpMLineIndex` 接受数字或纯数字字符串，并限制在 `u16` 范围。
-- 非 JSON、缺少 `cmd` 或形状不匹配的载荷作为 `ParsedSignal::Raw(RawSignal)` 原样透传。
+- `offer` / `reconnectOffer`: `args` may be an SDP string or an object with an `offer` or `sdp` key.
+- `answer`: reads `answer`, falls back to `sdp`.
+- `iceCandidate`: reads the candidate text from `sdp`, falls back to `candidate`; `mid` / `sdpMid` accept strings or numbers; `mLine` / `sdpMLineIndex` accept numbers or numeric strings and are clamped to `u16`.
+- Non-JSON payloads, missing `cmd`, or unexpected shapes pass through unchanged as `ParsedSignal::Raw(RawSignal)`.
 
-发送 candidate 时，`sdp_mid` 与 `sdp_m_line_index` 为 `None` 的字段从 JSON 中省略，避免发送 `null` 触发对端解析失败。
+When sending a candidate, `None` `sdp_mid` and `sdp_m_line_index` are omitted from the JSON so the peer does not fail parsing a `null`.
 
-## 错误
+## Errors
 
-`StreamError` 的变体与定位方式：
+`StreamError` variants:
 
-| 变体 | 含义 |
+| Variant | Meaning |
 |------|------|
-| `Unsupported(StreamsUnsupportedError)` | 服务端未声明 `STREAM_P2P` 或连接信息不可用 |
-| `JoinDenied(StreamJoinDeniedError)` | 发布者拒绝观看 |
-| `PayloadTooLarge(StreamPayloadTooLargeError)` | 转义后命令行超过 9 150 字节 |
-| `Ended(StreamEndedError)` | 流已结束、未知或服务端返回 `5635` |
-| `TransportUnsupported(StreamTransportUnsupportedError)` | 非 P2P 传输模式 |
-| `NotConnected` | 断线 |
-| `Disposed` | `Streams` 已 `dispose` |
-| `Aborted` | `AbortSignal` 已触发 |
-| `InvalidOption(String)` | 发布参数不合法 |
-| `Client(Error)` | 其他底层客户端 / 服务端错误 |
+| `Unsupported(StreamsUnsupportedError)` | The server does not declare `STREAM_P2P`, or connection info is unavailable |
+| `JoinDenied(StreamJoinDeniedError)` | The publisher denied the watch request |
+| `PayloadTooLarge(StreamPayloadTooLargeError)` | The escaped command line exceeds 9,150 bytes |
+| `Ended(StreamEndedError)` | The stream ended, is unknown, or the server returned `5635` |
+| `TransportUnsupported(StreamTransportUnsupportedError)` | Transport mode is not P2P |
+| `NotConnected` | Disconnected |
+| `Disposed` | `Streams` was disposed |
+| `Aborted` | `AbortSignal` fired |
+| `InvalidOption(String)` | Invalid publish option |
+| `Client(Error)` | Any other client or server error |
 
-`StreamError::server_error_code()` 返回底层数字错误码，`is_server_error_code(code)` 用于匹配 `ErrorCode`：
+`StreamError::server_error_code()` returns the underlying numeric code; `is_server_error_code(code)` matches an `ErrorCode`:
 
-| `ErrorCode` | 值 | 说明 |
+| `ErrorCode` | Value | Meaning |
 |-------------|----|------|
-| `CommandNotFound` | `0x0100` | 服务端不支持该命令 |
-| `StreamNotFound` | `0x1603` | 流不存在或已结束 |
-| `StreamNotParticipating` | `0x1604` | 客户端未参与该流 |
-| `StreamAlreadyJoined` | `0x1606` | 已经加入 |
-| `StreamJoinRequestRedacted` | `0x1607` | 观看申请被隐藏 |
+| `CommandNotFound` | `0x0100` | The server does not support the command |
+| `StreamNotFound` | `0x1603` | The stream does not exist or ended |
+| `StreamNotParticipating` | `0x1604` | The client is not in that stream |
+| `StreamAlreadyJoined` | `0x1606` | Already joined |
+| `StreamJoinRequestRedacted` | `0x1607` | The watch request was hidden |
 
-## 完整示例
+## Full examples
 
-- [`examples/stream_publish.rs`](../examples/stream_publish.rs)：发布、处理申请、拒绝、ICE、断流与清理。
-- [`examples/stream_watch.rs`](../examples/stream_watch.rs)：发现流、观看、answer、trickle ICE 与 RTP 统计。
+- [`examples/stream_publish.rs`](../examples/stream_publish.rs): publish, handle requests, deny, ICE, stream end, and cleanup.
+- [`examples/stream_watch.rs`](../examples/stream_watch.rs): discover, watch, answer, trickle ICE, and RTP statistics.
 
-两个示例都需要 `stream-example` feature 与一个支持 `STREAM_P2P` 的 TeamSpeak 6 服务端；运行命令见上文。
+Both examples need the `stream-example` feature and a TeamSpeak 6 server that supports `STREAM_P2P`; run commands are above.

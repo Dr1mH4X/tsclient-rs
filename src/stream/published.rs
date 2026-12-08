@@ -38,7 +38,7 @@ pub(crate) trait PublishHost: Send + Sync {
     fn mark_stopped(&self, stream_id: &str, reason: u32);
 }
 
-/// [`PublishedStream`] 派发的事件。
+/// Events dispatched by [`PublishedStream`].
 #[derive(Debug, Clone)]
 pub enum PublishedStreamEvent {
     Request(JoinRequest),
@@ -426,7 +426,7 @@ impl PublishedInner {
     }
 }
 
-/// 本端正在发布的流句柄。
+/// Handle for a stream this client is publishing.
 #[derive(Clone)]
 pub struct PublishedStream {
     pub(crate) inner: Arc<PublishedInner>,
@@ -472,10 +472,10 @@ impl PublishedStream {
             .collect()
     }
 
-    /// 停止发布当前流（调用 `stopstream`）。
+    /// Stop publishing the current stream (`stopstream`).
     ///
-    /// 即使服务端返回非 `5635` 错误或超时，也会清理本地已发布流与观众会话状态并返回对应错误，
-    /// 避免 `Streams` 内部残留无人管理的已发布流。
+    /// Even when the server returns a non-`5635` error or times out, local published-stream and viewer-session state is
+    /// cleaned up and the error is returned, so `Streams` never keeps an unmanaged published stream.
     pub async fn stop(&self, reason: u32) -> Result<(), StreamError> {
         if self.ended() {
             return Ok(());
@@ -533,7 +533,7 @@ impl JoinRequestInner {
     }
 }
 
-/// 来自观众的观看申请，等待发布者调用 `accept` 或 `deny`。
+/// A viewer's watch request waiting for the publisher to call `accept` or `deny`.
 #[derive(Clone)]
 pub struct JoinRequest {
     inner: Arc<JoinRequestInner>,
@@ -570,9 +570,9 @@ impl JoinRequest {
         self.inner.hub.subscribe()
     }
 
-    /// 接受观看申请，向观众发送初始 SDP `offer` 并返回对应 [`ViewerPeer`]。
+    /// Accept the watch request, send the initial SDP `offer` to the viewer, and return the matching [`ViewerPeer`].
     ///
-    /// 若 `offer` 中未包含 `m=audio` 段，会触发 `OfferWithoutAudio` 警告但仍允许发送。
+    /// An `offer` without an `m=audio` section raises an `OfferWithoutAudio` warning but is still sent.
     pub async fn accept(&self, offer: &str, message: &str) -> Result<ViewerPeer, StreamError> {
         if offer.is_empty() {
             return Err(StreamError::InvalidOption(
@@ -622,7 +622,7 @@ impl JoinRequest {
         Ok(peer)
     }
 
-    /// 拒绝观看申请（`offer` 显式为空串以满足 TS6 协议要求）。
+    /// Deny the watch request (`offer` must be an empty string per the TS6 protocol).
     pub async fn deny(&self, reason: &str) -> Result<(), StreamError> {
         self.inner.assert_pending()?;
         let Some(stream) = self.inner.stream.upgrade() else {

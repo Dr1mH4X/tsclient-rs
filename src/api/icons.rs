@@ -49,7 +49,7 @@ pub fn icon_id_of(data: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
-/// 图标文件位于频道 0，文件名使用无符号 CRC-32 十进制值：`/icon_<id>`。
+/// Icon files live in channel 0; the file name is the unsigned CRC-32 decimal value: `/icon_<id>`.
 pub fn icon_file_name(icon_id: u32) -> String {
     format!("/icon_{icon_id}")
 }
@@ -59,11 +59,11 @@ fn icon_perm_value(icon_id: u32) -> i32 {
     icon_id as i32
 }
 
-/// 上传自定义图标至频道 0（`/icon_<crc32>`，`overwrite=1`），核验落盘字节数并返回无符号 CRC-32 图标 ID。
+/// Upload a custom icon to channel 0 (`/icon_<crc32>`, `overwrite=1`), verify the stored byte count, and return the unsigned CRC-32 icon ID.
 ///
-/// - 空字节直接拒绝；若设置 `options.max_size` 则在协商前校验大小上限（服务端同时按 `i_max_icon_filesize` 返回 2565）。
-/// - `options.host` 为空时自动使用服务端上报 `ip` 或 `client.host()`。
-/// - 拨号失败或中途取消时自动 best-effort `ftstop` 清理挂起槽位。
+/// - Empty bytes are rejected; `options.max_size` is checked before negotiating (the server also enforces `i_max_icon_filesize` with 2565).
+/// - An empty `options.host` uses the server-reported `ip` or `client.host()`.
+/// - A failed dial or mid-transfer cancel runs a best-effort `ftstop` to free the pending slot.
 pub async fn upload_icon(
     client: &Client,
     data: &[u8],
@@ -72,7 +72,9 @@ pub async fn upload_icon(
     if data.is_empty() {
         return Err(Error::FileTransfer("icon data must not be empty".into()));
     }
-    let limit = options.max_size.unwrap_or(DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES);
+    let limit = options
+        .max_size
+        .unwrap_or(DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES);
     if data.len() > limit {
         return Err(Error::FileTransfer(format!(
             "icon size {} exceeds max_size {limit}",
@@ -117,9 +119,9 @@ pub async fn upload_icon(
     Ok(id)
 }
 
-/// 下载指定图标字节；若服务端无该图标（错误 2051/2054）返回 `Ok(None)`。
+/// Download icon bytes; returns `Ok(None)` when the server has no such icon (errors 2051/2054).
 ///
-/// `options.host` 为空时自动使用服务端上报 `ip` 或 `client.host()`。
+/// An empty `options.host` uses the server-reported `ip` or `client.host()`.
 pub async fn download_icon(
     client: &Client,
     icon_id: u32,
@@ -131,9 +133,15 @@ pub async fn download_icon(
     download_channel_zero_optional(client, &icon_file_name(icon_id), options).await
 }
 
-/// 删除频道 0 中的自定义图标文件（`ftdeletefile cid=0 cpw= name=/icon_<id>`）。
+/// Delete a custom icon file in channel 0 (`ftdeletefile cid=0 cpw= name=/icon_<id>`).
 pub async fn remove_icon(client: &Client, icon_id: u32) -> Result<(), Error> {
-    delete_file(client, 0, &[icon_file_name(icon_id)], &FileOptions::default()).await
+    delete_file(
+        client,
+        0,
+        &[icon_file_name(icon_id)],
+        &FileOptions::default(),
+    )
+    .await
 }
 
 // ---- Wire builders for the 5 icon binding commands --------------------------

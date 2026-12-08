@@ -1,4 +1,4 @@
-//! 服务端通知解析与分发 —— 对齐 `teamspeak-js/src/core/notifications.ts`
+//! Server notification parsing and dispatch, aligned with `teamspeak-js/src/core/notifications.ts`
 
 use std::collections::HashMap;
 
@@ -90,7 +90,7 @@ pub enum NotificationResult {
     },
 }
 
-/// 解析单条 `notify*` 通知并按 7 条名册规则同步更新 [`ViewStore`]。
+/// Parse one `notify*` notification and apply it to [`ViewStore`] according to the 7 roster rules.
 pub(crate) fn handle_notification(
     cmd_name: &str,
     params: &HashMap<String, String>,
@@ -427,7 +427,7 @@ fn handle_client_updated(
     }
 }
 
-/// 服务器组增删通知不改写名册，由伴随的 `notifyclientupdated` 携带全量 `client_servergroups` 统一写入。
+/// Server group add/remove notifications do not rewrite the roster; the accompanying `notifyclientupdated` carries the full `client_servergroups`.
 fn handle_server_group_member(
     cmd_name: &str,
     params: &HashMap<String, String>,
@@ -480,10 +480,7 @@ fn handle_client_channel_group_changed(
     }
 }
 
-fn handle_text_message(
-    params: &HashMap<String, String>,
-    view: &ViewStore,
-) -> NotificationResult {
+fn handle_text_message(params: &HashMap<String, String>, view: &ViewStore) -> NotificationResult {
     let invoker_id = invoker_id_of(params);
     let invoker_info = view.client(invoker_id);
 
@@ -586,11 +583,8 @@ fn handle_server_edited(params: &HashMap<String, String>) -> NotificationResult 
     }
 }
 
-/// 零过滤放行插件命令；若通知省略操作者信息则回退查询 [`ViewStore::client`]。
-fn handle_plugin_command(
-    params: &HashMap<String, String>,
-    view: &ViewStore,
-) -> NotificationResult {
+/// Pass plugin commands through without filtering; when the notification omits the invoker, fall back to [`ViewStore::client`].
+fn handle_plugin_command(params: &HashMap<String, String>, view: &ViewStore) -> NotificationResult {
     let invoker_id = invoker_id_of(params);
     let invoker_info = view.client(invoker_id);
     let invoker_name = params
@@ -691,13 +685,16 @@ mod tests {
                 assert_eq!(event.invoker_id, 2);
                 assert_eq!(event.invoker_name, "Admin");
                 assert_eq!(event.invoker_uid, "auid");
-                assert_eq!(event.previous.as_ref().map(|c| c.nickname.as_str()), Some("Alice"));
+                assert_eq!(
+                    event.previous.as_ref().map(|c| c.nickname.as_str()),
+                    Some("Alice")
+                );
                 assert!(view.client(7).is_none());
             }
             _ => panic!("expected ClientLeave"),
         }
 
-        // bantime=0 => 永久封禁 (Some(0))；缺失或负数 => None。
+        // bantime=0 => permanent ban (Some(0)); missing or negative => None.
         let perm = handle_notification(
             "notifyclientleftview",
             &make_params(&[("clid", "7"), ("reasonid", "6"), ("bantime", "0")]),
@@ -731,7 +728,7 @@ mod tests {
             ..ClientInfo::default()
         });
 
-        // 无 cfid 时从移动前名册回填 from_channel_id。
+        // Without cfid, fill from_channel_id from the roster before the move.
         let ts3 = handle_notification(
             "notifyclientmoved",
             &make_params(&[("clid", "7"), ("ctid", "4"), ("reasonid", "0")]),
@@ -750,7 +747,7 @@ mod tests {
             _ => panic!("expected ClientMoved"),
         }
 
-        // 有 cfid 时优先使用 cfid，并保留 reasonmsg。
+        // With cfid, prefer cfid and keep reasonmsg.
         let ts6 = handle_notification(
             "notifyclientmoved",
             &make_params(&[
@@ -776,7 +773,7 @@ mod tests {
             _ => panic!("expected ClientMoved"),
         }
 
-        // 未知客户端且无 cfid 时 from_channel_id 为 None。
+        // Unknown client and no cfid: from_channel_id is None.
         let unknown = handle_notification(
             "notifyclientmoved",
             &make_params(&[("clid", "8"), ("ctid", "4")]),
@@ -876,7 +873,7 @@ mod tests {
         );
         let text = make_params(&[("invokerid", "7"), ("msg", "hi")]);
 
-        // 仅组事件不改名册。
+        // Group-only events do not rewrite the roster.
         let mut check_only = ViewStore::default();
         handle_notification("notifycliententerview", &enter, 1, &mut check_only);
         let added_res = handle_notification(added.0, &added.1, 1, &mut check_only);
@@ -892,7 +889,7 @@ mod tests {
         ));
         assert_eq!(check_only.client(7).unwrap().server_groups, Some(vec![6]));
 
-        // 两种乱序组合下，最终名册与文本消息 invoker_groups 一致。
+        // Under both reorderings the final roster matches the text message invoker_groups.
         for order in [[&added, &updated], [&updated, &added]] {
             let mut view = ViewStore::default();
             handle_notification("notifycliententerview", &enter, 1, &mut view);
@@ -918,7 +915,11 @@ mod tests {
         let mut view = ViewStore::default();
         handle_notification(
             "notifycliententerview",
-            &make_params(&[("clid", "7"), ("ctid", "3"), ("client_channel_group_id", "8")]),
+            &make_params(&[
+                ("clid", "7"),
+                ("ctid", "3"),
+                ("client_channel_group_id", "8"),
+            ]),
             1,
             &mut view,
         );
@@ -994,7 +995,7 @@ mod tests {
     fn plugin_command_passes_through_without_roster_entry_and_falls_back_when_known() {
         let mut view = ViewStore::default();
 
-        // 未知发送者依然零过滤放行。
+        // Unknown senders still pass through without filtering.
         let cmd_unknown = crate::command::parse_command(
             "notifyplugincmd name=test_plugin data=foo\\sbar invokerid=42",
         )
@@ -1010,7 +1011,7 @@ mod tests {
             _ => panic!("expected PluginCommand"),
         }
 
-        // 名册已知时回退补齐昵称与 uid。
+        // Fill nickname and uid from the roster when known.
         view.enter_client(ClientInfo {
             id: 99,
             nickname: "CachedUser".into(),
@@ -1066,7 +1067,7 @@ mod tests {
         view.reset();
         view.finish();
 
-        // 1. 临时频道创建：仅携带 name / order / cpid。
+        // 1. Temporary channel creation: only name / order / cpid.
         let created = handle_notification(
             "notifychannelcreated",
             &make_params(&[
@@ -1074,7 +1075,10 @@ mod tests {
                 ("cpid", "0"),
                 ("channel_name", "tmp-room"),
                 ("channel_order", "0"),
-                ("channel_unique_identifier", "96fd8883-d846-4c13-88a8-680c2d4cad19"),
+                (
+                    "channel_unique_identifier",
+                    "96fd8883-d846-4c13-88a8-680c2d4cad19",
+                ),
                 ("invokerid", "413"),
                 ("invokername", "admin"),
                 ("invokeruid", "serveradmin"),
@@ -1102,7 +1106,7 @@ mod tests {
             other => panic!("expected ChannelCreated, got {other:?}"),
         }
 
-        // 2. 频道编辑：返回强类型 changes 及合并后的 current。
+        // 2. Channel edit: returns typed changes plus the merged current.
         let edited = handle_notification(
             "notifychanneledited",
             &make_params(&[
@@ -1135,7 +1139,7 @@ mod tests {
             other => panic!("expected ChannelEdited, got {other:?}"),
         }
 
-        // 3. reasonid=9 且无 invokerid 为 channelgetdescription 应答，保持 RawNotification。
+        // 3. reasonid=9 without invokerid is a channelgetdescription reply; keep RawNotification.
         assert!(matches!(
             handle_notification(
                 "notifychanneledited",
@@ -1149,7 +1153,7 @@ mod tests {
             ),
             NotificationResult::RawNotification { .. }
         ));
-        // 携带 invokerid 时仍视为编辑。
+        // With invokerid it is still an edit.
         assert!(matches!(
             handle_notification(
                 "notifychanneledited",
@@ -1164,7 +1168,7 @@ mod tests {
             ),
             NotificationResult::ChannelEdited { .. }
         ));
-        // cid=0 或缺失回落 RawNotification。
+        // cid=0 or missing falls back to RawNotification.
         assert!(matches!(
             handle_notification(
                 "notifychannelcreated",
@@ -1213,7 +1217,7 @@ mod tests {
             other => panic!("expected ClientChatClosed, got {other:?}"),
         }
 
-        // clid 缺失或为 0 回落 RawNotification。
+        // Missing clid or clid 0 falls back to RawNotification.
         for name in ["notifyclientchatcomposing", "notifyclientchatclosed"] {
             assert!(matches!(
                 handle_notification(name, &make_params(&[("cluid", "x")]), 1, &mut view),
@@ -1230,7 +1234,7 @@ mod tests {
             ));
         }
 
-        // 聊天状态通知不改动客户端名册。
+        // Chat state notifications do not change the client roster.
         assert_eq!(view.clients().len(), 1);
         assert_eq!(view.client(7).unwrap(), before);
     }

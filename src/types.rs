@@ -521,7 +521,7 @@ impl std::fmt::Display for BindingSubsystem {
 
 // ---- View lifecycle & Patch --------------------------------------------------
 
-/// 视图状态机，对应 JS `ViewStatus`。
+/// View state machine, matching JS `ViewStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewStatus {
     #[default]
@@ -541,7 +541,7 @@ pub struct ViewChangedEvent {
     pub revision: u64,
 }
 
-/// 三态差量补丁：区分未变更、显式清空（如 `icon_id=0` / `avatar=""`）与设置新值。
+/// Three-state diff patch: unchanged, explicitly cleared (e.g. `icon_id=0` / `avatar=""`), or set to a new value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -632,7 +632,7 @@ pub struct ClientLeftViewEvent {
     pub previous: Option<ClientInfo>,
 }
 
-/// 本端被踢出频道、踢出服务器或被封禁，对应 JS `KickedEvent`。
+/// This client was kicked from a channel, kicked from the server, or banned; matches JS `KickedEvent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KickedEvent {
     pub reason_id: i32,
@@ -643,7 +643,7 @@ pub struct KickedEvent {
     pub ban_duration_ms: Option<u64>,
 }
 
-/// 在线客户端完整记录，对齐 JS `ClientEntry`。
+/// Full online-client record, aligned with JS `ClientEntry`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ClientInfo {
     pub id: i32,
@@ -693,7 +693,7 @@ pub struct ClientInfo {
     pub is_streaming: Option<bool>,
 }
 
-/// 客户端属性差量变更，对应 JS `ClientChanges`。
+/// Client property diff, matching JS `ClientChanges`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ClientChanges {
     pub nickname: Option<String>,
@@ -791,7 +791,7 @@ impl ClientChanges {
     }
 }
 
-/// 客户端进入视野事件，对应 JS `ClientEnterEvent`。
+/// A client entered the view; matches JS `ClientEnterEvent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientEnterEvent {
     pub client: ClientInfo,
@@ -799,7 +799,7 @@ pub struct ClientEnterEvent {
     pub reason_id: Option<i32>,
 }
 
-/// 客户端属性更新事件，对应 JS `ClientUpdatedEvent` 并附带名册合并后的最新记录。
+/// Client property update, matching JS `ClientUpdatedEvent`, with the latest roster record after the merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientUpdatedEvent {
     pub id: i32,
@@ -810,7 +810,7 @@ pub struct ClientUpdatedEvent {
     pub current: Option<ClientInfo>,
 }
 
-/// 客户端加入或移出服务器组事件，对应 JS `ClientServerGroupEvent`。
+/// A client was added to or removed from a server group; matches JS `ClientServerGroupEvent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientServerGroupEvent {
     pub group_id: u64,
@@ -822,7 +822,7 @@ pub struct ClientServerGroupEvent {
     pub invoker_uid: String,
 }
 
-/// 客户端在指定频道的频道组变更事件，对应 JS `ClientChannelGroupChangedEvent`。
+/// A client's channel group changed in a given channel; matches JS `ClientChannelGroupChangedEvent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientChannelGroupChangedEvent {
     pub client_id: i32,
@@ -834,7 +834,7 @@ pub struct ClientChannelGroupChangedEvent {
     pub invoker_uid: String,
 }
 
-/// `list_clients` 可选参数，默认开启 `uid`（对应 JS `ClientListOptions`）。
+/// Optional `list_clients` arguments; `uid` is on by default (matches JS `ClientListOptions`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientListOptions {
     pub uid: bool,
@@ -866,14 +866,14 @@ impl Default for ClientListOptions {
     }
 }
 
-/// `find_clients` 可选参数（TS6 支持 `-cid` / `-chuid`）。
+/// Optional `find_clients` arguments (TS6 supports `-cid` / `-chuid`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ClientFindOptions {
     pub channel_id: bool,
     pub channel_uid: bool,
 }
 
-/// `find_clients` / `get_client_ids` 返回的在线客户端匹配项。
+/// Online-client match returned by `find_clients` / `get_client_ids`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientMatch {
     pub id: i32,
@@ -882,7 +882,7 @@ pub struct ClientMatch {
     pub channel_uid: Option<String>,
 }
 
-/// `get_client_uid_info_by_id`（`clientgetuidfromclid`）返回值。
+/// Return value of `get_client_uid_info_by_id` (`clientgetuidfromclid`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -895,7 +895,7 @@ pub struct ClientUidInfo {
     pub mytsid: String,
 }
 
-/// `get_client_name_by_dbid` / `get_client_name_by_uid` 返回的数据库身份记录。
+/// Database identity record returned by `get_client_name_by_dbid` / `get_client_name_by_uid`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -907,33 +907,33 @@ pub struct ClientDatabaseName {
     pub uid: String,
 }
 
-/// 批量移动客户端选项（`move_clients`）。
+/// Batch client move options (`move_clients`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ClientsMoveOptions {
-    /// 目标频道明文密码，发包时自动经 `hash_password` 哈希；`None` 或空串时不发 `cpw`。
+    /// Target channel plaintext password; hashed with `hash_password` before sending. `None` or an empty string omits `cpw`.
     pub password: Option<String>,
-    /// 开启 `-continueonerror` 跳过失败项。
+    /// Set `-continueonerror` to skip failing entries.
     pub continue_on_error: bool,
 }
 
-/// 批量踢出客户端选项（`kick_clients`）。
+/// Batch client kick options (`kick_clients`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ClientsKickOptions {
-    /// 踢出原因文案（`reasonmsg`）；`None` 或空串时省略。
+    /// Kick reason text (`reasonmsg`); omitted when `None` or empty.
     pub reason_message: Option<String>,
-    /// 开启 `-continueonerror` 跳过失败项。
+    /// Set `-continueonerror` to skip failing entries.
     pub continue_on_error: bool,
 }
 
-/// 本端状态更新属性（`update_client` / `clientupdate`）；仅发送 `Some(...)` 字段，`Some("")` 表示清空。
+/// Local update properties (`update_client` / `clientupdate`); only `Some(...)` fields are sent, and `Some("")` clears.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -961,7 +961,7 @@ pub struct ClientUpdateProperties {
     pub country: Option<String>,
 }
 
-/// 他人可编辑属性（`edit_client` / `clientedit`）；仅发送 `Some(...)` 字段，`Some("")` 表示清空。
+/// Properties others can edit (`edit_client` / `clientedit`); only `Some(...)` fields are sent, and `Some("")` clears.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -972,7 +972,7 @@ pub struct ClientEditProperties {
     pub is_talker: Option<bool>,
 }
 
-/// 单个流量类别单方向统计（`getconnectioninfo`）。
+/// One direction of one traffic class (`getconnectioninfo`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -985,7 +985,7 @@ pub struct ClientTraffic {
     pub bandwidth_last_minute: u64,
 }
 
-/// 按 speech / keepalive / control 分类的客户端流量统计。
+/// Client traffic split into speech / keepalive / control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -997,7 +997,7 @@ pub struct ClientTrafficByClass {
     pub control: ClientTraffic,
 }
 
-/// 客户端连接信息（`getconnectioninfo` -> `notifyconnectioninfo`），对齐 JS `ClientConnectionInfo`。
+/// Client connection info (`getconnectioninfo` -> `notifyconnectioninfo`), aligned with JS `ClientConnectionInfo`.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1019,7 +1019,7 @@ pub struct ClientConnectionInfo {
     pub file_transfer_bandwidth_received: u64,
 }
 
-/// 虚拟服务器连接与流量统计（`serverrequestconnectioninfo` -> `notifyserverconnectioninfo`）。
+/// Virtual server connection and traffic counters (`serverrequestconnectioninfo` -> `notifyserverconnectioninfo`).
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1038,13 +1038,13 @@ pub struct ServerConnectionInfo {
     pub bandwidth_sent_last_minute: u64,
     pub bandwidth_received_last_second: u64,
     pub bandwidth_received_last_minute: u64,
-    /// 虚拟服务器运行时长（毫秒；线缆为秒，此处已乘 1000）。
+    /// Virtual server uptime in milliseconds; the wire value is seconds and is multiplied by 1000 here.
     pub connected_time_ms: u64,
     pub packet_loss: f64,
     pub ping_ms: f64,
 }
 
-/// 虚拟服务器编辑属性（`edit_server` / `serveredit`）；仅发送 `Some(...)` 字段，`Some("")` 表示清空。
+/// Virtual server edit properties (`edit_server` / `serveredit`); only `Some(...)` fields are sent, and `Some("")` clears.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1054,7 +1054,7 @@ pub struct ServerEditProperties {
     pub name: Option<String>,
     pub welcome_message: Option<String>,
     pub max_clients: Option<u32>,
-    /// 服务器明文密码；发包时自动经 `hash_password` 哈希，`Some("")` 清空密码，`None` 保持不变。
+    /// Server plaintext password; hashed with `hash_password` before sending. `Some("")` clears it, `None` leaves it unchanged.
     pub password: Option<String>,
     pub host_message: Option<String>,
     pub host_message_mode: Option<HostMessageMode>,
@@ -1093,11 +1093,11 @@ pub struct ServerEditProperties {
     pub log_permissions: Option<bool>,
     pub log_server: Option<bool>,
     pub log_filetransfer: Option<bool>,
-    /// 附加原始 `virtualserver_*` 键值透传（按顺序追加）。
+    /// Extra raw `virtualserver_*` key/value pairs appended in order.
     pub extra: Vec<(String, String)>,
 }
 
-/// 创建频道属性（`create_channel` / `channelcreate`）；仅 `name` 必填。
+/// Channel create properties (`create_channel` / `channelcreate`); only `name` is required.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1105,11 +1105,11 @@ pub struct ServerEditProperties {
 )]
 pub struct ChannelCreateProperties {
     pub name: String,
-    /// 父频道 id；`None` 或 `Some(0)` 创建为顶级频道（省略 `cpid`）。
+    /// Parent channel id; `None` or `Some(0)` creates a top-level channel (omits `cpid`).
     pub parent_id: Option<u64>,
     pub topic: Option<String>,
     pub description: Option<String>,
-    /// 频道明文密码；发包时自动经 `hash_password` 哈希，`Some("")` 发送空密码。
+    /// Channel plaintext password; hashed with `hash_password` before sending, `Some("")` sends an empty password.
     pub password: Option<String>,
     pub has_password: Option<bool>,
     pub codec: Option<Codec>,
@@ -1141,7 +1141,7 @@ impl ChannelCreateProperties {
     }
 }
 
-/// 编辑频道属性（`edit_channel` / `channeledit`）；仅发送 `Some(...)` 字段，`Some("")` 清空。
+/// Channel edit properties (`edit_channel` / `channeledit`); only `Some(...)` fields are sent, `Some("")` clears.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1151,7 +1151,7 @@ pub struct ChannelEditProperties {
     pub name: Option<String>,
     pub topic: Option<String>,
     pub description: Option<String>,
-    /// 频道明文密码；发包时自动经 `hash_password` 哈希，`Some("")` 清空密码，`None` 保持不变。
+    /// Channel plaintext password; hashed with `hash_password` before sending. `Some("")` clears it, `None` leaves it unchanged.
     pub password: Option<String>,
     pub has_password: Option<bool>,
     pub codec: Option<Codec>,
@@ -1174,7 +1174,7 @@ pub struct ChannelEditProperties {
     pub banner_mode: Option<BannerMode>,
 }
 
-/// `find_channels`（`channelfind`）匹配项。
+/// `find_channels` (`channelfind`) match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1185,7 +1185,7 @@ pub struct ChannelMatch {
     pub name: String,
 }
 
-/// 服务器组成员（`list_server_group_clients` / `servergroupclientlist`）。
+/// Server group member (`list_server_group_clients` / `servergroupclientlist`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1197,7 +1197,7 @@ pub struct ServerGroupMember {
     pub uid: String,
 }
 
-/// 客户端所属服务器组引用（`get_server_groups_by_client` / `servergroupsbyclientid`）。
+/// Server group a client belongs to (`get_server_groups_by_client` / `servergroupsbyclientid`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1208,7 +1208,7 @@ pub struct ServerGroupRef {
     pub name: String,
 }
 
-/// `list_channel_group_clients`（`channelgroupclientlist`）过滤选项；`None` 或 `Some(0)` 省略过滤。
+/// `list_channel_group_clients` (`channelgroupclientlist`) filter; `None` or `Some(0)` omits the filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1220,7 +1220,7 @@ pub struct ChannelGroupClientListOptions {
     pub group_id: Option<u64>,
 }
 
-/// 频道组成员关系（`list_channel_group_clients`）。
+/// Channel group membership (`list_channel_group_clients`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1232,7 +1232,7 @@ pub struct ChannelGroupMembership {
     pub group_id: u64,
 }
 
-/// 封禁条目（`list_bans` / `find_bans`），对齐 JS `BanEntry`。
+/// Ban entry (`list_bans` / `find_bans`), aligned with JS `BanEntry`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1246,7 +1246,7 @@ pub struct BanEntry {
     pub mytsid: String,
     pub last_nickname: String,
     pub created_at_ms: Option<i64>,
-    /// 封禁时长（毫秒，0 为永久）。
+    /// Ban duration in milliseconds; 0 means permanent.
     pub duration_ms: u64,
     pub invoker_database_id: u64,
     pub invoker_name: String,
@@ -1255,7 +1255,7 @@ pub struct BanEntry {
     pub enforcements: u64,
 }
 
-/// `list_bans`（`banlist`）分页选项。
+/// `list_bans` (`banlist`) paging options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1263,11 +1263,11 @@ pub struct BanEntry {
 )]
 pub struct BanListOptions {
     pub start: Option<u64>,
-    /// 最大返回条数（线缆参数名 `duration`）。
+    /// Maximum entries to return (the wire parameter is `duration`).
     pub limit: Option<u64>,
 }
 
-/// `find_bans`（`banfind`）匹配条件；至少提供一项非空条件。
+/// `find_bans` (`banfind`) criteria; at least one non-empty criterion is required.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1280,7 +1280,7 @@ pub struct BanCriteria {
     pub mytsid: Option<String>,
 }
 
-/// `add_ban`（`banadd`）参数；至少提供一项非空匹配条件（`ip`/`name`/`uid`/`mytsid`）。
+/// `add_ban` (`banadd`) arguments; at least one non-empty criterion (`ip`/`name`/`uid`/`mytsid`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1293,40 +1293,40 @@ pub struct BanAddOptions {
     pub mytsid: Option<String>,
     pub last_nickname: Option<String>,
     pub reason: Option<String>,
-    /// 封禁时长（毫秒）；`None` 或 `Some(0)` 表示永久，正值小于 1000ms 向上取 1 秒。
+    /// Ban duration in milliseconds; `None` or `Some(0)` means permanent, and positive values below 1000 ms round up to 1 second.
     pub duration_ms: Option<u64>,
 }
 
-/// JS `BanOptions` 兼容别名。
+/// JS `BanOptions` compatibility alias.
 pub type BanOptions = BanAddOptions;
 
-/// `ban_client`（`banclient`）选项。
+/// `ban_client` (`banclient`) options.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct BanClientOptions {
-    /// 封禁时长（毫秒）；`None` 或 `Some(0)` 表示永久，正值小于 1000ms 向上取 1 秒。
+    /// Ban duration in milliseconds; `None` or `Some(0)` means permanent, and positive values below 1000 ms round up to 1 second.
     pub duration_ms: Option<u64>,
     pub reason: Option<String>,
 }
 
-/// `ban_clients`（批量 `banclient`）选项。
+/// `ban_clients` (batch `banclient`) options.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct BanClientsOptions {
-    /// 封禁时长（毫秒）；`None` 或 `Some(0)` 表示永久，正值小于 1000ms 向上取 1 秒。
+    /// Ban duration in milliseconds; `None` or `Some(0)` means permanent, and positive values below 1000 ms round up to 1 second.
     pub duration_ms: Option<u64>,
     pub reason: Option<String>,
-    /// 开启 `-continueonerror` 跳过失败项。
+    /// Set `-continueonerror` to skip failing entries.
     pub continue_on_error: bool,
 }
 
-/// `list_channels` 可选参数，默认开启全部 7 项扩展标志（对齐 JS `listChannels`）。
+/// Optional `list_channels` arguments; all 7 extension flags are on by default (aligned with JS `listChannels`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1356,7 +1356,7 @@ impl Default for ChannelListOptions {
     }
 }
 
-/// 频道完整记录，对齐 JS `Channel`。
+/// Full channel record, aligned with JS `Channel`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1367,9 +1367,9 @@ pub struct ChannelInfo {
     pub parent_id: u64,
     pub order: u64,
     pub name: String,
-    /// 频道主题（`channel_topic`），与 `description` 独立。
+    /// Channel topic (`channel_topic`), independent of `description`.
     pub topic: Option<String>,
-    /// 频道描述（`channel_description`），仅由 `channelinfo` / `channelgetdescription` 返回。
+    /// Channel description (`channel_description`), only returned by `channelinfo` / `channelgetdescription`.
     pub description: Option<String>,
     /// Whether joining requires a password (`channel_flag_password`). The password itself is never exposed.
     pub password_protected: Option<bool>,
@@ -1378,40 +1378,40 @@ pub struct ChannelInfo {
     pub is_semi_permanent: Option<bool>,
     pub codec: Option<i32>,
     pub codec_quality: Option<i32>,
-    /// 频道最大人数（`channel_maxclients`，`-1` 表示无限制）。
+    /// Channel capacity (`channel_maxclients`, `-1` means unlimited).
     pub max_clients: Option<i32>,
-    /// 频道及子频道总人数上限（`channel_maxfamilyclients`，`-1` 表示无限制）。
+    /// Capacity for the channel plus sub-channels (`channel_maxfamilyclients`, `-1` means unlimited).
     pub max_family_clients: Option<i32>,
     pub is_max_clients_unlimited: Option<bool>,
     pub is_max_family_clients_unlimited: Option<bool>,
     pub is_max_family_clients_inherited: Option<bool>,
-    /// 频道当前人数（`total_clients`）；`ViewStore::finish()` 完成欢迎流后清空为 `None`。
+    /// Clients currently in the channel (`total_clients`); cleared to `None` once `ViewStore::finish()` completes the welcome stream.
     pub total_clients: Option<i32>,
-    /// 频道及子频道当前总人数（`total_clients_family`）；`ViewStore::finish()` 完成后清空为 `None`。
+    /// Clients currently in the channel plus sub-channels (`total_clients_family`); cleared to `None` after `ViewStore::finish()`.
     pub total_family_clients: Option<i32>,
     pub needed_subscribe_power: Option<i32>,
     pub needed_talk_power: Option<i32>,
-    /// 无符号 32 位自定义图标 id；`0` 或缺失归一化为 `None`。
+    /// Unsigned 32-bit custom icon id; `0` or missing normalizes to `None`.
     pub icon_id: Option<u32>,
-    /// TS6 频道唯一标识（`channel_unique_identifier`）；TS3 下为 `None`。
+    /// TS6 channel unique identifier (`channel_unique_identifier`); `None` on TS3.
     pub uid: Option<String>,
     pub codec_latency_factor: Option<i32>,
     pub is_unencrypted: Option<bool>,
-    /// 临时频道无人后的删除延迟（毫秒，由线缆秒数 `channel_delete_delay` 换算）。
+    /// Delete delay for a temporary channel once empty, in milliseconds (converted from wire seconds `channel_delete_delay`).
     pub delete_delay_ms: Option<u64>,
     pub name_phonetic: Option<String>,
     pub is_forced_silence: Option<bool>,
     pub banner_url: Option<String>,
     pub banner_mode: Option<i32>,
-    /// 频道空闲时长（毫秒，由 `seconds_empty` 换算；有人时服务端返回 `-1`，解析为 `None`）。
+    /// Channel idle time in milliseconds (converted from `seconds_empty`; the server returns `-1` when occupied, parsed as `None`).
     pub empty_for_ms: Option<u64>,
-    /// 频道文件存储配额（`channel_storage_quota`，TS6 专用）。
+    /// Channel file storage quota (`channel_storage_quota`, TS6 only).
     pub storage_quota: Option<i64>,
-    /// 频道在服务端的文件目录（`channel_filepath`，仅 `channelinfo` 返回）。
+    /// Server-side file path of the channel (`channel_filepath`, only returned by `channelinfo`).
     pub file_path: Option<String>,
 }
 
-/// 频道属性差量变更，对齐 JS `ChannelChanges`（支持置空/置 0 清空的字段复用 `Patch<T>`）。
+/// Channel property diff, aligned with JS `ChannelChanges` (fields that can be cleared to empty or 0 reuse `Patch<T>`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1489,7 +1489,7 @@ impl ChannelChanges {
     }
 }
 
-/// 服务器组定义，对齐 JS `ServerGroup`。
+/// Server group definition, aligned with JS `ServerGroup`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1508,7 +1508,7 @@ pub struct ServerGroup {
     pub member_remove_power: i32,
 }
 
-/// 频道组定义，对齐 JS `ChannelGroup`。
+/// Channel group definition, aligned with JS `ChannelGroup`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -1532,7 +1532,7 @@ pub struct ServerInfo {
     pub name: String,
     pub unique_identifier: String,
     pub welcome_message: String,
-    /// 服务器自定义图标的无符号 32 位 id；缺失或非法为 `None`，明确为 `0` 时保留 `Some(0)`。
+    /// Unsigned 32-bit id of the server's custom icon; missing or invalid is `None`, an explicit `0` stays `Some(0)`.
     pub icon_id: Option<u32>,
     pub max_clients: Option<u32>,
     pub hostbanner_gfx_url: Option<String>,
@@ -1545,7 +1545,7 @@ pub struct ServerInfo {
 }
 
 impl ServerInfo {
-    /// 读取原始 `virtualserver_*` 属性值。
+    /// Read a raw `virtualserver_*` attribute value.
     pub fn get_raw(&self, key: &str) -> Option<&str> {
         self.raw.get(key).map(String::as_str)
     }
@@ -1603,7 +1603,7 @@ pub struct ChannelEditedEvent {
     pub invoker_id: i32,
     pub invoker_name: String,
     pub invoker_uid: String,
-    /// 合并变更后的频道记录；视图未就绪或未知频道时为 `None`。
+    /// Channel record after applying the change; `None` when the view is not ready or the channel is unknown.
     pub current: Option<ChannelInfo>,
 }
 
@@ -2120,7 +2120,7 @@ pub struct PluginCommandEvent {
     pub invoker_uid: String,
 }
 
-/// 对端正在向本端输入私聊消息（`notifyclientchatcomposing`）。
+/// A peer is typing a private message to this client (`notifyclientchatcomposing`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -2131,7 +2131,7 @@ pub struct ClientChatComposingEvent {
     pub uid: String,
 }
 
-/// 对端关闭了与本端的私聊窗口（`notifyclientchatclosed`）。
+/// A peer closed the private chat window with this client (`notifyclientchatclosed`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -2346,10 +2346,7 @@ impl std::fmt::Debug for ReconnectOptions {
             .field("factor", &self.factor)
             .field("jitter", &self.jitter)
             .field("max_attempts", &self.max_attempts)
-            .field(
-                "should_retry",
-                &self.should_retry.as_ref().map(|_| "<fn>"),
-            )
+            .field("should_retry", &self.should_retry.as_ref().map(|_| "<fn>"))
             .finish()
     }
 }
@@ -2359,22 +2356,22 @@ impl std::fmt::Debug for ReconnectOptions {
 pub struct ClientOptions {
     pub logger: Arc<dyn Logger>,
     pub resolver: Option<Box<dyn AddrResolver>>,
-    /// 可选内置自动重连配置；默认 `None`（关闭，保持单次连接行为）。
+    /// Optional built-in auto-reconnect config; defaults to `None` (off, single connection).
     pub reconnect: Option<ReconnectOptions>,
     pub command_middleware: Vec<Box<dyn CommandMiddleware>>,
     pub event_middleware: Vec<Box<dyn EventMiddleware>>,
     pub server_password: Option<String>,
     pub default_channel: Option<String>,
     pub default_channel_password: Option<String>,
-    /// 建连一次性特权密钥（`client_default_token`）；首次发送 `clientinit` 后即清空，重连不再发送。
+    /// One-shot privilege key for this connection (`client_default_token`); cleared after the first `clientinit` and not sent on reconnect.
     pub privilege_key: Option<String>,
-    /// 建连附加元数据（`client_meta_data`）；每次重连继续携带。
+    /// Extra connection metadata (`client_meta_data`); sent on every reconnect.
     pub meta_data: Option<String>,
-    /// 覆盖 `clientinit` 上报的 `client_version`；为 `None` 或空串时使用内置默认值。
+    /// Overrides `client_version` in `clientinit`; `None` or empty uses the built-in default.
     pub version: Option<String>,
-    /// 覆盖 `clientinit` 上报的 `client_platform`；为 `None` 或空串时使用内置默认值。
+    /// Overrides `client_platform` in `clientinit`; `None` or empty uses the built-in default.
     pub platform: Option<String>,
-    /// 覆盖 `clientinit` 上报的 `client_version_sign`；为 `None` 或空串时使用内置默认值。
+    /// Overrides `client_version_sign` in `clientinit`; `None` or empty uses the built-in default.
     pub version_sign: Option<String>,
 }
 

@@ -1,5 +1,7 @@
 # OpenProtocol Specification (`v1`)
 
+[Back to README](../README.md)
+
 OpenProtocol is a lightweight, JSON-based application-layer convention built on top of TeamSpeak's `PluginCommand` (`send_plugin_command` / `notifyplugincmd`) mechanism. It enables TeamSpeak clients and bots powered by `tsclient-rs` to discover each other's identities, capabilities, and available slash commands without requiring server-side plugins or out-of-band services.
 
 ## Transport

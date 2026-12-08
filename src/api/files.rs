@@ -230,7 +230,10 @@ pub(crate) fn build_ft_rename_file(
 pub(crate) fn build_ft_stop(server_file_transfer_id: i32, remove_partial_file: bool) -> String {
     let id = server_file_transfer_id.to_string();
     let delete = if remove_partial_file { "1" } else { "0" };
-    build_command_ordered("ftstop", &[("serverftfid", id.as_str()), ("delete", delete)])
+    build_command_ordered(
+        "ftstop",
+        &[("serverftfid", id.as_str()), ("delete", delete)],
+    )
 }
 
 // ---- Directory & transfer control APIs --------------------------------------
@@ -244,11 +247,7 @@ pub async fn list_files(
     path: &str,
     options: &FileOptions,
 ) -> Result<Vec<FileEntry>, Error> {
-    let cmd = build_ft_get_file_list(
-        channel_id,
-        path,
-        options.password.as_deref().unwrap_or(""),
-    );
+    let cmd = build_ft_get_file_list(channel_id, path, options.password.as_deref().unwrap_or(""));
     let timeout = options.timeout_ms.unwrap_or(QUERY_TIMEOUT_MS);
     match client.exec_command_with_response(&cmd, timeout).await {
         Ok(rows) => Ok(rows.iter().map(parse_file_entry).collect()),
@@ -362,11 +361,9 @@ pub async fn get_file_infos(
     paths: &[String],
     options: &FileOptions,
 ) -> Result<Vec<FileEntry>, Error> {
-    let Some(cmd) = build_ft_get_file_infos(
-        channel_id,
-        paths,
-        options.password.as_deref().unwrap_or(""),
-    ) else {
+    let Some(cmd) =
+        build_ft_get_file_infos(channel_id, paths, options.password.as_deref().unwrap_or(""))
+    else {
         return Ok(Vec::new());
     };
     let timeout = options.timeout_ms.unwrap_or(QUERY_TIMEOUT_MS);
@@ -676,7 +673,9 @@ pub async fn upload_file_stream<R: AsyncRead + Unpin>(
                 Ok(n) => to_skip -= n as u64,
                 Err(e) => {
                     best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
-                    return Err(Error::FileTransfer(format!("read failed while seeking: {e}")));
+                    return Err(Error::FileTransfer(format!(
+                        "read failed while seeking: {e}"
+                    )));
                 }
             }
         }
@@ -711,7 +710,9 @@ pub async fn download_file(
     path: &str,
     options: &DownloadFileOptions,
 ) -> Result<Vec<u8>, Error> {
-    let max_size = options.max_size.unwrap_or(DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES);
+    let max_size = options
+        .max_size
+        .unwrap_or(DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES);
     let init_opts = FileDownloadOptions {
         password: options.password.clone(),
         seek_position: options.seek_position,
@@ -743,7 +744,8 @@ pub async fn download_file(
     };
 
     let mut out = Vec::with_capacity(wanted as usize);
-    if let Err(failure) = download_file_data_internal(&host, &info, &mut out, &options.transfer).await
+    if let Err(failure) =
+        download_file_data_internal(&host, &info, &mut out, &options.transfer).await
     {
         if failure.should_stop_on_server() && negotiated_at.elapsed() < DIAL_CLEANUP_WINDOW {
             best_effort_stop_transfer(client, info.server_file_transfer_id, false).await;
@@ -827,18 +829,17 @@ mod tests {
         let list_cmd = build_ft_get_file_list(5, "docs/sub", "secret");
         assert_eq!(
             list_cmd,
-            format!("ftgetfilelist cid=5 path=\\/docs\\/sub cpw={}", crate::command::escape(&pw_hash).0)
+            format!(
+                "ftgetfilelist cid=5 path=\\/docs\\/sub cpw={}",
+                crate::command::escape(&pw_hash).0
+            )
         );
 
         let info_cmd = build_ft_get_file_info(5, "docs/a.txt", "");
         assert_eq!(info_cmd, "ftgetfileinfo cid=5 name=\\/docs\\/a.txt cpw=");
 
-        let batch_info = build_ft_get_file_infos(
-            5,
-            &["a.txt".into(), "/b.txt".into()],
-            "secret",
-        )
-        .unwrap();
+        let batch_info =
+            build_ft_get_file_infos(5, &["a.txt".into(), "/b.txt".into()], "secret").unwrap();
         assert_eq!(
             batch_info,
             format!(

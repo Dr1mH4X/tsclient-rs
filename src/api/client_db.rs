@@ -11,12 +11,12 @@ use crate::helpers;
 
 use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS};
 
-/// `iterate_client_database` 默认每页请求条数（对齐 `teamspeak-js` `DEFAULT_PAGE_SIZE = 100`）。
+/// Default page size for `iterate_client_database` (matches `teamspeak-js` `DEFAULT_PAGE_SIZE = 100`).
 pub const DEFAULT_CLIENT_DB_PAGE_SIZE: u64 = 100;
 
 // ---- Client database types -------------------------------------------------
 
-/// 离线客户端持久化数据库记录（`clientdblist` / `clientdbinfo`）。
+/// Persistent offline client database record (`clientdblist` / `clientdbinfo`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -31,45 +31,45 @@ pub struct ClientDatabaseEntry {
     pub total_connections: u64,
     pub description: String,
     pub last_ip: String,
-    /// Query 登录名（`client_login_name`），仅 `clientdblist` 行携带。
+    /// Query login name (`client_login_name`), only present on `clientdblist` rows.
     pub login_name: Option<String>,
-    /// 头像 MD5（`client_flag_avatar`），仅 `clientdbinfo` 携带。
+    /// Avatar MD5 (`client_flag_avatar`), only present on `clientdbinfo`.
     pub avatar_hash: Option<String>,
-    /// 累计上传字节（`client_total_bytes_uploaded`），仅 `clientdbinfo` 携带。
+    /// Total uploaded bytes (`client_total_bytes_uploaded`), only on `clientdbinfo`.
     pub total_bytes_uploaded: Option<u64>,
-    /// 累计下载字节（`client_total_bytes_downloaded`），仅 `clientdbinfo` 携带。
+    /// Total downloaded bytes (`client_total_bytes_downloaded`), only on `clientdbinfo`.
     pub total_bytes_downloaded: Option<u64>,
-    /// 本月上传字节（`client_month_bytes_uploaded`），仅 `clientdbinfo` 携带。
+    /// Uploaded bytes this month (`client_month_bytes_uploaded`), only on `clientdbinfo`.
     pub month_bytes_uploaded: Option<u64>,
-    /// 本月下载字节（`client_month_bytes_downloaded`），仅 `clientdbinfo` 携带。
+    /// Downloaded bytes this month (`client_month_bytes_downloaded`), only on `clientdbinfo`.
     pub month_bytes_downloaded: Option<u64>,
-    /// 当 `clientdblist` 请求 `-count` 时服务端汇报的总记录数（`count`）。
+    /// Total record count reported by the server when `clientdblist` is called with `-count` (`count`).
     pub total_count: Option<u64>,
 }
 
-/// `list_client_database` 分页参数（`clientdblist`）。
+/// `list_client_database` paging arguments (`clientdblist`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ClientDatabasePageOptions {
-    /// 起始偏移量（`start`）。
+    /// Start offset (`start`).
     pub start: Option<u64>,
-    /// 单页最大条数（`duration`）。
+    /// Maximum entries per page (`duration`).
     pub limit: Option<u64>,
-    /// 是否请求总记录数（`-count`）。
+    /// Whether to request the total count (`-count`).
     pub count: bool,
 }
 
-/// 分页遍历配置（对齐 `teamspeak-js` `PagingOptions`）。
+/// Paging traversal config (aligned with `teamspeak-js` `PagingOptions`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct PagingOptions {
-    /// 每页请求的记录条数（`duration`），默认 `100`，必须 `>= 1`。
+    /// Records requested per page (`duration`), default `100`, must be `>= 1`.
     pub page_size: u64,
 }
 
@@ -81,18 +81,18 @@ impl Default for PagingOptions {
     }
 }
 
-/// 离线客户端数据库可编辑属性（`clientdbedit`）。
+/// Editable offline client database properties (`clientdbedit`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ClientDatabaseEditOptions {
-    /// 客户端描述（`client_description`）；`Some("")` 表示清空，`None` 表示不发送。
+    /// Client description (`client_description`); `Some("")` clears it, `None` omits it.
     pub description: Option<String>,
 }
 
-/// 单条客户端自定义属性（`custominfo` / `customset` / `tokencustomset`）。
+/// One client custom property (`custominfo` / `customset` / `tokencustomset`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -103,7 +103,7 @@ pub struct CustomProperty {
     pub value: String,
 }
 
-/// `customsearch` 命中的客户端自定义属性条目。
+/// Client custom property entry returned by `customsearch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -153,7 +153,7 @@ pub(crate) fn build_list_client_database_command(options: ClientDatabasePageOpti
     build_command_owned("clientdblist", &params)
 }
 
-/// 读取一页离线客户端数据库记录（`clientdblist`）；1281 返回空列表。
+/// Read one page of offline client database records (`clientdblist`); 1281 returns an empty list.
 pub async fn list_client_database(
     client: &Client,
     options: ClientDatabasePageOptions,
@@ -172,10 +172,10 @@ pub async fn list_client_database(
     Ok(rows.iter().map(parse_database_entry).collect())
 }
 
-/// 离线客户端数据库按页懒加载迭代器，严格对齐上游 `iterateClientDatabase` / `pages()` 终止条件：
-/// - 服务端返回 1281（空结果）或空页时结束；
-/// - 服务端返回比之前更短的页时结束（首短页不直接终止，兼容服务端上限截断）；
-/// - 下一页首条 `database_id` 不大于上一页末条时结束，防止忽略 `start` 的服务端死循环。
+/// Lazy page iterator over the offline client database, matching upstream `iterateClientDatabase` / `pages()` termination:
+/// - stop on server error 1281 (empty result) or an empty page;
+/// - stop when the server returns a shorter page (a short first page alone does not stop it, so server-side cap truncation still works);
+/// - stop when the next page's first `database_id` is not greater than the previous page's last, which protects against a server that ignores `start`.
 pub struct ClientDatabasePager<'a> {
     client: &'a Client,
     page_size: u64,
@@ -204,7 +204,7 @@ impl<'a> ClientDatabasePager<'a> {
         })
     }
 
-    /// 拉取下一页数据库记录；遍历结束时返回 `Ok(None)`。
+    /// Fetch the next page; returns `Ok(None)` when the traversal ends.
     pub async fn next_page(&mut self) -> Result<Option<Vec<ClientDatabaseEntry>>, Error> {
         if self.done {
             return Ok(None);
@@ -237,7 +237,7 @@ impl<'a> ClientDatabasePager<'a> {
         Ok(Some(entries))
     }
 
-    /// 逐条读取下一条数据库记录，按需向服务端拉取下一页。
+    /// Read the next database record, fetching the next page on demand.
     pub async fn next(&mut self) -> Result<Option<ClientDatabaseEntry>, Error> {
         if let Some(item) = self.buffered.pop_front() {
             return Ok(Some(item));
@@ -249,7 +249,7 @@ impl<'a> ClientDatabasePager<'a> {
         Ok(self.buffered.pop_front())
     }
 
-    /// 消费整个分页器并返回全部剩余记录。
+    /// Consume the rest of the pager and return every remaining record.
     pub async fn collect_all(mut self) -> Result<Vec<ClientDatabaseEntry>, Error> {
         let mut all: Vec<ClientDatabaseEntry> = self.buffered.drain(..).collect();
         while let Some(mut page) = self.next_page().await? {
@@ -259,7 +259,7 @@ impl<'a> ClientDatabasePager<'a> {
     }
 }
 
-/// 创建离线客户端数据库分页遍历器（对齐上游 `iterateClientDatabase`）；`page_size == 0` 立即报错。
+/// Create an offline client database pager (aligned with upstream `iterateClientDatabase`); `page_size == 0` errors immediately.
 pub fn iterate_client_database<'a>(
     client: &'a Client,
     options: PagingOptions,
@@ -267,7 +267,7 @@ pub fn iterate_client_database<'a>(
     ClientDatabasePager::new(client, options)
 }
 
-/// 便捷拉取全部离线客户端数据库记录（内部驱动 [`iterate_client_database`]）。
+/// Convenience helper that reads every offline client database record (drives [`iterate_client_database`]).
 pub async fn list_all_client_database(
     client: &Client,
     options: PagingOptions,
@@ -307,12 +307,12 @@ async fn find_client_database_inner(
         .collect())
 }
 
-/// 按昵称通配符（SQL `%`）检索离线客户端 `cldbid` 列表（`clientdbfind`）；1281 返回空列表。
+/// Find offline client `cldbid`s by nickname wildcard (SQL `%`) (`clientdbfind`); 1281 returns an empty list.
 pub async fn find_client_database(client: &Client, pattern: &str) -> Result<Vec<u64>, Error> {
     find_client_database_inner(client, pattern, false).await
 }
 
-/// 按 UID 通配符（SQL `LIKE`，`-uid`）检索离线客户端 `cldbid` 列表（`clientdbfind -uid`）；1281 返回空列表。
+/// Find offline client `cldbid`s by UID wildcard (SQL `LIKE`, `-uid`) (`clientdbfind -uid`); 1281 returns an empty list.
 pub async fn find_client_database_by_uid(
     client: &Client,
     pattern: &str,
@@ -324,7 +324,7 @@ pub(crate) fn build_get_client_database_info_command(client_db_id: u64) -> Strin
     build_command_ordered("clientdbinfo", &[("cldbid", &client_db_id.to_string())])
 }
 
-/// 查询单条离线客户端详细数据库记录（`clientdbinfo`）。
+/// Read the full database record for one offline client (`clientdbinfo`).
 pub async fn get_client_database_info(
     client: &Client,
     client_db_id: u64,
@@ -352,7 +352,7 @@ pub(crate) fn build_edit_client_database_command(
     build_command_owned("clientdbedit", &params)
 }
 
-/// 修改离线客户端数据库记录（`clientdbedit`）。
+/// Edit an offline client database record (`clientdbedit`).
 pub async fn edit_client_database(
     client: &Client,
     client_db_id: u64,
@@ -366,7 +366,7 @@ pub(crate) fn build_delete_client_database_command(client_db_id: u64) -> String 
     build_command_ordered("clientdbdelete", &[("cldbid", &client_db_id.to_string())])
 }
 
-/// 永久删除离线客户端数据库记录（`clientdbdelete`）。
+/// Permanently delete an offline client database record (`clientdbdelete`).
 pub async fn delete_client_database(client: &Client, client_db_id: u64) -> Result<(), Error> {
     let cmd = build_delete_client_database_command(client_db_id);
     client.exec_command(&cmd, CMD_TIMEOUT_MS).await
@@ -389,7 +389,7 @@ pub(crate) fn build_set_custom_property_command(
     )
 }
 
-/// 设置或覆盖客户端自定义属性（`customset`）。
+/// Set or overwrite client custom properties (`customset`).
 pub async fn set_custom_property(
     client: &Client,
     client_db_id: u64,
@@ -407,7 +407,7 @@ pub(crate) fn build_delete_custom_property_command(client_db_id: u64, ident: &st
     )
 }
 
-/// 删除客户端自定义属性（`customdelete`）。
+/// Delete client custom properties (`customdelete`).
 pub async fn delete_custom_property(
     client: &Client,
     client_db_id: u64,
@@ -430,7 +430,7 @@ pub(crate) fn parse_custom_properties(rows: &[HashMap<String, String>]) -> Vec<C
         .collect()
 }
 
-/// 查询客户端全部自定义属性（`custominfo`）；无属性时服务端返回 512 或 1281，均转为 `Ok(vec![])`。
+/// Read all custom properties of a client (`custominfo`); the server reports 512 or 1281 when there are none, both mapped to `Ok(vec![])`.
 pub async fn get_custom_properties(
     client: &Client,
     client_db_id: u64,
@@ -452,7 +452,7 @@ pub async fn get_custom_properties(
     Ok(parse_custom_properties(&rows))
 }
 
-/// [`get_custom_properties`] 的上游对齐别名（对应 JS `listCustomProperties`）。
+/// Upstream-aligned alias of [`get_custom_properties`] (JS `listCustomProperties`).
 pub async fn list_custom_properties(
     client: &Client,
     client_db_id: u64,
@@ -476,7 +476,7 @@ pub(crate) fn parse_custom_property_matches(
         .collect()
 }
 
-/// 按键名 `ident` 与值通配符 `pattern` 检索所有客户端自定义属性（`customsearch`）；1281 返回空列表。
+/// Search all client custom properties by key `ident` and value wildcard `pattern` (`customsearch`); 1281 returns an empty list.
 pub async fn find_custom_property(
     client: &Client,
     ident: &str,

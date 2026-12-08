@@ -191,10 +191,9 @@ pub fn response_spec(command: &str) -> Option<ResponseSpec> {
         }
         "servergroupclientlist" => Some(echoing_spec(&["notifyservergroupclientlist"], &["sgid"])),
         "servergrouppermlist" => Some(echoing_spec(&["notifyservergrouppermlist"], &["sgid"])),
-        "servergroupsbyclientid" => Some(echoing_spec(
-            &["notifyservergroupsbyclientid"],
-            &["cldbid"],
-        )),
+        "servergroupsbyclientid" => {
+            Some(echoing_spec(&["notifyservergroupsbyclientid"], &["cldbid"]))
+        }
         "serverrequestconnectioninfo" => Some(inline_spec(&["notifyserverconnectioninfo"])),
         "servertemppasswordlist" => Some(inline_spec(&["notifyservertemppasswordlist"])),
         "setupstream" => Some(correlated_spec(
@@ -333,15 +332,13 @@ impl CommandTracker {
             .map(|c| c.name.as_str())
             .unwrap_or_else(|| first_row.split_whitespace().next().unwrap_or(""));
         let spec = response_spec(cmd_name);
-        let correlation = spec
-            .and_then(|s| s.correlated)
-            .and_then(|c| {
-                if c.key == "return_code" {
-                    None
-                } else {
-                    parsed.as_ref().and_then(|p| p.params.get(c.key).cloned())
-                }
-            });
+        let correlation = spec.and_then(|s| s.correlated).and_then(|c| {
+            if c.key == "return_code" {
+                None
+            } else {
+                parsed.as_ref().and_then(|p| p.params.get(c.key).cloned())
+            }
+        });
         let echo = spec
             .map(|s| {
                 s.echo_keys
@@ -1087,7 +1084,13 @@ mod tests {
 
         // Presign waits for error after notification (ends_command = false).
         let (rc4, mut rx4) = tracker.register_command("s3ft_getpresignedurl cid=1");
-        assert!(!response_spec("s3ft_getpresignedurl").unwrap().correlated.unwrap().ends_command);
+        assert!(
+            !response_spec("s3ft_getpresignedurl")
+                .unwrap()
+                .correlated
+                .unwrap()
+                .ends_command
+        );
         tracker.buffer_notification(
             "notify_presigned_urls",
             map(&[("return_code", &rc4.to_string()), ("url", "https://u")]),
@@ -1233,7 +1236,10 @@ mod tests {
         tracker.resolve(rc_list, None);
         let list_res = rx_list.try_recv().unwrap();
         assert_eq!(list_res.data.len(), 1);
-        assert_eq!(list_res.data[0].get("name").map(String::as_str), Some("right"));
+        assert_eq!(
+            list_res.data[0].get("name").map(String::as_str),
+            Some("right")
+        );
 
         let (rc_info, mut rx_info) = tracker.register_command("ftgetfileinfo cid=4 name=/a cpw=");
         tracker.buffer_notification("notifyfileinfo", map(&[("cid", "9"), ("size", "1")]));
@@ -1244,8 +1250,8 @@ mod tests {
         assert_eq!(info_res.data[0].get("size").map(String::as_str), Some("42"));
 
         // Multi-row correlated notification arriving AFTER error id=0 must keep row 1 (with url).
-        let (rc_s3, mut rx_s3) =
-            tracker.register_command("s3ft_getpresignedurl chid=1 chpw=|key=\\/a verb=PUT length=5");
+        let (rc_s3, mut rx_s3) = tracker
+            .register_command("s3ft_getpresignedurl chid=1 chpw=|key=\\/a verb=PUT length=5");
         tracker.resolve(rc_s3, None);
         assert!(rx_s3.try_recv().is_err());
         let rc_s = rc_s3.to_string();
@@ -1324,10 +1330,7 @@ mod tests {
             "notifymessage",
             map(&[("msgid", "6"), ("message", "wrong")]),
         );
-        tracker.buffer_notification(
-            "notifymessage",
-            map(&[("msgid", "7"), ("message", "body")]),
-        );
+        tracker.buffer_notification("notifymessage", map(&[("msgid", "7"), ("message", "body")]));
         tracker.resolve(rc4, None);
         assert_eq!(
             rx4.try_recv().unwrap().data,
