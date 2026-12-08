@@ -6522,3 +6522,1213 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
 
     http_task.abort();
 }
+
+#[tokio::test]
+async fn batch4_permissions_end_to_end() {
+    let client = Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "perm-bot".into(),
+        ClientOptions::default(),
+    );
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.crypt.crypto_init_complete = true;
+        inner.status = ClientStatus::Connected;
+        inner.cmd_track.signal_welcome_complete();
+    }
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let empty_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reset_via_notify = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sent_ref = Arc::clone(&sent);
+    let empty_ref = Arc::clone(&empty_mode);
+    let reset_ref = Arc::clone(&reset_via_notify);
+    let inner_ref = Arc::clone(&client.inner);
+    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+
+    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+        let sent_ref = Arc::clone(&sent_ref);
+        let empty_ref = Arc::clone(&empty_ref);
+        let reset_ref = Arc::clone(&reset_ref);
+        let inner_ref = Arc::clone(&inner_ref);
+        let sender = Arc::clone(&sender);
+        Box::pin(async move {
+            let clean = cmd
+                .rsplit_once(" return_code=")
+                .map(|(head, _)| head.to_string())
+                .unwrap_or_else(|| cmd.clone());
+            let rc = crate::command::parse_command(&cmd)
+                .and_then(|c| c.params.get("return_code").cloned())
+                .unwrap_or_default();
+            sent_ref.lock().unwrap().push(clean.clone());
+            let mut inner = inner_ref.lock().unwrap();
+
+            let is_empty = empty_ref.load(std::sync::atomic::Ordering::Acquire);
+            if is_empty
+                && (clean == "permissionlist"
+                    || clean.starts_with("permfind ")
+                    || clean.starts_with("permoverview ")
+                    || clean.starts_with("servergrouppermlist ")
+                    || clean.starts_with("channelgrouppermlist ")
+                    || clean.starts_with("channelpermlist ")
+                    || clean.starts_with("clientpermlist ")
+                    || clean.starts_with("channelclientpermlist "))
+            {
+                inner.handle_command_lines(
+                    &format!("error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"),
+                    &sender,
+                );
+                return Ok(());
+            }
+
+            if clean == "permissionlist" {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifypermissionlist group_id_end=0|permname=b_first permdesc=First|permname=i_second permdesc=Second\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "permidgetbyname permsid=i_client_talk_power" {
+                inner.handle_command_lines(
+                    &format!(
+                        "permsid=i_client_talk_power permid=204\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "permidgetbyname permsid=missing_ok" {
+                inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+            } else if clean == "permidgetbyname permsid=unknown_err" {
+                inner.handle_command_lines(
+                    &format!("error id=2562 msg=invalid\\spermission\\sID return_code={rc}"),
+                    &sender,
+                );
+            } else if clean.starts_with("permidgetbyname permsid=a|permsid=b") {
+                inner.handle_command_lines(
+                    &format!(
+                        "permsid=a permid=10|permsid=b permid=20\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean.starts_with("permfind ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifypermfind t=0 id1=6 id2=0 p=204|t=3 id1=2 id2=5 p=204\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "permget permsid=i_client_move_power" {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifypermget permsid=i_client_move_power permid=204 permvalue=75\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "permget permid=204" {
+                // TS3 voice protocol sends nameless row.
+                inner.handle_command_lines(
+                    &format!(
+                        "permsid=i_client_move_power permid=204 permvalue=75\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "permget permsid=a_name|permsid=c_name" {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifypermget permsid=a_name permid=1 permvalue=10|permsid=c_name permid=3 permvalue=30\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "permget permid=2|permid=4|permid=2" {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifypermget permsid=b_id permid=2 permvalue=20|permsid=d_id permid=4 permvalue=40|permsid=b_id permid=2 permvalue=20\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "permget permsid=short_a|permsid=short_b" {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifypermget permsid=short_a permid=1 permvalue=1\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean.starts_with("permoverview ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifypermoverview t=0 id1=6 id2=0 p=25 v=75 n=0 s=1\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "permreset" {
+                if reset_ref.load(std::sync::atomic::Ordering::Acquire) {
+                    inner.handle_command_lines(
+                        &format!(
+                            "notifytokenadd token=reset-via-notify\n\
+                             error id=0 msg=ok return_code={rc}"
+                        ),
+                        &sender,
+                    );
+                } else {
+                    inner.handle_command_lines(
+                        &format!(
+                            "token=reset-plain-token\n\
+                             error id=0 msg=ok return_code={rc}"
+                        ),
+                        &sender,
+                    );
+                }
+            } else if clean.starts_with("servergrouppermlist ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyservergrouppermlist sgid=99 permsid=wrong permvalue=1|\
+                         sgid=6 permsid=i_icon_id permvalue=42 permnegated=1 permskip=1\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean.starts_with("channelgrouppermlist ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifychannelgrouppermlist cgid=4 permid=86 permvalue=50 permnegated=0 permskip=0\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean.starts_with("channelpermlist ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifychannelpermlist cid=2 permsid=i_channel_needed_join_power permvalue=25\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean.starts_with("clientpermlist ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyclientpermlist cldbid=3 permid=12 permvalue=5 permskip=1\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean.starts_with("channelclientpermlist ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifychannelclientpermlist cid=2 cldbid=3 permsid=b_channel_join_permanent permvalue=1\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else {
+                inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+            }
+            Ok(())
+        })
+    });
+
+    // Global queries & reset
+    let cat = client.list_permissions().await.unwrap();
+    assert_eq!(cat.len(), 2);
+    assert_eq!(cat[0].id, 1);
+    assert_eq!(cat[0].name, "b_first");
+    assert_eq!(cat[1].id, 2);
+
+    assert_eq!(
+        client
+            .get_permission_id_by_name("i_client_talk_power")
+            .await
+            .unwrap(),
+        Some(204)
+    );
+    assert_eq!(
+        client.get_permission_id_by_name("missing_ok").await.unwrap(),
+        None
+    );
+    assert!(
+        client
+            .get_permission_id_by_name("unknown_err")
+            .await
+            .unwrap_err()
+            .is_server_error_code(crate::ErrorCode::PermissionInvalidPermID)
+    );
+    assert_eq!(
+        client.get_permission_ids_by_name(&["a", "b"]).await.unwrap(),
+        vec![
+            crate::PermissionIdMapping {
+                name: "a".into(),
+                id: 10,
+            },
+            crate::PermissionIdMapping {
+                name: "b".into(),
+                id: 20,
+            },
+        ]
+    );
+    assert!(
+        client
+            .get_permission_ids_by_name::<&str>(&[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let locs = client.find_permission(204u32).await.unwrap();
+    assert_eq!(
+        locs,
+        vec![
+            crate::PermissionLocation::ServerGroup {
+                server_group_id: 6,
+                permission_id: 204,
+            },
+            crate::PermissionLocation::ChannelGroup {
+                channel_id: 2,
+                channel_group_id: 5,
+                permission_id: 204,
+            },
+        ]
+    );
+
+    let own_by_name = client
+        .get_own_permission("i_client_move_power")
+        .await
+        .unwrap();
+    assert_eq!(own_by_name.id, 204);
+    assert_eq!(own_by_name.value, 75);
+    let own_by_id = client.get_own_permission(204u32).await.unwrap();
+    assert_eq!(own_by_id.name, "i_client_move_power");
+
+    // Mixed get_own_permissions splits into 2 commands and restores caller order.
+    let mixed = client
+        .get_own_permissions(&[
+            2u32.into(),
+            "a_name".into(),
+            4u32.into(),
+            "c_name".into(),
+            2u32.into(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        mixed.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        vec!["b_id", "a_name", "d_id", "c_name", "b_id"]
+    );
+    assert!(
+        client
+            .get_own_permissions(&["short_a".into(), "short_b".into()])
+            .await
+            .is_err()
+    );
+
+    let ov = client.get_permission_overview(1, 3).await.unwrap();
+    assert_eq!(ov.len(), 1);
+    assert_eq!(ov[0].value, 75);
+    assert!(ov[0].skip);
+
+    assert_eq!(
+        client.reset_permissions().await.unwrap(),
+        "reset-plain-token"
+    );
+    reset_via_notify.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        client.reset_permissions().await.unwrap(),
+        "reset-via-notify"
+    );
+
+    // All 5 entity permlists (with echo filtering verified on servergrouppermlist).
+    let sg_perms = client
+        .list_server_group_permissions(6, crate::PermissionListOptions { permsid: true })
+        .await
+        .unwrap();
+    assert_eq!(sg_perms.len(), 1);
+    assert_eq!(sg_perms[0].permission, crate::PermissionKey::from("i_icon_id"));
+    assert!(sg_perms[0].negated && sg_perms[0].skip);
+
+    assert_eq!(
+        client
+            .list_channel_group_permissions(4, crate::PermissionListOptions::default())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        client
+            .list_channel_permissions(2, crate::PermissionListOptions { permsid: true })
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        client
+            .list_client_permissions(3, crate::PermissionListOptions::default())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        client
+            .list_channel_client_permissions(2, 3, crate::PermissionListOptions { permsid: true })
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Single & batch add/delete across all 6 entity/ByType kinds.
+    client
+        .add_server_group_permission(
+            6,
+            "i_client_talk_power",
+            75,
+            crate::ServerGroupPermissionOptions {
+                negated: true,
+                skip: false,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .add_server_group_permissions(
+            6,
+            &[crate::ServerGroupPermissionValue::new(
+                "i_client_talk_power",
+                75,
+                false,
+                true,
+            )],
+            BatchOptions {
+                continue_on_error: true,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .delete_server_group_permission(6, "i_client_talk_power")
+        .await
+        .unwrap();
+    client
+        .delete_server_group_permissions(
+            6,
+            &["i_client_talk_power".into()],
+            BatchOptions {
+                continue_on_error: true,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .add_server_group_permission_by_type(
+            crate::GroupAutoUpdateType::ServerAdmin,
+            "i_client_talk_power",
+            75,
+            crate::ServerGroupPermissionOptions::default(),
+        )
+        .await
+        .unwrap();
+    client
+        .add_server_group_permissions_by_type(
+            crate::GroupAutoUpdateType::QueryGuest,
+            &[crate::ServerGroupPermissionValue::new(7u32, 1, false, false)],
+        )
+        .await
+        .unwrap();
+    client
+        .delete_server_group_permission_by_type(crate::GroupAutoUpdateType::ServerAdmin, 7u32)
+        .await
+        .unwrap();
+    client
+        .delete_server_group_permissions_by_type(
+            crate::GroupAutoUpdateType::QueryGuest,
+            &[7u32.into()],
+        )
+        .await
+        .unwrap();
+    client
+        .add_channel_group_permission(4, "i_client_talk_power", 50)
+        .await
+        .unwrap();
+    client
+        .add_channel_group_permissions(
+            4,
+            &[crate::PermissionValue::new("i_client_talk_power", 50)],
+            BatchOptions::default(),
+        )
+        .await
+        .unwrap();
+    client
+        .delete_channel_group_permission(4, "i_client_talk_power")
+        .await
+        .unwrap();
+    client
+        .delete_channel_group_permissions(
+            4,
+            &["i_client_talk_power".into()],
+            BatchOptions {
+                continue_on_error: true,
+            },
+        )
+        .await
+        .unwrap();
+    client.add_channel_permission(2, 86u32, 10).await.unwrap();
+    client
+        .add_channel_permissions(
+            2,
+            &[crate::PermissionValue::new(86u32, 10)],
+            BatchOptions::default(),
+        )
+        .await
+        .unwrap();
+    client.delete_channel_permission(2, 86u32).await.unwrap();
+    client
+        .delete_channel_permissions(2, &[86u32.into()])
+        .await
+        .unwrap();
+    client
+        .add_client_permission(
+            3,
+            "i_client_talk_power",
+            20,
+            crate::ClientPermissionOptions { skip: true },
+        )
+        .await
+        .unwrap();
+    client
+        .add_client_permissions(
+            3,
+            &[crate::ClientPermissionValue::new(
+                "i_client_talk_power",
+                20,
+                true,
+            )],
+            BatchOptions {
+                continue_on_error: true,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .delete_client_permission(3, "i_client_talk_power")
+        .await
+        .unwrap();
+    client
+        .delete_client_permissions(3, &["i_client_talk_power".into()])
+        .await
+        .unwrap();
+    client
+        .add_channel_client_permission(2, 3, "i_client_talk_power", 30)
+        .await
+        .unwrap();
+    client
+        .add_channel_client_permissions(
+            2,
+            3,
+            &[crate::PermissionValue::new("i_client_talk_power", 30)],
+            BatchOptions {
+                continue_on_error: true,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .delete_channel_client_permission(2, 3, "i_client_talk_power")
+        .await
+        .unwrap();
+    client
+        .delete_channel_client_permissions(2, 3, &["i_client_talk_power".into()])
+        .await
+        .unwrap();
+
+    // 1281 empty fallbacks across every permission list / find / overview.
+    empty_mode.store(true, std::sync::atomic::Ordering::Release);
+    assert!(client.list_permissions().await.unwrap().is_empty());
+    assert!(client.find_permission(204u32).await.unwrap().is_empty());
+    assert!(client.get_permission_overview(1, 3).await.unwrap().is_empty());
+    assert!(
+        client
+            .list_server_group_permissions(6, crate::PermissionListOptions::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        client
+            .list_channel_group_permissions(4, crate::PermissionListOptions::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        client
+            .list_channel_permissions(2, crate::PermissionListOptions::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        client
+            .list_client_permissions(3, crate::PermissionListOptions::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        client
+            .list_channel_client_permissions(2, 3, crate::PermissionListOptions::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
+    let client = Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "db-bot".into(),
+        ClientOptions::default(),
+    );
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.crypt.crypto_init_complete = true;
+        inner.status = ClientStatus::Connected;
+        inner.cmd_track.signal_welcome_complete();
+    }
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let db_mode = Arc::new(Mutex::new(String::from("1281_end")));
+    let sent_ref = Arc::clone(&sent);
+    let db_mode_ref = Arc::clone(&db_mode);
+    let inner_ref = Arc::clone(&client.inner);
+    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+
+    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+        let sent_ref = Arc::clone(&sent_ref);
+        let db_mode_ref = Arc::clone(&db_mode_ref);
+        let inner_ref = Arc::clone(&inner_ref);
+        let sender = Arc::clone(&sender);
+        Box::pin(async move {
+            let clean = cmd
+                .rsplit_once(" return_code=")
+                .map(|(head, _)| head.to_string())
+                .unwrap_or_else(|| cmd.clone());
+            let rc = crate::command::parse_command(&cmd)
+                .and_then(|c| c.params.get("return_code").cloned())
+                .unwrap_or_default();
+            sent_ref.lock().unwrap().push(clean.clone());
+            let mut inner = inner_ref.lock().unwrap();
+
+            if clean.starts_with("clientdblist") {
+                let mode = db_mode_ref.lock().unwrap().clone();
+                match mode.as_str() {
+                    "1281_end" => match clean.as_str() {
+                        "clientdblist start=0 duration=2" => {
+                            inner.handle_command_lines(
+                                &format!(
+                                    "notifyclientdblist cldbid=1 client_nickname=c1|cldbid=2 client_nickname=c2\n\
+                                     error id=0 msg=ok return_code={rc}"
+                                ),
+                                &sender,
+                            );
+                        }
+                        "clientdblist start=2 duration=2" => {
+                            inner.handle_command_lines(
+                                &format!(
+                                    "notifyclientdblist cldbid=3 client_nickname=c3|cldbid=4 client_nickname=c4\n\
+                                     error id=0 msg=ok return_code={rc}"
+                                ),
+                                &sender,
+                            );
+                        }
+                        _ => {
+                            inner.handle_command_lines(
+                                &format!("error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"),
+                                &sender,
+                            );
+                        }
+                    },
+                    "short_cap" => match clean.as_str() {
+                        "clientdblist start=0 duration=100" => {
+                            inner.handle_command_lines(
+                                &format!(
+                                    "notifyclientdblist cldbid=1 client_nickname=c1|cldbid=2 client_nickname=c2\n\
+                                     error id=0 msg=ok return_code={rc}"
+                                ),
+                                &sender,
+                            );
+                        }
+                        "clientdblist start=2 duration=100" => {
+                            inner.handle_command_lines(
+                                &format!(
+                                    "notifyclientdblist cldbid=3 client_nickname=c3|cldbid=4 client_nickname=c4\n\
+                                     error id=0 msg=ok return_code={rc}"
+                                ),
+                                &sender,
+                            );
+                        }
+                        _ => {
+                            inner.handle_command_lines(
+                                &format!(
+                                    "notifyclientdblist cldbid=5 client_nickname=c5\n\
+                                     error id=0 msg=ok return_code={rc}"
+                                ),
+                                &sender,
+                            );
+                        }
+                    },
+                    "stagnant" => {
+                        inner.handle_command_lines(
+                            &format!(
+                                "notifyclientdblist cldbid=1 client_nickname=c1|cldbid=2 client_nickname=c2\n\
+                                 error id=0 msg=ok return_code={rc}"
+                            ),
+                            &sender,
+                        );
+                    }
+                    "err_page2" => {
+                        if clean.contains("start=0") {
+                            inner.handle_command_lines(
+                                &format!(
+                                    "notifyclientdblist cldbid=1 client_nickname=c1|cldbid=2 client_nickname=c2\n\
+                                     error id=0 msg=ok return_code={rc}"
+                                ),
+                                &sender,
+                            );
+                        } else {
+                            inner.handle_command_lines(
+                                &format!("error id=2568 msg=insufficient\\sclient\\spermissions return_code={rc}"),
+                                &sender,
+                            );
+                        }
+                    }
+                    _ => {
+                        inner.handle_command_lines(
+                            &format!(
+                                "notifyclientdblist cldbid=3 client_nickname=admin client_login_name=svc count=42\n\
+                                 error id=0 msg=ok return_code={rc}"
+                            ),
+                            &sender,
+                        );
+                    }
+                }
+            } else if clean == "clientdbfind pattern=Alice%" {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyclientdbfind cldbid=9|cldbid=12\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "clientdbfind pattern=nobody -uid" {
+                inner.handle_command_lines(
+                    &format!("error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"),
+                    &sender,
+                );
+            } else if clean == "clientdbinfo cldbid=14" {
+                inner.handle_command_lines(
+                    &format!(
+                        "client_unique_identifier=u14= client_nickname=Bob client_flag_avatar=abc client_total_bytes_uploaded=10\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "custominfo cldbid=1" {
+                inner.handle_command_lines(
+                    &format!(
+                        "cldbid=1 ident=zz_a value=hello\\sworld|ident=zz_pipe value=a\\pb\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "custominfo cldbid=2" {
+                inner.handle_command_lines(
+                    &format!("error id=512 msg=invalid\\sclientID return_code={rc}"),
+                    &sender,
+                );
+            } else if clean == "custominfo cldbid=3" {
+                inner.handle_command_lines(
+                    &format!("error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"),
+                    &sender,
+                );
+            } else if clean == "customsearch ident=q pattern=%" {
+                inner.handle_command_lines(
+                    &format!(
+                        "cldbid=13 ident=q value=a|cldbid=14 ident=q value=b\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "customsearch ident=none pattern=%" {
+                inner.handle_command_lines(
+                    &format!("error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"),
+                    &sender,
+                );
+            } else if clean == "whoami" {
+                inner.handle_command_lines(
+                    &format!(
+                        "virtualserver_status=online virtualserver_id=1 virtualserver_port=9987 client_id=42 client_channel_id=3 client_nickname=Bot client_database_id=9 virtualserver_uuid=ef59 client_origin_server_id=2\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "version" {
+                inner.handle_command_lines(
+                    &format!(
+                        "version=6.0.0-beta13.1 build=12345 platform=Linux\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else {
+                inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+            }
+            Ok(())
+        })
+    });
+
+    // Reject page_size == 0 before sending.
+    assert!(
+        client
+            .iterate_client_database(crate::PagingOptions { page_size: 0 })
+            .is_err()
+    );
+    assert!(sent.lock().unwrap().is_empty());
+
+    // 1. Paging walks until 1281.
+    let mut pager = client
+        .iterate_client_database(crate::PagingOptions { page_size: 2 })
+        .unwrap();
+    let mut ids = Vec::new();
+    while let Some(entry) = pager.next().await.unwrap() {
+        ids.push(entry.database_id);
+    }
+    assert_eq!(ids, vec![1, 2, 3, 4]);
+
+    // 2. Short first page (server capped to 2 despite page_size=100) keeps going and stops on page of len 1.
+    *db_mode.lock().unwrap() = "short_cap".into();
+    let all = client
+        .list_all_client_database(crate::PagingOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        all.iter().map(|e| e.database_id).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+
+    // 3. Stagnant server ignoring `start` stops after 2 requests instead of infinite looping.
+    *db_mode.lock().unwrap() = "stagnant".into();
+    let before = sent.lock().unwrap().len();
+    let stagnant = client
+        .list_all_client_database(crate::PagingOptions { page_size: 2 })
+        .await
+        .unwrap();
+    assert_eq!(
+        stagnant.iter().map(|e| e.database_id).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(sent.lock().unwrap().len() - before, 2);
+
+    // 4. Non-1281 error propagates mid-walk.
+    *db_mode.lock().unwrap() = "err_page2".into();
+    let mut err_pager = client
+        .iterate_client_database(crate::PagingOptions { page_size: 2 })
+        .unwrap();
+    assert_eq!(err_pager.next_page().await.unwrap().unwrap().len(), 2);
+    assert!(
+        err_pager
+            .next_page()
+            .await
+            .unwrap_err()
+            .is_server_error_code(crate::ErrorCode::PermissionsClientInsufficient)
+    );
+
+    // 5. list_client_database with -count + find / info / edit / delete.
+    *db_mode.lock().unwrap() = "count".into();
+    let counted = client
+        .list_client_database(crate::ClientDatabasePageOptions {
+            start: Some(0),
+            limit: Some(10),
+            count: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(counted[0].total_count, Some(42));
+    assert_eq!(counted[0].login_name.as_deref(), Some("svc"));
+
+    assert_eq!(
+        client.find_client_database("Alice%").await.unwrap(),
+        vec![9, 12]
+    );
+    assert!(
+        client
+            .find_client_database_by_uid("nobody")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let info = client.get_client_database_info(14).await.unwrap();
+    assert_eq!(info.database_id, 14);
+    assert_eq!(info.avatar_hash.as_deref(), Some("abc"));
+    assert_eq!(info.total_bytes_uploaded, Some(10));
+    client
+        .edit_client_database(
+            14,
+            &crate::ClientDatabaseEditOptions {
+                description: Some("note".into()),
+            },
+        )
+        .await
+        .unwrap();
+    client.delete_client_database(14).await.unwrap();
+
+    // 6. Custom properties (including 512 and 1281 empty fallbacks).
+    client
+        .set_custom_property(1, "zz_a", "hello world")
+        .await
+        .unwrap();
+    client.delete_custom_property(1, "zz_a").await.unwrap();
+    assert_eq!(
+        client.get_custom_properties(1).await.unwrap(),
+        vec![
+            crate::CustomProperty {
+                ident: "zz_a".into(),
+                value: "hello world".into(),
+            },
+            crate::CustomProperty {
+                ident: "zz_pipe".into(),
+                value: "a|b".into(),
+            },
+        ]
+    );
+    assert!(client.get_custom_properties(2).await.unwrap().is_empty());
+    assert!(client.list_custom_properties(3).await.unwrap().is_empty());
+    assert_eq!(
+        client.find_custom_property("q", "%").await.unwrap().len(),
+        2
+    );
+    assert!(
+        client
+            .find_custom_property("none", "%")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 7. who_am_i & get_version.
+    let me = client.who_am_i().await.unwrap();
+    assert_eq!(me.client_id, 42);
+    assert_eq!(me.channel_id, 3);
+    assert_eq!(me.database_id, 9);
+    assert_eq!(me.server_uuid.as_deref(), Some("ef59"));
+    assert_eq!(me.origin_server_id, 2);
+
+    let ver = client.get_version().await.unwrap();
+    assert_eq!(ver.version, "6.0.0-beta13.1");
+    assert_eq!(ver.build, 12345);
+    assert_eq!(ver.platform, "Linux");
+}
+
+#[tokio::test]
+async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_end() {
+    let client = Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "cred-bot".into(),
+        ClientOptions::default(),
+    );
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.crypt.crypto_init_complete = true;
+        inner.status = ClientStatus::Connected;
+        inner.cmd_track.signal_welcome_complete();
+    }
+
+    let empty_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let empty_ref = Arc::clone(&empty_mode);
+    let sent_ref = Arc::clone(&sent);
+    let inner_ref = Arc::clone(&client.inner);
+    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+
+    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+        let empty_ref = Arc::clone(&empty_ref);
+        let sent_ref = Arc::clone(&sent_ref);
+        let inner_ref = Arc::clone(&inner_ref);
+        let sender = Arc::clone(&sender);
+        Box::pin(async move {
+            let clean = cmd
+                .rsplit_once(" return_code=")
+                .map(|(head, _)| head.to_string())
+                .unwrap_or_else(|| cmd.clone());
+            let rc = crate::command::parse_command(&cmd)
+                .and_then(|c| c.params.get("return_code").cloned())
+                .unwrap_or_default();
+            sent_ref.lock().unwrap().push(clean.clone());
+            let mut inner = inner_ref.lock().unwrap();
+
+            if empty_ref.load(std::sync::atomic::Ordering::Acquire)
+                && (clean == "privilegekeylist"
+                    || clean == "servertemppasswordlist"
+                    || clean.starts_with("apikeylist")
+                    || clean == "messagelist"
+                    || clean.starts_with("complainlist")
+                    || clean.starts_with("logview"))
+            {
+                inner.handle_command_lines(
+                    &format!("error id=1281 msg=database\\sempty\\sresult\\sset return_code={rc}"),
+                    &sender,
+                );
+                return Ok(());
+            }
+
+            if clean.starts_with("privilegekeyadd ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifytokenadd token=TOK-123\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "privilegekeylist" {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifytokenlist token=TOK-123 token_type=0 token_id1=6 token_id2=0 token_description=admin token_created=1700000000 token_customset=ident=a\\svalue=Sven\\\\sPaulsen\\\\p\\pident=b\\svalue=\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "servertemppasswordlist" {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyservertemppasswordlist pw_clear=temp123 desc=guest nickname=Admin uid=adm= start=1700000000 end=1700003600 tcid=2 tcpw=chanpw\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean.starts_with("apikeyadd ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyapikeyadd apikey=SECRET-KEY id=3 sid=1 cldbid=8 scope=manage created_at=1792224713 expires_at=1792224713 time_left=unlimited custom_id=cid\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean.starts_with("apikeylist") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyapikeylist id=3 sid=1 cldbid=8 scope=read created_at=1792224713 expires_at=1792311113 time_left=86399|id=4 sid=1 cldbid=8 scope=manage created_at=1792224713 expires_at=1792224713 time_left=unlimited\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean.starts_with("clientsetserverquerylogin ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyclientserverqueryloginpassword client_login_password=+3ESzOM3\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "messagelist" {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifymessagelist msgid=5 cluid=u1= subject=Hi timestamp=1700000000 flag_read=0\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean == "messageget msgid=5" {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifymessage msgid=5 cluid=u1= subject=Hi message=Hello\\sworld timestamp=1700000000 flag_read=1\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean.starts_with("complainlist") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifycomplainlist tcldbid=7 tname=Target fcldbid=3 fname=Reporter message=spam timestamp=1700000000\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else if clean.starts_with("logview ") {
+                inner.handle_command_lines(
+                    &format!(
+                        "notifyserverlog last_pos=14982 file_size=15302 l=line\\sone|l=line\\stwo\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
+            } else {
+                inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc}"), &sender);
+            }
+            Ok(())
+        })
+    });
+
+    // Privilege keys
+    let custom_set = vec![
+        crate::CustomProperty {
+            ident: "a".into(),
+            value: "Sven Paulsen|".into(),
+        },
+        crate::CustomProperty {
+            ident: "b".into(),
+            value: String::new(),
+        },
+    ];
+    let tok = client
+        .add_privilege_key(
+            &crate::PrivilegeKeyOptions::server_group(6)
+                .with_description("admin")
+                .with_custom_set(custom_set.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok, "TOK-123");
+    let keys = client.list_privilege_keys().await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].server_group_id, Some(6));
+    assert_eq!(keys[0].custom_set, custom_set);
+    client.use_privilege_key(&tok).await.unwrap();
+    client.delete_privilege_key(&tok).await.unwrap();
+
+    // Temp passwords
+    client
+        .add_temp_password(&crate::TempPasswordOptions {
+            password: "temp123".into(),
+            description: "guest".into(),
+            duration_ms: 500,
+            target_channel_id: Some(2),
+            target_channel_password: Some("secret".into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        sent.lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("pw=temp123 desc=guest duration=1 tcid=2 tcpw=5en6G6MezRroT3XKqkdPOmY\\/BfQ=")
+    );
+    let tps = client.list_temp_passwords().await.unwrap();
+    assert_eq!(tps.len(), 1);
+    assert_eq!(tps[0].password, "temp123");
+    assert_eq!(tps[0].target_channel_password, "chanpw");
+    client.delete_temp_password("temp123").await.unwrap();
+
+    // API keys & query login
+    let created = client
+        .add_api_key(
+            crate::ApiKeyScope::Manage,
+            crate::ApiKeyOptions {
+                lifetime_days: Some(0),
+                owner_database_id: Some(8),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.key, "SECRET-KEY");
+    assert_eq!(created.expires_at_ms, None);
+    assert_eq!(created.remaining_ms, None);
+    let filtered = client
+        .list_api_keys(crate::ApiKeyListOptions {
+            owner: Some(crate::ApiKeyOwner::All),
+            scope: Some(crate::ApiKeyScope::Manage),
+            start: Some(0),
+            limit: Some(10),
+            count: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, 4);
+    client.delete_api_key(4).await.unwrap();
+    assert_eq!(client.set_query_login("my bot").await.unwrap(), "+3ESzOM3");
+
+    // Offline messages
+    let msgs = client.list_messages().await.unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(!msgs[0].is_read);
+    let full_msg = client.get_message(5).await.unwrap();
+    assert_eq!(full_msg.message, "Hello world");
+    assert!(full_msg.is_read);
+    client
+        .send_offline_message("u1=", "Re: Hi", "Back soon")
+        .await
+        .unwrap();
+    client
+        .update_message_flag(5, crate::MessageFlags { read: true })
+        .await
+        .unwrap();
+    client.delete_message(5).await.unwrap();
+
+    // Complaints
+    let comps = client
+        .list_complaints(crate::ComplaintListOptions {
+            target_client_db_id: Some(7),
+        })
+        .await
+        .unwrap();
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0].message, "spam");
+    client.add_complaint(7, "spam").await.unwrap();
+    client.delete_complaint(7, 3).await.unwrap();
+    client.delete_all_complaints(7).await.unwrap();
+
+    // Server log
+    let log = client
+        .view_log(crate::LogViewOptions {
+            lines: Some(2),
+            reverse: true,
+            instance: false,
+            begin_pos: Some(0),
+        })
+        .await
+        .unwrap();
+    assert_eq!(log.lines, vec!["line one", "line two"]);
+    assert_eq!(log.last_position, 14_982);
+    assert_eq!(log.file_size, 15_302);
+    client
+        .add_log(crate::LogLevel::Info, "bot started")
+        .await
+        .unwrap();
+
+    // 1281 empty fallbacks across credentials, messages, complaints, and logview.
+    empty_mode.store(true, std::sync::atomic::Ordering::Release);
+    assert!(client.list_privilege_keys().await.unwrap().is_empty());
+    assert!(client.list_temp_passwords().await.unwrap().is_empty());
+    assert!(
+        client
+            .list_api_keys(crate::ApiKeyListOptions::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(client.list_messages().await.unwrap().is_empty());
+    assert!(
+        client
+            .list_complaints(crate::ComplaintListOptions::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        client.view_log(crate::LogViewOptions::default()).await.unwrap(),
+        crate::LogPage::default()
+    );
+}

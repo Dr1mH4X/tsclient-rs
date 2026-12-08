@@ -10,6 +10,10 @@ use crate::types::AbortSignal;
 const P256_SCALAR_SIZE: usize = 32;
 const P256_UNCOMPRESSED_KEY_SIZE: usize = 65;
 
+/// Highest possible identity security level (SHA-1 digest width in bits = 160),
+/// matching `teamspeak-js` `MAX_SECURITY_LEVEL`.
+pub const MAX_SECURITY_LEVEL: u32 = 160;
+
 /// Hash algorithm a server uses for `client_unique_identifier`.
 ///
 /// TeamSpeak 3 hashes the canonical public key with SHA-1 (20 bytes);

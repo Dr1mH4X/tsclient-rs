@@ -9,6 +9,7 @@ use crate::command::{build_command_ordered, build_command_owned, build_command_r
 use crate::helpers;
 use crate::types::{
     BanAddOptions, BanClientOptions, BanClientsOptions, BanCriteria, BanEntry, BanListOptions,
+    LogLevel,
 };
 
 use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS};
@@ -242,6 +243,359 @@ pub async fn delete_all_bans(client: &Client) -> Result<(), Error> {
     client.exec_command("bandelall", CMD_TIMEOUT_MS).await
 }
 
+// ---- Complaints ------------------------------------------------------------
+
+/// 针对某客户端的一条投诉记录（`complainlist`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct Complaint {
+    pub target_database_id: u64,
+    pub target_name: String,
+    pub from_database_id: u64,
+    pub from_name: String,
+    pub message: String,
+    pub created_at_ms: Option<i64>,
+}
+
+/// `list_complaints` 过滤选项（`complainlist`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ComplaintListOptions {
+    /// 仅列出针对指定客户端的投诉（`tcldbid`）；`None` 或 `Some(0)` 列出全部。
+    pub target_client_db_id: Option<u64>,
+}
+
+pub(crate) fn parse_complaint(row: &HashMap<String, String>) -> Complaint {
+    let get = |k: &str| row.get(k).map(String::as_str).unwrap_or("");
+    Complaint {
+        target_database_id: helpers::parse_u64(get("tcldbid")),
+        target_name: get("tname").to_string(),
+        from_database_id: helpers::parse_u64(get("fcldbid")),
+        from_name: get("fname").to_string(),
+        message: get("message").to_string(),
+        created_at_ms: crate::view::parse_timestamp_ms(get("timestamp")),
+    }
+}
+
+pub(crate) fn build_list_complaints_command(options: ComplaintListOptions) -> String {
+    let mut params: Vec<(String, String)> = Vec::new();
+    if let Some(target) = options.target_client_db_id
+        && target > 0
+    {
+        params.push(("tcldbid".into(), target.to_string()));
+    }
+    build_command_owned("complainlist", &params)
+}
+
+/// 列出服务器投诉记录（`complainlist`），支持按 `target_client_db_id` 过滤；1281 返回空列表。
+pub async fn list_complaints(
+    client: &Client,
+    options: ComplaintListOptions,
+) -> Result<Vec<Complaint>, Error> {
+    let cmd = build_list_complaints_command(options);
+    let rows = match client
+        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(rows.iter().map(parse_complaint).collect())
+}
+
+pub(crate) fn build_add_complaint_command(target_client_db_id: u64, message: &str) -> String {
+    build_command_ordered(
+        "complainadd",
+        &[
+            ("tcldbid", &target_client_db_id.to_string()),
+            ("message", message),
+        ],
+    )
+}
+
+/// 向服务端提交针对指定客户端的投诉（`complainadd`）。
+pub async fn add_complaint(
+    client: &Client,
+    target_client_db_id: u64,
+    message: &str,
+) -> Result<(), Error> {
+    let cmd = build_add_complaint_command(target_client_db_id, message);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+pub(crate) fn build_delete_complaint_command(
+    target_client_db_id: u64,
+    from_client_db_id: u64,
+) -> String {
+    build_command_ordered(
+        "complaindel",
+        &[
+            ("tcldbid", &target_client_db_id.to_string()),
+            ("fcldbid", &from_client_db_id.to_string()),
+        ],
+    )
+}
+
+/// 撤销单条投诉（`complaindel`）。
+pub async fn delete_complaint(
+    client: &Client,
+    target_client_db_id: u64,
+    from_client_db_id: u64,
+) -> Result<(), Error> {
+    let cmd = build_delete_complaint_command(target_client_db_id, from_client_db_id);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+pub(crate) fn build_delete_all_complaints_command(target_client_db_id: u64) -> String {
+    build_command_ordered(
+        "complaindelall",
+        &[("tcldbid", &target_client_db_id.to_string())],
+    )
+}
+
+/// 清除针对指定客户端的全部投诉（`complaindelall`）。
+pub async fn delete_all_complaints(
+    client: &Client,
+    target_client_db_id: u64,
+) -> Result<(), Error> {
+    let cmd = build_delete_all_complaints_command(target_client_db_id);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+// ---- Offline messages ------------------------------------------------------
+
+/// 离线信箱消息条目（`messagelist` / `messageget`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct OfflineMessage {
+    pub id: u64,
+    pub uid: String,
+    pub subject: String,
+    /// 消息正文；`messagelist` 中通常为空串，`get_message` 包含完整正文。
+    pub message: String,
+    pub sent_at_ms: Option<i64>,
+    pub is_read: bool,
+}
+
+/// 离线消息已读状态标记（`messageupdateflag`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct MessageFlags {
+    pub read: bool,
+}
+
+pub(crate) fn parse_offline_message(row: &HashMap<String, String>) -> OfflineMessage {
+    let get = |k: &str| row.get(k).map(String::as_str).unwrap_or("");
+    OfflineMessage {
+        id: helpers::parse_u64(get("msgid")),
+        uid: get("cluid").to_string(),
+        subject: get("subject").to_string(),
+        message: get("message").to_string(),
+        sent_at_ms: crate::view::parse_timestamp_ms(get("timestamp")),
+        is_read: helpers::parse_i10(get("flag_read")) != 0,
+    }
+}
+
+/// 列出当前客户端离线信箱中的消息摘要（`messagelist`）；1281 返回空列表。
+pub async fn list_messages(client: &Client) -> Result<Vec<OfflineMessage>, Error> {
+    let rows = match client
+        .exec_command_with_response("messagelist", QUERY_TIMEOUT_MS)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(rows.iter().map(parse_offline_message).collect())
+}
+
+pub(crate) fn build_get_message_command(message_id: u64) -> String {
+    build_command_ordered("messageget", &[("msgid", &message_id.to_string())])
+}
+
+/// 读取单条离线消息及其正文（`messageget`）。
+pub async fn get_message(client: &Client, message_id: u64) -> Result<OfflineMessage, Error> {
+    let cmd = build_get_message_command(message_id);
+    let rows = client
+        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
+        .await?;
+    let first = rows
+        .first()
+        .ok_or_else(|| Error::Teamspeak("no data returned for messageget".into()))?;
+    let mut msg = parse_offline_message(first);
+    msg.id = message_id;
+    Ok(msg)
+}
+
+pub(crate) fn build_send_offline_message_command(
+    uid: &str,
+    subject: &str,
+    message: &str,
+) -> String {
+    build_command_ordered(
+        "messageadd",
+        &[("cluid", uid), ("subject", subject), ("message", message)],
+    )
+}
+
+/// 按接收方 UID 投递一条离线消息（`messageadd`）。
+pub async fn send_offline_message(
+    client: &Client,
+    uid: &str,
+    subject: &str,
+    message: &str,
+) -> Result<(), Error> {
+    let cmd = build_send_offline_message_command(uid, subject, message);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+pub(crate) fn build_delete_message_command(message_id: u64) -> String {
+    build_command_ordered("messagedel", &[("msgid", &message_id.to_string())])
+}
+
+/// 删除单条离线消息（`messagedel`）。
+pub async fn delete_message(client: &Client, message_id: u64) -> Result<(), Error> {
+    let cmd = build_delete_message_command(message_id);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+pub(crate) fn build_update_message_flag_command(message_id: u64, flags: MessageFlags) -> String {
+    build_command_ordered(
+        "messageupdateflag",
+        &[
+            ("msgid", &message_id.to_string()),
+            ("flag", if flags.read { "1" } else { "0" }),
+        ],
+    )
+}
+
+/// 更新离线消息的已读/未读状态（`messageupdateflag`）。
+pub async fn update_message_flag(
+    client: &Client,
+    message_id: u64,
+    flags: MessageFlags,
+) -> Result<(), Error> {
+    let cmd = build_update_message_flag_command(message_id, flags);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+// ---- Server log ------------------------------------------------------------
+
+/// 服务器日志分页读取结果（`logview`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct LogPage {
+    pub lines: Vec<String>,
+    pub last_position: u64,
+    pub file_size: u64,
+}
+
+/// `view_log` 参数（`logview`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct LogViewOptions {
+    /// 读取行数上限（最大 100）；`None` 或 `Some(0)` 省略 `lines`。
+    pub lines: Option<u32>,
+    /// 是否从 `begin_pos` 倒序读取（最新行在前）；默认 `false`，始终发送 `reverse=0|1`。
+    pub reverse: bool,
+    /// 是否读取实例级日志而非虚拟服务器日志；默认 `false`，始终发送 `instance=0|1`。
+    pub instance: bool,
+    /// 起始字节偏移（`begin_pos`）；`None` 时省略由服务端决定。
+    pub begin_pos: Option<u64>,
+}
+
+pub(crate) fn build_view_log_command(options: LogViewOptions) -> String {
+    let mut params: Vec<(String, String)> = Vec::new();
+    if let Some(lines) = options.lines
+        && lines > 0
+    {
+        params.push(("lines".into(), lines.to_string()));
+    }
+    params.push((
+        "reverse".into(),
+        if options.reverse { "1" } else { "0" }.to_string(),
+    ));
+    params.push((
+        "instance".into(),
+        if options.instance { "1" } else { "0" }.to_string(),
+    ));
+    if let Some(begin_pos) = options.begin_pos {
+        params.push(("begin_pos".into(), begin_pos.to_string()));
+    }
+    build_command_owned("logview", &params)
+}
+
+pub(crate) fn parse_log_page(rows: &[HashMap<String, String>]) -> Result<LogPage, Error> {
+    let first = rows
+        .first()
+        .ok_or_else(|| Error::Teamspeak("no data returned for logview".into()))?;
+    let mut lines: Vec<String> = rows.iter().filter_map(|r| r.get("l").cloned()).collect();
+    if lines.is_empty()
+        && let Some(joined) = first.get("log").filter(|s| !s.is_empty())
+    {
+        lines = joined.split('\n').map(str::to_string).collect();
+    }
+    Ok(LogPage {
+        lines,
+        last_position: helpers::parse_u64_num(
+            first.get("last_pos").map(String::as_str).unwrap_or(""),
+        ),
+        file_size: helpers::parse_u64_num(
+            first.get("file_size").map(String::as_str).unwrap_or(""),
+        ),
+    })
+}
+
+/// 读取一页服务器日志（`logview`）；1281 返回空 [`LogPage`]。
+pub async fn view_log(client: &Client, options: LogViewOptions) -> Result<LogPage, Error> {
+    let cmd = build_view_log_command(options);
+    let rows = match client
+        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
+            return Ok(LogPage::default());
+        }
+        Err(err) => return Err(err),
+    };
+    parse_log_page(&rows)
+}
+
+pub(crate) fn build_add_log_command(level: LogLevel, message: &str) -> String {
+    let lvl = (level as i32).to_string();
+    build_command_ordered("logadd", &[("loglevel", lvl.as_str()), ("logmsg", message)])
+}
+
+/// 向服务器日志写入一条自定义记录（`logadd`）。
+pub async fn add_log(client: &Client, level: LogLevel, message: &str) -> Result<(), Error> {
+    let cmd = build_add_log_command(level, message);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +778,160 @@ mod tests {
             ]),
             vec![11, 12]
         );
+    }
+
+    #[test]
+    fn offline_messages_complaints_and_log_encoding_and_parsing() {
+        // Offline messages
+        assert_eq!(build_get_message_command(9), "messageget msgid=9");
+        assert_eq!(
+            build_send_offline_message_command(
+                "IsrCF7/88rjdAJVDF1E5cqlQRDY=",
+                "hi",
+                "hello there"
+            ),
+            "messageadd cluid=IsrCF7\\/88rjdAJVDF1E5cqlQRDY= subject=hi message=hello\\sthere"
+        );
+        assert_eq!(build_delete_message_command(9), "messagedel msgid=9");
+        assert_eq!(
+            build_update_message_flag_command(3, MessageFlags { read: true }),
+            "messageupdateflag msgid=3 flag=1"
+        );
+        assert_eq!(
+            build_update_message_flag_command(3, MessageFlags { read: false }),
+            "messageupdateflag msgid=3 flag=0"
+        );
+
+        let msg_row: HashMap<String, String> = [
+            ("msgid", "12"),
+            ("cluid", "sender="),
+            ("subject", "Hello"),
+            ("message", "Body text"),
+            ("timestamp", "1700000000"),
+            ("flag_read", "1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(
+            parse_offline_message(&msg_row),
+            OfflineMessage {
+                id: 12,
+                uid: "sender=".into(),
+                subject: "Hello".into(),
+                message: "Body text".into(),
+                sent_at_ms: Some(1_700_000_000_000),
+                is_read: true,
+            }
+        );
+
+        // Complaints
+        assert_eq!(
+            build_list_complaints_command(ComplaintListOptions::default()),
+            "complainlist"
+        );
+        assert_eq!(
+            build_list_complaints_command(ComplaintListOptions {
+                target_client_db_id: Some(0),
+            }),
+            "complainlist"
+        );
+        assert_eq!(
+            build_list_complaints_command(ComplaintListOptions {
+                target_client_db_id: Some(7),
+            }),
+            "complainlist tcldbid=7"
+        );
+        assert_eq!(
+            build_add_complaint_command(7, "rude behavior"),
+            "complainadd tcldbid=7 message=rude\\sbehavior"
+        );
+        assert_eq!(
+            build_delete_complaint_command(7, 3),
+            "complaindel tcldbid=7 fcldbid=3"
+        );
+        assert_eq!(
+            build_delete_all_complaints_command(7),
+            "complaindelall tcldbid=7"
+        );
+
+        let complain_row: HashMap<String, String> = [
+            ("tcldbid", "7"),
+            ("tname", "Target"),
+            ("fcldbid", "3"),
+            ("fname", "Reporter"),
+            ("message", "spam"),
+            ("timestamp", "1700001234"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(
+            parse_complaint(&complain_row),
+            Complaint {
+                target_database_id: 7,
+                target_name: "Target".into(),
+                from_database_id: 3,
+                from_name: "Reporter".into(),
+                message: "spam".into(),
+                created_at_ms: Some(1_700_001_234_000),
+            }
+        );
+
+        // Server log
+        assert_eq!(
+            build_view_log_command(LogViewOptions::default()),
+            "logview reverse=0 instance=0"
+        );
+        assert_eq!(
+            build_view_log_command(LogViewOptions {
+                lines: Some(0),
+                reverse: false,
+                instance: true,
+                begin_pos: None,
+            }),
+            "logview reverse=0 instance=1"
+        );
+        assert_eq!(
+            build_view_log_command(LogViewOptions {
+                lines: Some(2),
+                reverse: true,
+                instance: false,
+                begin_pos: Some(0),
+            }),
+            "logview lines=2 reverse=1 instance=0 begin_pos=0"
+        );
+        assert_eq!(
+            build_add_log_command(LogLevel::Warning, "disk low"),
+            "logadd loglevel=2 logmsg=disk\\slow"
+        );
+
+        let page = parse_log_page(&[
+            HashMap::from([
+                ("last_pos".to_string(), "14982".to_string()),
+                ("file_size".to_string(), "15302".to_string()),
+                ("l".to_string(), "first".to_string()),
+            ]),
+            HashMap::from([("l".to_string(), "second".to_string())]),
+        ])
+        .unwrap();
+        assert_eq!(
+            page,
+            LogPage {
+                lines: vec!["first".into(), "second".into()],
+                last_position: 14_982,
+                file_size: 15_302,
+            }
+        );
+
+        // Fallback for `log` newline-joined field and empty row error.
+        let fallback_page = parse_log_page(&[HashMap::from([
+            ("last_pos".to_string(), "10".to_string()),
+            ("file_size".to_string(), "20".to_string()),
+            ("log".to_string(), "a\nb".to_string()),
+        ])])
+        .unwrap();
+        assert_eq!(fallback_page.lines, vec!["a", "b"]);
+        assert!(parse_log_page(&[]).is_err());
     }
 }

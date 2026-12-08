@@ -2,11 +2,14 @@
 
 mod avatars;
 mod channels;
+mod client_db;
 mod clients;
+mod credentials;
 mod files;
 mod groups;
 mod icons;
 mod moderation;
+mod permissions;
 #[cfg(feature = "s3")]
 mod s3;
 #[cfg(feature = "s3")]
@@ -27,6 +30,14 @@ pub use channels::{
     get_channel_info, list_channels, move_channel, subscribe_all_channels, subscribe_channel,
     unsubscribe_all_channels, unsubscribe_channel, verify_channel_password,
 };
+pub use client_db::{
+    ClientDatabaseEditOptions, ClientDatabaseEntry, ClientDatabasePageOptions,
+    ClientDatabasePager, CustomProperty, CustomPropertyMatch, DEFAULT_CLIENT_DB_PAGE_SIZE,
+    PagingOptions, delete_client_database, delete_custom_property, edit_client_database,
+    find_client_database, find_client_database_by_uid, find_custom_property,
+    get_client_database_info, get_custom_properties, iterate_client_database,
+    list_all_client_database, list_client_database, list_custom_properties, set_custom_property,
+};
 pub use clients::{
     client_kick, client_move, client_update, close_private_chat, edit_client, find_clients,
     get_client_connection_info, get_client_dbid_by_uid, get_client_ids, get_client_info,
@@ -34,6 +45,11 @@ pub use clients::{
     get_client_uid_info_by_id, kick_clients, list_clients, move_clients, mute_clients, poke,
     send_channel_message, send_chat_composing, send_private_message, send_server_message,
     unmute_clients, update_client, update_client_raw,
+};
+pub use credentials::{
+    ApiKey, ApiKeyCreated, ApiKeyListOptions, ApiKeyOptions, ApiKeyOwner, PrivilegeKey,
+    PrivilegeKeyOptions, PrivilegeKeyTarget, add_api_key, add_privilege_key, delete_api_key,
+    delete_privilege_key, list_api_keys, list_privilege_keys, set_query_login, use_privilege_key,
 };
 pub use files::{
     DEFAULT_FILE_TREE_MAX_DEPTH, DownloadFileOptions, UploadFileOptions, create_directory,
@@ -54,7 +70,29 @@ pub use icons::{
     set_channel_icon, set_client_icon, set_server_group_icon, set_server_icon, upload_icon,
 };
 pub use moderation::{
-    add_ban, ban_client, ban_clients, delete_all_bans, delete_ban, find_bans, list_bans,
+    Complaint, ComplaintListOptions, LogPage, LogViewOptions, MessageFlags, OfflineMessage,
+    add_ban, add_complaint, add_log, ban_client, ban_clients, delete_all_bans,
+    delete_all_complaints, delete_ban, delete_complaint, delete_message, find_bans, get_message,
+    list_bans, list_complaints, list_messages, send_offline_message, update_message_flag, view_log,
+};
+pub use permissions::{
+    ClientPermissionOptions, ClientPermissionValue, OwnPermission, PermissionEntry,
+    PermissionIdMapping, PermissionInfo, PermissionKey, PermissionListOptions, PermissionLocation,
+    PermissionOverviewEntry, PermissionValue, ServerGroupPermissionOptions,
+    ServerGroupPermissionValue, add_channel_client_permission, add_channel_client_permissions,
+    add_channel_group_permission, add_channel_group_permissions, add_channel_permission,
+    add_channel_permissions, add_client_permission, add_client_permissions,
+    add_server_group_permission, add_server_group_permission_by_type, add_server_group_permissions,
+    add_server_group_permissions_by_type, delete_channel_client_permission,
+    delete_channel_client_permissions, delete_channel_group_permission,
+    delete_channel_group_permissions, delete_channel_permission, delete_channel_permissions,
+    delete_client_permission, delete_client_permissions, delete_server_group_permission,
+    delete_server_group_permission_by_type, delete_server_group_permissions,
+    delete_server_group_permissions_by_type, find_permission, get_own_permission,
+    get_own_permissions, get_permission_id_by_name, get_permission_ids_by_name,
+    get_permission_overview, list_channel_client_permissions, list_channel_group_permissions,
+    list_channel_permissions, list_client_permissions, list_permissions,
+    list_server_group_permissions, permission_by_id, permission_by_name, reset_permissions,
 };
 #[cfg(feature = "s3")]
 pub use s3::{
@@ -69,8 +107,9 @@ pub use s3_avatars::{
     upload_s3_avatar, upload_s3_icon,
 };
 pub use server::{
-    edit_server, get_server_connection_info, get_server_info, get_server_variables,
-    verify_server_password,
+    ServerVersion, TempPassword, TempPasswordOptions, WhoAmI, add_temp_password,
+    delete_temp_password, edit_server, get_server_connection_info, get_server_info,
+    get_server_variables, get_version, list_temp_passwords, verify_server_password, who_am_i,
 };
 
 /// Default timeout (ms) for commands that modify server state.

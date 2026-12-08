@@ -88,7 +88,10 @@ pub fn response_spec(command: &str) -> Option<ResponseSpec> {
         "apikeylist" => Some(inline_spec(&["notifyapikeylist"])),
         "banfind" => Some(inline_spec(&["notifybanfind"])),
         "banlist" => Some(inline_spec(&["notifybanlist"])),
-        "channelclientpermlist" => Some(inline_spec(&["notifychannelclientpermlist"])),
+        "channelclientpermlist" => Some(echoing_spec(
+            &["notifychannelclientpermlist"],
+            &["cid", "cldbid"],
+        )),
         "channelcreate" => Some(ResponseSpec {
             notifications: &["notifychannelcreated"],
             own_rows_only: true,
@@ -119,8 +122,8 @@ pub fn response_spec(command: &str) -> Option<ResponseSpec> {
             false,
         )),
         "clientsetserverquerylogin" => Some(inline_spec(&["notifyclientserverqueryloginpassword"])),
-        "clientpermlist" => Some(inline_spec(&["notifyclientpermlist"])),
-        "complainlist" => Some(inline_spec(&["notifycomplainlist"])),
+        "clientpermlist" => Some(echoing_spec(&["notifyclientpermlist"], &["cldbid"])),
+        "complainlist" => Some(echoing_spec(&["notifycomplainlist"], &["tcldbid"])),
         "getconnectioninfo" => Some(correlated_spec(
             &["notifyconnectioninfo"],
             "clid",
@@ -143,12 +146,13 @@ pub fn response_spec(command: &str) -> Option<ResponseSpec> {
         )),
         "ftlist" => Some(inline_spec(&["notifyfiletransferlist"])),
         "logview" => Some(inline_spec(&["notifyserverlog"])),
-        "messageget" => Some(inline_spec(&["notifymessage"])),
+        "messageget" => Some(echoing_spec(&["notifymessage"], &["msgid"])),
         "messagelist" => Some(inline_spec(&["notifymessagelist"])),
         "permfind" => Some(inline_spec(&["notifypermfind"])),
         "permget" => Some(inline_spec(&["notifypermget"])),
         "permissionlist" => Some(inline_spec(&["notifypermissionlist"])),
         "permoverview" => Some(inline_spec(&["notifypermoverview"])),
+        "permreset" => Some(inline_spec(&["notifytokenadd"])),
         "privilegekeyadd" | "tokenadd" => Some(inline_spec(&["notifytokenadd"])),
         "privilegekeylist" | "tokenlist" => Some(inline_spec(&["notifytokenlist"])),
         "s3ft_getpresignedurl" => Some(correlated_spec(
@@ -1261,6 +1265,107 @@ mod tests {
         assert_eq!(
             s3_res.data[1].get("url").map(String::as_str),
             Some("https://storage.example/put")
+        );
+    }
+
+    #[test]
+    fn batch_4_permission_credential_moderation_response_specs_and_echo_keys() {
+        let mut tracker = tracker_past_welcome();
+
+        // Echo filtering for channelclientpermlist (cid + cldbid), clientpermlist (cldbid),
+        // complainlist (tcldbid), and messageget (msgid).
+        let (rc1, mut rx1) = tracker.register_command("channelclientpermlist cid=2 cldbid=9");
+        tracker.buffer_notification(
+            "notifychannelclientpermlist",
+            map(&[("cid", "2"), ("cldbid", "8"), ("permid", "1")]),
+        );
+        tracker.buffer_notification(
+            "notifychannelclientpermlist",
+            map(&[("cid", "2"), ("cldbid", "9"), ("permid", "2")]),
+        );
+        tracker.resolve(rc1, None);
+        assert_eq!(
+            rx1.try_recv().unwrap().data,
+            vec![map(&[("cid", "2"), ("cldbid", "9"), ("permid", "2")])]
+        );
+
+        let (rc2, mut rx2) = tracker.register_command("clientpermlist cldbid=5 -permsid");
+        tracker.buffer_notification(
+            "notifyclientpermlist",
+            map(&[("cldbid", "4"), ("permsid", "wrong")]),
+        );
+        tracker.buffer_notification(
+            "notifyclientpermlist",
+            map(&[("cldbid", "5"), ("permsid", "right")]),
+        );
+        tracker.resolve(rc2, None);
+        assert_eq!(
+            rx2.try_recv().unwrap().data,
+            vec![map(&[("cldbid", "5"), ("permsid", "right")])]
+        );
+
+        let (rc3, mut rx3) = tracker.register_command("complainlist tcldbid=11");
+        tracker.buffer_notification(
+            "notifycomplainlist",
+            map(&[("tcldbid", "12"), ("message", "other")]),
+        );
+        tracker.buffer_notification(
+            "notifycomplainlist",
+            map(&[("tcldbid", "11"), ("message", "target")]),
+        );
+        tracker.resolve(rc3, None);
+        assert_eq!(
+            rx3.try_recv().unwrap().data,
+            vec![map(&[("tcldbid", "11"), ("message", "target")])]
+        );
+
+        let (rc4, mut rx4) = tracker.register_command("messageget msgid=7");
+        tracker.buffer_notification(
+            "notifymessage",
+            map(&[("msgid", "6"), ("message", "wrong")]),
+        );
+        tracker.buffer_notification(
+            "notifymessage",
+            map(&[("msgid", "7"), ("message", "body")]),
+        );
+        tracker.resolve(rc4, None);
+        assert_eq!(
+            rx4.try_recv().unwrap().data,
+            vec![map(&[("msgid", "7"), ("message", "body")])]
+        );
+
+        // Inline notification specs for remaining P2 commands + permreset (accepts both nameless & notifytokenadd).
+        for (cmd, notify) in [
+            ("permissionlist", "notifypermissionlist"),
+            ("permfind permid=1", "notifypermfind"),
+            ("permget permsid=i_client_talk_power", "notifypermget"),
+            ("permoverview cid=1 cldbid=2 permid=0", "notifypermoverview"),
+            ("permreset", "notifytokenadd"),
+            ("clientdbfind pattern=a", "notifyclientdbfind"),
+            ("privilegekeylist", "notifytokenlist"),
+            ("servertemppasswordlist", "notifyservertemppasswordlist"),
+            ("apikeyadd scope=read", "notifyapikeyadd"),
+            ("apikeylist", "notifyapikeylist"),
+            (
+                "clientsetserverquerylogin client_login_name=bot",
+                "notifyclientserverqueryloginpassword",
+            ),
+            ("messagelist", "notifymessagelist"),
+            ("logview reverse=0 instance=0", "notifyserverlog"),
+        ] {
+            let (rc, mut rx) = tracker.register_command(cmd);
+            tracker.buffer_notification(notify, row(cmd));
+            tracker.resolve(rc, None);
+            assert_eq!(keys(&rx.try_recv().unwrap().data), vec![cmd]);
+        }
+
+        // permreset also accepts a plain nameless row carrying `token=...`.
+        let (rc5, mut rx5) = tracker.register_command("permreset");
+        tracker.buffer(map(&[("token", "reset-admin-token")]));
+        tracker.resolve(rc5, None);
+        assert_eq!(
+            rx5.try_recv().unwrap().data,
+            vec![map(&[("token", "reset-admin-token")])]
         );
     }
 }

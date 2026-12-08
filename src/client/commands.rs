@@ -9,7 +9,17 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use crate::Error;
-use crate::api::{AvatarTransferOptions, DownloadFileOptions, UploadFileOptions};
+use crate::api::{
+    ApiKey, ApiKeyCreated, ApiKeyListOptions, ApiKeyOptions, AvatarTransferOptions,
+    ClientDatabaseEditOptions, ClientDatabaseEntry, ClientDatabasePageOptions,
+    ClientDatabasePager, ClientPermissionOptions, ClientPermissionValue, Complaint,
+    ComplaintListOptions, CustomProperty, CustomPropertyMatch, DownloadFileOptions, LogPage,
+    LogViewOptions, MessageFlags, OfflineMessage, OwnPermission, PagingOptions, PermissionEntry,
+    PermissionIdMapping, PermissionInfo, PermissionKey, PermissionListOptions, PermissionLocation,
+    PermissionOverviewEntry, PermissionValue, PrivilegeKey, PrivilegeKeyOptions,
+    ServerGroupPermissionOptions, ServerGroupPermissionValue, ServerVersion, TempPassword,
+    TempPasswordOptions, UploadFileOptions, WhoAmI,
+};
 #[cfg(feature = "s3")]
 use crate::api::{
     DownloadS3FileOptions, S3AvatarOptions, UploadS3FileOptions,
@@ -20,17 +30,17 @@ use crate::throttle::CommandThrottle;
 use crate::transfer::{self, FileTransferOptions, FtNotification};
 use crate::transport::PacketSender;
 use crate::types::{
-    ActiveTransfer, BanAddOptions, BanClientOptions, BanClientsOptions, BanCriteria, BanEntry,
-    BanListOptions, BatchOptions, ChannelCreateProperties, ChannelEditProperties, ChannelGroup,
-    ChannelGroupClientListOptions, ChannelGroupMembership, ChannelInfo, ChannelListOptions,
-    ChannelMatch, ClientConnectionInfo, ClientDatabaseName, ClientEditProperties,
-    ClientFindOptions, ClientInfo, ClientListOptions, ClientMatch, ClientUidInfo,
-    ClientUpdateProperties, ClientsKickOptions, ClientsMoveOptions, CommandHandler,
+    ActiveTransfer, ApiKeyScope, BanAddOptions, BanClientOptions, BanClientsOptions, BanCriteria,
+    BanEntry, BanListOptions, BatchOptions, ChannelCreateProperties, ChannelEditProperties,
+    ChannelGroup, ChannelGroupClientListOptions, ChannelGroupMembership, ChannelInfo,
+    ChannelListOptions, ChannelMatch, ClientConnectionInfo, ClientDatabaseName,
+    ClientEditProperties, ClientFindOptions, ClientInfo, ClientListOptions, ClientMatch,
+    ClientUidInfo, ClientUpdateProperties, ClientsKickOptions, ClientsMoveOptions, CommandHandler,
     CommandMiddleware, FileDownloadInfo, FileDownloadOptions, FileEntry, FileOptions,
     FileRenameOptions, FileTransferStopOptions, FileTreeEntry, FileTreeOptions, FileUploadInfo,
-    FileUploadOptions, GroupType, GroupWhisperTarget, KickReason, Logger, ServerConnectionInfo,
-    ServerEditProperties, ServerGroup, ServerGroupMember, ServerGroupRef, ServerInfo,
-    WhisperTargets,
+    FileUploadOptions, GroupAutoUpdateType, GroupType, GroupWhisperTarget, KickReason, LogLevel,
+    Logger, ServerConnectionInfo, ServerEditProperties, ServerGroup, ServerGroupMember,
+    ServerGroupRef, ServerInfo, WhisperTargets,
 };
 #[cfg(feature = "s3")]
 use crate::types::{
@@ -479,6 +489,533 @@ impl Client {
 
     pub async fn delete_all_bans(&self) -> Result<(), Error> {
         crate::api::delete_all_bans(self).await
+    }
+
+    // ---- Permissions shorthands -----------------------------------------------
+
+    pub async fn list_permissions(&self) -> Result<Vec<PermissionInfo>, Error> {
+        crate::api::list_permissions(self).await
+    }
+
+    pub async fn get_permission_id_by_name(&self, name: &str) -> Result<Option<u32>, Error> {
+        crate::api::get_permission_id_by_name(self, name).await
+    }
+
+    pub async fn get_permission_ids_by_name<S: AsRef<str>>(
+        &self,
+        names: &[S],
+    ) -> Result<Vec<PermissionIdMapping>, Error> {
+        crate::api::get_permission_ids_by_name(self, names).await
+    }
+
+    pub async fn find_permission(
+        &self,
+        permission: impl Into<PermissionKey>,
+    ) -> Result<Vec<PermissionLocation>, Error> {
+        crate::api::find_permission(self, permission).await
+    }
+
+    pub async fn get_own_permission(
+        &self,
+        permission: impl Into<PermissionKey>,
+    ) -> Result<OwnPermission, Error> {
+        crate::api::get_own_permission(self, permission).await
+    }
+
+    pub async fn get_own_permissions(
+        &self,
+        permissions: &[PermissionKey],
+    ) -> Result<Vec<OwnPermission>, Error> {
+        crate::api::get_own_permissions(self, permissions).await
+    }
+
+    pub async fn get_permission_overview(
+        &self,
+        channel_id: u64,
+        client_db_id: u64,
+    ) -> Result<Vec<PermissionOverviewEntry>, Error> {
+        crate::api::get_permission_overview(self, channel_id, client_db_id).await
+    }
+
+    pub async fn reset_permissions(&self) -> Result<String, Error> {
+        crate::api::reset_permissions(self).await
+    }
+
+    pub async fn list_server_group_permissions(
+        &self,
+        group_id: u64,
+        options: PermissionListOptions,
+    ) -> Result<Vec<PermissionEntry>, Error> {
+        crate::api::list_server_group_permissions(self, group_id, options).await
+    }
+
+    pub async fn add_server_group_permission(
+        &self,
+        group_id: u64,
+        permission: impl Into<PermissionKey>,
+        value: i32,
+        options: ServerGroupPermissionOptions,
+    ) -> Result<(), Error> {
+        crate::api::add_server_group_permission(self, group_id, permission, value, options).await
+    }
+
+    pub async fn add_server_group_permissions(
+        &self,
+        group_id: u64,
+        permissions: &[ServerGroupPermissionValue],
+        options: BatchOptions,
+    ) -> Result<(), Error> {
+        crate::api::add_server_group_permissions(self, group_id, permissions, options).await
+    }
+
+    pub async fn delete_server_group_permission(
+        &self,
+        group_id: u64,
+        permission: impl Into<PermissionKey>,
+    ) -> Result<(), Error> {
+        crate::api::delete_server_group_permission(self, group_id, permission).await
+    }
+
+    pub async fn delete_server_group_permissions(
+        &self,
+        group_id: u64,
+        permissions: &[PermissionKey],
+        options: BatchOptions,
+    ) -> Result<(), Error> {
+        crate::api::delete_server_group_permissions(self, group_id, permissions, options).await
+    }
+
+    pub async fn add_server_group_permission_by_type(
+        &self,
+        group_type: GroupAutoUpdateType,
+        permission: impl Into<PermissionKey>,
+        value: i32,
+        options: ServerGroupPermissionOptions,
+    ) -> Result<(), Error> {
+        crate::api::add_server_group_permission_by_type(self, group_type, permission, value, options)
+            .await
+    }
+
+    pub async fn add_server_group_permissions_by_type(
+        &self,
+        group_type: GroupAutoUpdateType,
+        permissions: &[ServerGroupPermissionValue],
+    ) -> Result<(), Error> {
+        crate::api::add_server_group_permissions_by_type(self, group_type, permissions).await
+    }
+
+    pub async fn delete_server_group_permission_by_type(
+        &self,
+        group_type: GroupAutoUpdateType,
+        permission: impl Into<PermissionKey>,
+    ) -> Result<(), Error> {
+        crate::api::delete_server_group_permission_by_type(self, group_type, permission).await
+    }
+
+    pub async fn delete_server_group_permissions_by_type(
+        &self,
+        group_type: GroupAutoUpdateType,
+        permissions: &[PermissionKey],
+    ) -> Result<(), Error> {
+        crate::api::delete_server_group_permissions_by_type(self, group_type, permissions).await
+    }
+
+    pub async fn list_channel_group_permissions(
+        &self,
+        group_id: u64,
+        options: PermissionListOptions,
+    ) -> Result<Vec<PermissionEntry>, Error> {
+        crate::api::list_channel_group_permissions(self, group_id, options).await
+    }
+
+    pub async fn add_channel_group_permission(
+        &self,
+        group_id: u64,
+        permission: impl Into<PermissionKey>,
+        value: i32,
+    ) -> Result<(), Error> {
+        crate::api::add_channel_group_permission(self, group_id, permission, value).await
+    }
+
+    pub async fn add_channel_group_permissions(
+        &self,
+        group_id: u64,
+        permissions: &[PermissionValue],
+        options: BatchOptions,
+    ) -> Result<(), Error> {
+        crate::api::add_channel_group_permissions(self, group_id, permissions, options).await
+    }
+
+    pub async fn delete_channel_group_permission(
+        &self,
+        group_id: u64,
+        permission: impl Into<PermissionKey>,
+    ) -> Result<(), Error> {
+        crate::api::delete_channel_group_permission(self, group_id, permission).await
+    }
+
+    pub async fn delete_channel_group_permissions(
+        &self,
+        group_id: u64,
+        permissions: &[PermissionKey],
+        options: BatchOptions,
+    ) -> Result<(), Error> {
+        crate::api::delete_channel_group_permissions(self, group_id, permissions, options).await
+    }
+
+    pub async fn list_channel_permissions(
+        &self,
+        channel_id: u64,
+        options: PermissionListOptions,
+    ) -> Result<Vec<PermissionEntry>, Error> {
+        crate::api::list_channel_permissions(self, channel_id, options).await
+    }
+
+    pub async fn add_channel_permission(
+        &self,
+        channel_id: u64,
+        permission: impl Into<PermissionKey>,
+        value: i32,
+    ) -> Result<(), Error> {
+        crate::api::add_channel_permission(self, channel_id, permission, value).await
+    }
+
+    pub async fn add_channel_permissions(
+        &self,
+        channel_id: u64,
+        permissions: &[PermissionValue],
+        options: BatchOptions,
+    ) -> Result<(), Error> {
+        crate::api::add_channel_permissions(self, channel_id, permissions, options).await
+    }
+
+    pub async fn delete_channel_permission(
+        &self,
+        channel_id: u64,
+        permission: impl Into<PermissionKey>,
+    ) -> Result<(), Error> {
+        crate::api::delete_channel_permission(self, channel_id, permission).await
+    }
+
+    pub async fn delete_channel_permissions(
+        &self,
+        channel_id: u64,
+        permissions: &[PermissionKey],
+    ) -> Result<(), Error> {
+        crate::api::delete_channel_permissions(self, channel_id, permissions).await
+    }
+
+    pub async fn list_client_permissions(
+        &self,
+        client_db_id: u64,
+        options: PermissionListOptions,
+    ) -> Result<Vec<PermissionEntry>, Error> {
+        crate::api::list_client_permissions(self, client_db_id, options).await
+    }
+
+    pub async fn add_client_permission(
+        &self,
+        client_db_id: u64,
+        permission: impl Into<PermissionKey>,
+        value: i32,
+        options: ClientPermissionOptions,
+    ) -> Result<(), Error> {
+        crate::api::add_client_permission(self, client_db_id, permission, value, options).await
+    }
+
+    pub async fn add_client_permissions(
+        &self,
+        client_db_id: u64,
+        permissions: &[ClientPermissionValue],
+        options: BatchOptions,
+    ) -> Result<(), Error> {
+        crate::api::add_client_permissions(self, client_db_id, permissions, options).await
+    }
+
+    pub async fn delete_client_permission(
+        &self,
+        client_db_id: u64,
+        permission: impl Into<PermissionKey>,
+    ) -> Result<(), Error> {
+        crate::api::delete_client_permission(self, client_db_id, permission).await
+    }
+
+    pub async fn delete_client_permissions(
+        &self,
+        client_db_id: u64,
+        permissions: &[PermissionKey],
+    ) -> Result<(), Error> {
+        crate::api::delete_client_permissions(self, client_db_id, permissions).await
+    }
+
+    pub async fn list_channel_client_permissions(
+        &self,
+        channel_id: u64,
+        client_db_id: u64,
+        options: PermissionListOptions,
+    ) -> Result<Vec<PermissionEntry>, Error> {
+        crate::api::list_channel_client_permissions(self, channel_id, client_db_id, options).await
+    }
+
+    pub async fn add_channel_client_permission(
+        &self,
+        channel_id: u64,
+        client_db_id: u64,
+        permission: impl Into<PermissionKey>,
+        value: i32,
+    ) -> Result<(), Error> {
+        crate::api::add_channel_client_permission(self, channel_id, client_db_id, permission, value)
+            .await
+    }
+
+    pub async fn add_channel_client_permissions(
+        &self,
+        channel_id: u64,
+        client_db_id: u64,
+        permissions: &[PermissionValue],
+        options: BatchOptions,
+    ) -> Result<(), Error> {
+        crate::api::add_channel_client_permissions(
+            self,
+            channel_id,
+            client_db_id,
+            permissions,
+            options,
+        )
+        .await
+    }
+
+    pub async fn delete_channel_client_permission(
+        &self,
+        channel_id: u64,
+        client_db_id: u64,
+        permission: impl Into<PermissionKey>,
+    ) -> Result<(), Error> {
+        crate::api::delete_channel_client_permission(self, channel_id, client_db_id, permission)
+            .await
+    }
+
+    pub async fn delete_channel_client_permissions(
+        &self,
+        channel_id: u64,
+        client_db_id: u64,
+        permissions: &[PermissionKey],
+    ) -> Result<(), Error> {
+        crate::api::delete_channel_client_permissions(self, channel_id, client_db_id, permissions)
+            .await
+    }
+
+    // ---- Offline client database, custom properties, whoami & version ---------
+
+    pub async fn list_client_database(
+        &self,
+        options: ClientDatabasePageOptions,
+    ) -> Result<Vec<ClientDatabaseEntry>, Error> {
+        crate::api::list_client_database(self, options).await
+    }
+
+    pub fn iterate_client_database(
+        &self,
+        options: PagingOptions,
+    ) -> Result<ClientDatabasePager<'_>, Error> {
+        crate::api::iterate_client_database(self, options)
+    }
+
+    pub async fn list_all_client_database(
+        &self,
+        options: PagingOptions,
+    ) -> Result<Vec<ClientDatabaseEntry>, Error> {
+        crate::api::list_all_client_database(self, options).await
+    }
+
+    pub async fn find_client_database(&self, pattern: &str) -> Result<Vec<u64>, Error> {
+        crate::api::find_client_database(self, pattern).await
+    }
+
+    pub async fn find_client_database_by_uid(&self, pattern: &str) -> Result<Vec<u64>, Error> {
+        crate::api::find_client_database_by_uid(self, pattern).await
+    }
+
+    pub async fn get_client_database_info(
+        &self,
+        client_db_id: u64,
+    ) -> Result<ClientDatabaseEntry, Error> {
+        crate::api::get_client_database_info(self, client_db_id).await
+    }
+
+    pub async fn edit_client_database(
+        &self,
+        client_db_id: u64,
+        edit: &ClientDatabaseEditOptions,
+    ) -> Result<(), Error> {
+        crate::api::edit_client_database(self, client_db_id, edit).await
+    }
+
+    pub async fn delete_client_database(&self, client_db_id: u64) -> Result<(), Error> {
+        crate::api::delete_client_database(self, client_db_id).await
+    }
+
+    pub async fn get_custom_properties(
+        &self,
+        client_db_id: u64,
+    ) -> Result<Vec<CustomProperty>, Error> {
+        crate::api::get_custom_properties(self, client_db_id).await
+    }
+
+    pub async fn list_custom_properties(
+        &self,
+        client_db_id: u64,
+    ) -> Result<Vec<CustomProperty>, Error> {
+        crate::api::list_custom_properties(self, client_db_id).await
+    }
+
+    pub async fn find_custom_property(
+        &self,
+        ident: &str,
+        pattern: &str,
+    ) -> Result<Vec<CustomPropertyMatch>, Error> {
+        crate::api::find_custom_property(self, ident, pattern).await
+    }
+
+    pub async fn set_custom_property(
+        &self,
+        client_db_id: u64,
+        ident: &str,
+        value: &str,
+    ) -> Result<(), Error> {
+        crate::api::set_custom_property(self, client_db_id, ident, value).await
+    }
+
+    pub async fn delete_custom_property(
+        &self,
+        client_db_id: u64,
+        ident: &str,
+    ) -> Result<(), Error> {
+        crate::api::delete_custom_property(self, client_db_id, ident).await
+    }
+
+    pub async fn who_am_i(&self) -> Result<WhoAmI, Error> {
+        crate::api::who_am_i(self).await
+    }
+
+    pub async fn get_version(&self) -> Result<ServerVersion, Error> {
+        crate::api::get_version(self).await
+    }
+
+    // ---- Privilege keys, temporary passwords & credentials shorthands ---------
+
+    pub async fn list_privilege_keys(&self) -> Result<Vec<PrivilegeKey>, Error> {
+        crate::api::list_privilege_keys(self).await
+    }
+
+    pub async fn add_privilege_key(&self, key: &PrivilegeKeyOptions) -> Result<String, Error> {
+        crate::api::add_privilege_key(self, key).await
+    }
+
+    pub async fn delete_privilege_key(&self, token: &str) -> Result<(), Error> {
+        crate::api::delete_privilege_key(self, token).await
+    }
+
+    pub async fn use_privilege_key(&self, token: &str) -> Result<(), Error> {
+        crate::api::use_privilege_key(self, token).await
+    }
+
+    pub async fn list_temp_passwords(&self) -> Result<Vec<TempPassword>, Error> {
+        crate::api::list_temp_passwords(self).await
+    }
+
+    pub async fn add_temp_password(&self, temp: &TempPasswordOptions) -> Result<(), Error> {
+        crate::api::add_temp_password(self, temp).await
+    }
+
+    pub async fn delete_temp_password(&self, password: &str) -> Result<(), Error> {
+        crate::api::delete_temp_password(self, password).await
+    }
+
+    pub async fn add_api_key(
+        &self,
+        scope: ApiKeyScope,
+        options: ApiKeyOptions,
+    ) -> Result<ApiKeyCreated, Error> {
+        crate::api::add_api_key(self, scope, options).await
+    }
+
+    pub async fn list_api_keys(&self, options: ApiKeyListOptions) -> Result<Vec<ApiKey>, Error> {
+        crate::api::list_api_keys(self, options).await
+    }
+
+    pub async fn delete_api_key(&self, id: u64) -> Result<(), Error> {
+        crate::api::delete_api_key(self, id).await
+    }
+
+    pub async fn set_query_login(&self, name: &str) -> Result<String, Error> {
+        crate::api::set_query_login(self, name).await
+    }
+
+    // ---- Offline messages, complaints & server log shorthands -----------------
+
+    pub async fn list_messages(&self) -> Result<Vec<OfflineMessage>, Error> {
+        crate::api::list_messages(self).await
+    }
+
+    pub async fn get_message(&self, message_id: u64) -> Result<OfflineMessage, Error> {
+        crate::api::get_message(self, message_id).await
+    }
+
+    pub async fn send_offline_message(
+        &self,
+        uid: &str,
+        subject: &str,
+        message: &str,
+    ) -> Result<(), Error> {
+        crate::api::send_offline_message(self, uid, subject, message).await
+    }
+
+    pub async fn delete_message(&self, message_id: u64) -> Result<(), Error> {
+        crate::api::delete_message(self, message_id).await
+    }
+
+    pub async fn update_message_flag(
+        &self,
+        message_id: u64,
+        flags: MessageFlags,
+    ) -> Result<(), Error> {
+        crate::api::update_message_flag(self, message_id, flags).await
+    }
+
+    pub async fn list_complaints(
+        &self,
+        options: ComplaintListOptions,
+    ) -> Result<Vec<Complaint>, Error> {
+        crate::api::list_complaints(self, options).await
+    }
+
+    pub async fn add_complaint(
+        &self,
+        target_client_db_id: u64,
+        message: &str,
+    ) -> Result<(), Error> {
+        crate::api::add_complaint(self, target_client_db_id, message).await
+    }
+
+    pub async fn delete_complaint(
+        &self,
+        target_client_db_id: u64,
+        from_client_db_id: u64,
+    ) -> Result<(), Error> {
+        crate::api::delete_complaint(self, target_client_db_id, from_client_db_id).await
+    }
+
+    pub async fn delete_all_complaints(&self, target_client_db_id: u64) -> Result<(), Error> {
+        crate::api::delete_all_complaints(self, target_client_db_id).await
+    }
+
+    pub async fn view_log(&self, options: LogViewOptions) -> Result<LogPage, Error> {
+        crate::api::view_log(self, options).await
+    }
+
+    pub async fn add_log(&self, level: LogLevel, message: &str) -> Result<(), Error> {
+        crate::api::add_log(self, level, message).await
     }
 
     pub(crate) fn apply_server_info_response(&self, row: &HashMap<String, String>) {

@@ -180,6 +180,345 @@ impl From<PluginCommandTarget> for i32 {
     }
 }
 
+/// Why a client moved or left view (`reasonid`), matching `teamspeak-js` `Reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum Reason {
+    None = 0,
+    Moved = 1,
+    Subscription = 2,
+    LostConnection = 3,
+    KickChannel = 4,
+    KickServer = 5,
+    KickServerBan = 6,
+    ServerStop = 7,
+    Disconnect = 8,
+    ChannelUpdate = 9,
+    ChannelEdit = 10,
+    ServerShutdown = 11,
+}
+
+impl Reason {
+    pub const fn from_code(code: i32) -> Option<Self> {
+        match code {
+            0 => Some(Self::None),
+            1 => Some(Self::Moved),
+            2 => Some(Self::Subscription),
+            3 => Some(Self::LostConnection),
+            4 => Some(Self::KickChannel),
+            5 => Some(Self::KickServer),
+            6 => Some(Self::KickServerBan),
+            7 => Some(Self::ServerStop),
+            8 => Some(Self::Disconnect),
+            9 => Some(Self::ChannelUpdate),
+            10 => Some(Self::ChannelEdit),
+            11 => Some(Self::ServerShutdown),
+            _ => None,
+        }
+    }
+}
+
+impl From<Reason> for i32 {
+    fn from(v: Reason) -> Self {
+        v as i32
+    }
+}
+
+/// Where a group's name is shown beside a member's nickname (`namemode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum GroupNameMode {
+    Hidden = 0,
+    Before = 1,
+    After = 2,
+}
+
+impl From<GroupNameMode> for i32 {
+    fn from(v: GroupNameMode) -> Self {
+        v as i32
+    }
+}
+
+/// What kind of connection a client is (`client_type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum ClientType {
+    Voice = 0,
+    Query = 1,
+}
+
+impl From<ClientType> for i32 {
+    fn from(v: ClientType) -> Self {
+        v as i32
+    }
+}
+
+/// Which regular server groups an instance-wide auto permission change reaches (`sgtype`),
+/// matching `i_group_auto_update_type` in `teamspeak-js` `GroupAutoUpdateType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum GroupAutoUpdateType {
+    ChannelGuest = 10,
+    ServerGuest = 15,
+    QueryGuest = 20,
+    ChannelVoice = 25,
+    ServerNormal = 30,
+    ChannelOperator = 35,
+    ChannelAdmin = 40,
+    ServerAdmin = 45,
+    QueryAdmin = 50,
+}
+
+impl GroupAutoUpdateType {
+    pub const fn from_code(code: i32) -> Option<Self> {
+        match code {
+            10 => Some(Self::ChannelGuest),
+            15 => Some(Self::ServerGuest),
+            20 => Some(Self::QueryGuest),
+            25 => Some(Self::ChannelVoice),
+            30 => Some(Self::ServerNormal),
+            35 => Some(Self::ChannelOperator),
+            40 => Some(Self::ChannelAdmin),
+            45 => Some(Self::ServerAdmin),
+            50 => Some(Self::QueryAdmin),
+            _ => None,
+        }
+    }
+}
+
+impl From<GroupAutoUpdateType> for i32 {
+    fn from(v: GroupAutoUpdateType) -> Self {
+        v as i32
+    }
+}
+
+/// What a permission assignment targets (`t` in `permfind` / `permoverview`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum PermissionTarget {
+    ServerGroup = 0,
+    Client = 1,
+    Channel = 2,
+    ChannelGroup = 3,
+    ChannelClient = 4,
+}
+
+impl PermissionTarget {
+    pub const fn from_code(code: i32) -> Option<Self> {
+        match code {
+            0 => Some(Self::ServerGroup),
+            1 => Some(Self::Client),
+            2 => Some(Self::Channel),
+            3 => Some(Self::ChannelGroup),
+            4 => Some(Self::ChannelClient),
+            _ => None,
+        }
+    }
+}
+
+impl From<PermissionTarget> for i32 {
+    fn from(v: PermissionTarget) -> Self {
+        v as i32
+    }
+}
+
+/// Which kind of group a privilege key grants (`token_type` / `tokentype`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum PrivilegeKeyType {
+    ServerGroup = 0,
+    ChannelGroup = 1,
+}
+
+impl PrivilegeKeyType {
+    pub const fn from_code(code: i32) -> Option<Self> {
+        match code {
+            0 => Some(Self::ServerGroup),
+            1 => Some(Self::ChannelGroup),
+            _ => None,
+        }
+    }
+}
+
+impl From<PrivilegeKeyType> for i32 {
+    fn from(v: PrivilegeKeyType) -> Self {
+        v as i32
+    }
+}
+
+/// What an API key is permitted to do (`scope`), matching `teamspeak-js` `APIKeyScope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum ApiKeyScope {
+    Read,
+    Write,
+    Manage,
+}
+
+impl ApiKeyScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Manage => "manage",
+        }
+    }
+
+    pub fn from_str_value(s: &str) -> Option<Self> {
+        match s {
+            "read" => Some(Self::Read),
+            "write" => Some(Self::Write),
+            "manage" => Some(Self::Manage),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ApiKeyScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Server log severity level (`loglevel`), matching `teamspeak-js` `LogLevel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(i32)]
+pub enum LogLevel {
+    Error = 1,
+    Warning = 2,
+    Debug = 3,
+    Info = 4,
+}
+
+impl LogLevel {
+    pub const fn from_code(code: i32) -> Option<Self> {
+        match code {
+            1 => Some(Self::Error),
+            2 => Some(Self::Warning),
+            3 => Some(Self::Debug),
+            4 => Some(Self::Info),
+            _ => None,
+        }
+    }
+}
+
+impl From<LogLevel> for i32 {
+    fn from(v: LogLevel) -> Self {
+        v as i32
+    }
+}
+
+/// Virtual server running state (`virtualserver_status`), matching `teamspeak-js` `VirtualServerStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum VirtualServerStatus {
+    Online,
+    Offline,
+    BootingUp,
+    ShuttingDown,
+    OnlineVirtual,
+}
+
+impl VirtualServerStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Offline => "offline",
+            Self::BootingUp => "booting up",
+            Self::ShuttingDown => "shutting down",
+            Self::OnlineVirtual => "online virtual",
+        }
+    }
+
+    pub fn from_str_value(s: &str) -> Option<Self> {
+        match s {
+            "online" => Some(Self::Online),
+            "offline" => Some(Self::Offline),
+            "booting up" => Some(Self::BootingUp),
+            "shutting down" => Some(Self::ShuttingDown),
+            "online virtual" => Some(Self::OnlineVirtual),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for VirtualServerStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Network binding subsystem (`subsystem`), matching `teamspeak-js` `BindingSubsystem`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum BindingSubsystem {
+    Voice,
+    Query,
+    FileTransfer,
+}
+
+impl BindingSubsystem {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Voice => "voice",
+            Self::Query => "query",
+            Self::FileTransfer => "filetransfer",
+        }
+    }
+
+    pub fn from_str_value(s: &str) -> Option<Self> {
+        match s {
+            "voice" => Some(Self::Voice),
+            "query" => Some(Self::Query),
+            "filetransfer" => Some(Self::FileTransfer),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for BindingSubsystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 // ---- View lifecycle & Patch --------------------------------------------------
 
 /// 视图状态机，对应 JS `ViewStatus`。

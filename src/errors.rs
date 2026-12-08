@@ -6,30 +6,52 @@ use thiserror::Error;
 #[non_exhaustive]
 #[repr(u32)]
 pub enum ErrorCode {
+    OK = 0x0000,
+    Undefined = 0x0001,
+    NotImplemented = 0x0002,
     CommandNotFound = 0x0100,
     ClientInvalidID = 0x0200,
     ClientNicknameInUse = 0x0201,
     ClientInvalidType = 0x0204,
+    ClientAlreadySubscribed = 0x0205,
+    ClientNotLoggedIn = 0x0206,
+    ClientInvalidPassword = 0x0208,
     ClientTooManyClonesConnected = 0x0209,
+    ClientIsOnline = 0x020b,
     ClientIsFlooding = 0x020c,
+    ClientNotSubscribed = 0x0210,
     ChannelInvalidID = 0x0300,
     ChannelAlreadyIn = 0x0302,
     ChannelNameInUse = 0x0303,
     ChannelNotEmpty = 0x0304,
     ChannelCanNotDeleteDefault = 0x0305,
+    ChannelDefaultRequirePermanent = 0x0306,
+    ChannelInvalidFlags = 0x0307,
+    ChannelParentNotPermanent = 0x0308,
     ChannelMaxClientsReached = 0x0309,
     ChannelMaxFamilyReached = 0x030a,
     ChannelInvalidOrder = 0x030b,
     ChannelNoFileTransferSupported = 0x030c,
     ChannelInvalidPassword = 0x030d,
+    ChannelIsPrivateChannel = 0x030e,
+    ServerInvalidID = 0x0400,
+    ServerMaxClientsReached = 0x0403,
     ServerInvalidPassword = 0x0404,
+    ServerVersionOutdated = 0x040d,
+    Database = 0x0500,
     DatabaseEmptyResult = 0x0501,
     DatabaseDuplicateEntry = 0x0502,
     DatabaseNoModifications = 0x0503,
+    DatabaseConstraint = 0x0504,
+    DatabaseReinvoke = 0x0505,
+    ParameterQuote = 0x0600,
+    ParameterInvalidCount = 0x0601,
     ParameterInvalid = 0x0602,
     ParameterNotFound = 0x0603,
     ParameterConvert = 0x0604,
+    ParameterInvalidSize = 0x0605,
     ParameterMissing = 0x0606,
+    ParameterChecksum = 0x0607,
     FileInvalidName = 0x0800,
     FileInvalidPermissions = 0x0801,
     FileAlreadyExists = 0x0802,
@@ -58,16 +80,25 @@ pub enum ErrorCode {
     PermissionDuplicateEntry = 0x0a01,
     PermissionInvalidPermID = 0x0a02,
     PermissionEmptyResult = 0x0a03,
+    PermissionDefaultGroupForbidden = 0x0a04,
     PermissionInvalidSize = 0x0a05,
+    PermissionInvalidValue = 0x0a06,
     PermissionsGroupNotEmpty = 0x0a07,
     PermissionsClientInsufficient = 0x0a08,
     PermissionsInsufficientGroupPower = 0x0a09,
     PermissionsInsufficientPermissionPower = 0x0a0a,
+    PermissionTemplateGroupIsUsed = 0x0a0b,
     Permissions = 0x0a0c,
+    MessageInvalidID = 0x0c00,
     BanInvalidID = 0x0d00,
     ConnectFailedBanned = 0x0d01,
     RenameFailedBanned = 0x0d02,
     BanFlooding = 0x0d03,
+    PrivilegeKeyInvalid = 0x0f00,
+    APIKeyOutOfScope = 0x1400,
+    APIKeyInvalid = 0x1402,
+    APIKeyInvalidID = 0x1403,
+    APIKeyMissing = 0x1404,
     StreamNotFound = 0x1603,
     StreamNotParticipating = 0x1604,
     StreamAlreadyJoined = 0x1606,
@@ -83,30 +114,52 @@ impl ErrorCode {
     /// Match a numeric server error code against known variants.
     pub const fn from_code(code: u32) -> Option<Self> {
         match code {
+            0x0000 => Some(Self::OK),
+            0x0001 => Some(Self::Undefined),
+            0x0002 => Some(Self::NotImplemented),
             0x0100 => Some(Self::CommandNotFound),
             0x0200 => Some(Self::ClientInvalidID),
             0x0201 => Some(Self::ClientNicknameInUse),
             0x0204 => Some(Self::ClientInvalidType),
+            0x0205 => Some(Self::ClientAlreadySubscribed),
+            0x0206 => Some(Self::ClientNotLoggedIn),
+            0x0208 => Some(Self::ClientInvalidPassword),
             0x0209 => Some(Self::ClientTooManyClonesConnected),
+            0x020b => Some(Self::ClientIsOnline),
             0x020c => Some(Self::ClientIsFlooding),
+            0x0210 => Some(Self::ClientNotSubscribed),
             0x0300 => Some(Self::ChannelInvalidID),
             0x0302 => Some(Self::ChannelAlreadyIn),
             0x0303 => Some(Self::ChannelNameInUse),
             0x0304 => Some(Self::ChannelNotEmpty),
             0x0305 => Some(Self::ChannelCanNotDeleteDefault),
+            0x0306 => Some(Self::ChannelDefaultRequirePermanent),
+            0x0307 => Some(Self::ChannelInvalidFlags),
+            0x0308 => Some(Self::ChannelParentNotPermanent),
             0x0309 => Some(Self::ChannelMaxClientsReached),
             0x030a => Some(Self::ChannelMaxFamilyReached),
             0x030b => Some(Self::ChannelInvalidOrder),
             0x030c => Some(Self::ChannelNoFileTransferSupported),
             0x030d => Some(Self::ChannelInvalidPassword),
+            0x030e => Some(Self::ChannelIsPrivateChannel),
+            0x0400 => Some(Self::ServerInvalidID),
+            0x0403 => Some(Self::ServerMaxClientsReached),
             0x0404 => Some(Self::ServerInvalidPassword),
+            0x040d => Some(Self::ServerVersionOutdated),
+            0x0500 => Some(Self::Database),
             0x0501 => Some(Self::DatabaseEmptyResult),
             0x0502 => Some(Self::DatabaseDuplicateEntry),
             0x0503 => Some(Self::DatabaseNoModifications),
+            0x0504 => Some(Self::DatabaseConstraint),
+            0x0505 => Some(Self::DatabaseReinvoke),
+            0x0600 => Some(Self::ParameterQuote),
+            0x0601 => Some(Self::ParameterInvalidCount),
             0x0602 => Some(Self::ParameterInvalid),
             0x0603 => Some(Self::ParameterNotFound),
             0x0604 => Some(Self::ParameterConvert),
+            0x0605 => Some(Self::ParameterInvalidSize),
             0x0606 => Some(Self::ParameterMissing),
+            0x0607 => Some(Self::ParameterChecksum),
             0x0800 => Some(Self::FileInvalidName),
             0x0801 => Some(Self::FileInvalidPermissions),
             0x0802 => Some(Self::FileAlreadyExists),
@@ -135,16 +188,25 @@ impl ErrorCode {
             0x0a01 => Some(Self::PermissionDuplicateEntry),
             0x0a02 => Some(Self::PermissionInvalidPermID),
             0x0a03 => Some(Self::PermissionEmptyResult),
+            0x0a04 => Some(Self::PermissionDefaultGroupForbidden),
             0x0a05 => Some(Self::PermissionInvalidSize),
+            0x0a06 => Some(Self::PermissionInvalidValue),
             0x0a07 => Some(Self::PermissionsGroupNotEmpty),
             0x0a08 => Some(Self::PermissionsClientInsufficient),
             0x0a09 => Some(Self::PermissionsInsufficientGroupPower),
             0x0a0a => Some(Self::PermissionsInsufficientPermissionPower),
+            0x0a0b => Some(Self::PermissionTemplateGroupIsUsed),
             0x0a0c => Some(Self::Permissions),
+            0x0c00 => Some(Self::MessageInvalidID),
             0x0d00 => Some(Self::BanInvalidID),
             0x0d01 => Some(Self::ConnectFailedBanned),
             0x0d02 => Some(Self::RenameFailedBanned),
             0x0d03 => Some(Self::BanFlooding),
+            0x0f00 => Some(Self::PrivilegeKeyInvalid),
+            0x1400 => Some(Self::APIKeyOutOfScope),
+            0x1402 => Some(Self::APIKeyInvalid),
+            0x1403 => Some(Self::APIKeyInvalidID),
+            0x1404 => Some(Self::APIKeyMissing),
             0x1603 => Some(Self::StreamNotFound),
             0x1604 => Some(Self::StreamNotParticipating),
             0x1606 => Some(Self::StreamAlreadyJoined),
@@ -875,6 +937,12 @@ impl Error {
     }
 }
 
+/// Return how long (in milliseconds) the server asked a flooded client (`ErrorCode::ClientIsFlooding` / 524)
+/// to wait before retrying, or `None` for any other error or missing wait hint.
+pub fn flood_wait_ms(error: &Error) -> Option<u64> {
+    error.flood_retry_delay().map(|d| d.as_millis() as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,5 +1193,61 @@ mod tests {
         ));
         assert_eq!(S3TransferStage::Presign.to_string(), "presign");
         assert_eq!(S3TransferStage::Complete.to_string(), "complete");
+    }
+
+    #[test]
+    fn batch_4_permission_database_credential_and_flood_helpers_roundtrip() {
+        let cases = [
+            (ErrorCode::OK, 0x0000, "0"),
+            (ErrorCode::Undefined, 0x0001, "1"),
+            (ErrorCode::NotImplemented, 0x0002, "2"),
+            (ErrorCode::ClientAlreadySubscribed, 0x0205, "517"),
+            (ErrorCode::ClientNotLoggedIn, 0x0206, "518"),
+            (ErrorCode::ClientInvalidPassword, 0x0208, "520"),
+            (ErrorCode::ClientIsOnline, 0x020b, "523"),
+            (ErrorCode::ClientNotSubscribed, 0x0210, "528"),
+            (ErrorCode::ChannelDefaultRequirePermanent, 0x0306, "774"),
+            (ErrorCode::ChannelInvalidFlags, 0x0307, "775"),
+            (ErrorCode::ChannelParentNotPermanent, 0x0308, "776"),
+            (ErrorCode::ChannelIsPrivateChannel, 0x030e, "782"),
+            (ErrorCode::ServerInvalidID, 0x0400, "1024"),
+            (ErrorCode::ServerMaxClientsReached, 0x0403, "1027"),
+            (ErrorCode::ServerVersionOutdated, 0x040d, "1037"),
+            (ErrorCode::Database, 0x0500, "1280"),
+            (ErrorCode::DatabaseConstraint, 0x0504, "1284"),
+            (ErrorCode::DatabaseReinvoke, 0x0505, "1285"),
+            (ErrorCode::ParameterQuote, 0x0600, "1536"),
+            (ErrorCode::ParameterInvalidCount, 0x0601, "1537"),
+            (ErrorCode::ParameterInvalidSize, 0x0605, "1541"),
+            (ErrorCode::ParameterChecksum, 0x0607, "1543"),
+            (ErrorCode::PermissionDefaultGroupForbidden, 0x0a04, "2564"),
+            (ErrorCode::PermissionInvalidValue, 0x0a06, "2566"),
+            (ErrorCode::PermissionTemplateGroupIsUsed, 0x0a0b, "2571"),
+            (ErrorCode::MessageInvalidID, 0x0c00, "3072"),
+            (ErrorCode::PrivilegeKeyInvalid, 0x0f00, "3840"),
+            (ErrorCode::APIKeyOutOfScope, 0x1400, "5120"),
+            (ErrorCode::APIKeyInvalid, 0x1402, "5122"),
+            (ErrorCode::APIKeyInvalidID, 0x1403, "5123"),
+            (ErrorCode::APIKeyMissing, 0x1404, "5124"),
+        ];
+        for (variant, hex_code, wire_id) in cases {
+            assert_eq!(variant.code(), hex_code);
+            assert_eq!(ErrorCode::from_id(wire_id), Some(variant));
+        }
+
+        let flood_ms = Error::ServerError {
+            id: "524".into(),
+            server_message: "client is flooding".into(),
+            extra_message: Some("retry in 1985ms".into()),
+        };
+        assert_eq!(flood_wait_ms(&flood_ms), Some(1985));
+
+        let flood_secs = Error::ServerError {
+            id: "524".into(),
+            server_message: "client is flooding".into(),
+            extra_message: Some("please wait 4 seconds".into()),
+        };
+        assert_eq!(flood_wait_ms(&flood_secs), Some(4_000));
+        assert_eq!(flood_wait_ms(&Error::NotConnected), None);
     }
 }

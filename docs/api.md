@@ -194,10 +194,66 @@ When the server ends an established session with error 3329 (banned), the
 | `getClientInfo(client, clid)`                          | Get detailed client information            |
 | `getServerInfo(client)` / `client.get_server_info()`   | Query `serverinfo`, merge non-counter properties into cache, and return `ServerInfo` |
 | `getServerVariables(client)` / `client.get_server_variables()` | Query `servergetvariables`, merge non-counter properties, and return updated `ServerInfo` |
+| `whoAmI(client)` / `client.who_am_i()`                 | Query `whoami` for server status/ID/port/UUID and own client/channel/database ID (`WhoAmI`) |
+| `getVersion(client)` / `client.get_version()`          | Query server build version and platform (`version` -> `ServerVersion`) |
 | `client.exec_command(cmd, timeout?)`                   | Execute a raw command                      |
 | `client.exec_command_with_response(cmd, timeout?)`     | Execute a command and return response data |
 | `client.send_raw_command(cmd, params)` / `sendRawCommand(client, cmd, params)` | Build and execute an arbitrary command with escaped parameters |
 | `client.send_command_no_wait(cmd)`                     | Fire-and-forget command                    |
+
+## Permissions
+
+Unified permission identifier `PermissionKey` (`Permission` alias) accepts either a numeric `permid` (`From<u32>` / `permission_by_id` / `permissionByID`) or symbolic `permsid` (`From<&str>` / `From<String>` / `permission_by_name` / `permissionByName`), rejecting `0` and empty strings before sending.
+
+| Function | Description |
+| --- | --- |
+| `list_permissions(client)` / `listPermissions` / `client.list_permissions()` | `permissionlist` catalogue (`Vec<PermissionInfo>`); drops group marker rows, numbers voice-protocol rows 1-based when `permid` is absent, 1281 -> empty |
+| `get_permission_id_by_name(client, name)` / `get_permission_ids_by_name(client, names)` | `permidgetbyname` single (`Option<u32>`) and `|` batch (`Vec<PermissionIdMapping>`); empty batch is a no-op |
+| `find_permission(client, perm)` / `findPermission` | `permfind` returning typed `Vec<PermissionLocation>` (`ServerGroup` / `Client` / `Channel` / `ChannelGroup` / `ChannelClient` / `Unknown`); 1281 -> empty |
+| `get_own_permission(client, perm)` / `get_own_permissions(client, perms)` | `permget` returning resolved `OwnPermission` (`id`, `name`, `value`); mixed ID/name batches auto-split into two commands and restore input order |
+| `get_permission_overview(client, cid, cldbid)` / `getPermissionOverview` | `permoverview cid=<cid> cldbid=<cldbid> permid=0` (`Vec<PermissionOverviewEntry>`); 1281 -> empty |
+| `reset_permissions(client)` / `resetPermissions` | `permreset`, returning the newly generated administrator privilege key `token: String` |
+| `list_server_group_permissions` / `add_server_group_permission` / `add_server_group_permissions` / `delete_server_group_permission` / `delete_server_group_permissions` | ServerGroup permissions (`servergroup{perm,addperm,delperm}`; list supports `PermissionListOptions { permsid }` & 1281 fallback; add/delete batches support `BatchOptions { continue_on_error }`) |
+| `add_server_group_permission_by_type` / `add_server_group_permissions_by_type` / `delete_server_group_permission_by_type` / `delete_server_group_permissions_by_type` | Instance-wide regular group auto-update permissions (`servergroupauto{add,del}perm` via `GroupAutoUpdateType`) |
+| `list_channel_group_permissions` / `add_channel_group_permission` / `add_channel_group_permissions` / `delete_channel_group_permission` / `delete_channel_group_permissions` | ChannelGroup permissions (`channelgroup{perm,addperm,delperm}`; add/delete batches support `BatchOptions`) |
+| `list_channel_permissions` / `add_channel_permission` / `add_channel_permissions` / `delete_channel_permission` / `delete_channel_permissions` | Channel permissions (`channel{perm,addperm,delperm}`; add batch supports `BatchOptions`) |
+| `list_client_permissions` / `add_client_permission` / `add_client_permissions` / `delete_client_permission` / `delete_client_permissions` | Client global permissions (`client{perm,addperm,delperm}` with `permskip`; add batch supports `BatchOptions`) |
+| `list_channel_client_permissions` / `add_channel_client_permission` / `add_channel_client_permissions` / `delete_channel_client_permission` / `delete_channel_client_permissions` | ChannelClient permissions (`channelclient{perm,addperm,delperm}`; add batch supports `BatchOptions`) |
+
+## Offline Client Database & Custom Properties
+
+| Function | Description |
+| --- | --- |
+| `list_client_database(client, opts)` / `listClientDatabase` | `clientdblist` with `ClientDatabasePageOptions` (`start`, `limit` -> `duration`, `count` -> `-count`); 1281 -> empty |
+| `iterate_client_database(client, opts)` / `list_all_client_database(client, opts)` | Lazy `ClientDatabasePager` (`next_page` / `next` / `collect_all`) matching upstream `iterateClientDatabase` stopping rules (1281, short page after full page, short first page cap, stagnant `start` guard; default `page_size = 100`) |
+| `find_client_database(client, pattern)` / `find_client_database_by_uid(client, pattern)` | `clientdbfind` by nickname or `-uid` (`Vec<u64>`); 1281 -> empty |
+| `get_client_database_info(client, cldbid)` / `edit_client_database(client, cldbid, edit)` / `delete_client_database(client, cldbid)` | `clientdbinfo` / `clientdbedit` / `clientdbdelete` |
+| `get_custom_properties(client, cldbid)` / `list_custom_properties` / `find_custom_property(client, ident, pattern)` / `set_custom_property` / `delete_custom_property` | `custominfo` (512 and 1281 -> empty), `customsearch` (1281 -> empty), `customset`, `customdelete` |
+
+## Privilege Keys, Temporary Passwords & Credentials
+
+| Function | Description |
+| --- | --- |
+| `list_privilege_keys(client)` / `add_privilege_key(client, opts)` / `delete_privilege_key(client, token)` / `use_privilege_key(client, token)` | `privilegekey{list,add,delete,use}`; `PrivilegeKeyOptions` encodes `tokentype` 0/1 and double-escaped `tokencustomset`, returning the generated `token: String`; list 1281 -> empty |
+| `list_temp_passwords(client)` / `add_temp_password(client, opts)` / `delete_temp_password(client, pw)` | `servertemppassword{list,add,del}`; `pw` is sent cleartext while `tcpw` is hashed via `hash_password`, positive `duration_ms < 1000` rounds up to `1s`, list 1281 -> empty |
+| `add_api_key(client, scope, opts)` / `list_api_keys(client, opts)` / `delete_api_key(client, id)` | `apikey{add,list,del}` with `ApiKeyScope` (`Read`/`Write`/`Manage`), `ApiKeyOwner` (`Client(id)`/`All`), `time_left=unlimited` handling, optional client-side `scope` filter, and 1281 -> empty |
+| `set_query_login(client, name)` / `setQueryLogin` | `clientsetserverquerylogin`, returning the generated ServerQuery login password (`String`) |
+
+## Offline Messages, Complaints & Server Log
+
+| Function | Description |
+| --- | --- |
+| `list_messages(client)` / `get_message(client, id)` / `send_offline_message(client, uid, subject, msg)` / `delete_message(client, id)` / `update_message_flag(client, id, flags)` | `message{list,get,add,del,updateflag}`; `list_messages` 1281 -> empty |
+| `list_complaints(client, opts)` / `add_complaint(client, target_dbid, msg)` / `delete_complaint(client, target_dbid, from_dbid)` / `delete_all_complaints(client, target_dbid)` | `complain{list,add,del,delall}`; optional `target_client_db_id` filter (`None`/`Some(0)` lists all), list 1281 -> empty |
+| `view_log(client, opts)` / `add_log(client, level, msg)` | `logview` (`lines`, `reverse`, `instance`, `begin_pos`, multi-row `l` parsing, 1281 -> empty `LogPage`) and `logadd` (`LogLevel::{Error,Warning,Debug,Info}`) |
+
+## Additional Utilities & Protocol Enums
+
+- `escape` / `unescape`: TeamSpeak wire string escaping and unescaping.
+- `flood_wait_ms` / `floodWaitMs`: Extract server-requested flood wait duration (ms) from `ErrorCode::ClientIsFlooding` (524).
+- `Resolver` / `lookup_tsdns` / `lookupTSDNS`: SRV / TSDNS / nickname address discovery.
+- Protocol enums: `Reason`, `GroupType`, `GroupNameMode`, `GroupAutoUpdateType`, `ClientType`, `Codec`, `CodecEncryptionMode`, `BannerMode`, `HostMessageMode`, `TextMessageTarget`, `PermissionTarget`, `PrivilegeKeyType`, `ApiKeyScope` (`APIKeyScope`), `LogLevel`, `VirtualServerStatus`, `BindingSubsystem`.
+- Constants: `MAX_SECURITY_LEVEL` (`160`), `MAX_RSA_CHALLENGE_LEVEL` (`4_000_000`), `DEFAULT_CLIENT_DB_PAGE_SIZE` (`100`).
 
 ## File Transfers & Directory Browser
 

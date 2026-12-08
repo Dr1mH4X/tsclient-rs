@@ -421,11 +421,69 @@ cargo run --example channel_icons
 
 文件传输默认自动复用当前连接主机（`client.host()`）；若需要显式覆盖传输主机，可通过 `TS_ICON_HOST` 指定 `AvatarTransferOptions.host`。示例将 `max_size` 限制为 1 MiB。
 
-## 读取服务器报告的权限
+## 读取服务器报告的权限与权限管理
 
-先通过 `client.exec_command_with_response("permissionlist", 5000)` 读取服务器的权限名称表，再使用对应 id 调用 `client.permission_value(id)`。返回 `None` 表示未知或已撤销，界面应禁用相应管理操作；最终操作仍由服务器校验。
+可通过 `client.list_permissions()` 读取服务器完整权限目录，或通过 `client.get_own_permission("i_client_move_power")` / `client.get_own_permissions(&[...])` 查询当前连接解析后的有效权限；对于服务器组、频道组、频道、客户端及频道客户端，可直接使用统一标识 `PermissionKey`（`u32` 或 `&str`）进行增删查：
 
-`Error::ServerError` 的 `extra_message` 可读取服务端附加说明。命令执行器自动处理带等待时间的防刷拒绝；超时或没有等待时间的拒绝直接返回，不重发已执行结果未知的请求。
+```rust
+use tsclient_rs::*;
+
+// 查询目录与自身有效权限
+let catalogue = client.list_permissions().await?;
+let own = client.get_own_permission("i_client_talk_power").await?;
+
+// 为服务器组批量设置权限，并查询带符号名的权限列表
+client
+    .add_server_group_permissions(
+        6,
+        &[ServerGroupPermissionValue::new("i_client_talk_power", 75, false, false)],
+        BatchOptions { continue_on_error: true },
+    )
+    .await?;
+let perms = client
+    .list_server_group_permissions(6, PermissionListOptions { permsid: true })
+    .await?;
+
+// 分页遍历离线客户端数据库
+let mut pager = client.iterate_client_database(PagingOptions::default())?;
+while let Some(entry) = pager.next().await? {
+    println!("cldbid={} nick={}", entry.database_id, entry.nickname);
+}
+
+// 创建带自定义属性的特权密钥与临时密码
+let token = client
+    .add_privilege_key(
+        &PrivilegeKeyOptions::server_group(6)
+            .with_description("Admin invite")
+            .with_custom_set(vec![CustomProperty {
+                ident: "account".into(),
+                value: "ops-1".into(),
+            }]),
+    )
+    .await?;
+client
+    .add_temp_password(&TempPasswordOptions {
+        password: "guest-pass".into(),
+        description: "Temporary access".into(),
+        duration_ms: 3_600_000,
+        target_channel_id: Some(1),
+        target_channel_password: None,
+    })
+    .await?;
+
+// 读取服务器日志与离线信箱
+let log_page = client
+    .view_log(LogViewOptions {
+        lines: Some(20),
+        reverse: true,
+        instance: false,
+        begin_pos: None,
+    })
+    .await?;
+let inbox = client.list_messages().await?;
+```
+
+`Error::ServerError` 的 `extra_message` 可读取服务端附加说明（可使用 `flood_wait_ms(&err)` 解析 524 等待毫秒数）。命令执行器自动处理带等待时间的防刷拒绝；超时或没有等待时间的拒绝直接返回，不重发已执行结果未知的请求。
 
 ## TS6 屏幕共享控制面（`stream` feature）
 

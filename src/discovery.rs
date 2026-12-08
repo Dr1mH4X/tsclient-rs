@@ -292,6 +292,15 @@ impl Resolver {
     }
 }
 
+/// Query a TSDNS server directly for `query_host` (aligned with `teamspeak-js` `lookupTSDNS`).
+pub async fn lookup_tsdns(
+    tsdns_addr: &str,
+    query_host: &str,
+    signal: Option<&AbortSignal>,
+) -> Option<String> {
+    Resolver::query_tsdns(tsdns_addr, query_host, signal).await
+}
+
 #[async_trait::async_trait]
 impl AddrResolver for Resolver {
     async fn resolve(

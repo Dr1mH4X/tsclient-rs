@@ -292,6 +292,202 @@ pub async fn get_server_connection_info(client: &Client) -> Result<ServerConnect
     Ok(parse_server_connection_info(row))
 }
 
+// ---- Server version & whoami -----------------------------------------------
+
+/// 服务端构建版本信息（`version`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ServerVersion {
+    pub version: String,
+    pub build: u64,
+    pub platform: String,
+}
+
+pub(crate) fn parse_server_version(row: &HashMap<String, String>) -> ServerVersion {
+    let get = |k: &str| row.get(k).map(String::as_str).unwrap_or("");
+    ServerVersion {
+        version: get("version").to_string(),
+        build: helpers::parse_u64_num(get("build")),
+        platform: get("platform").to_string(),
+    }
+}
+
+/// 查询服务器构建版本（`version`）。
+pub async fn get_version(client: &Client) -> Result<ServerVersion, Error> {
+    let rows = client
+        .exec_command_with_response("version", QUERY_TIMEOUT_MS)
+        .await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| Error::Teamspeak("no data returned for version".into()))?;
+    Ok(parse_server_version(row))
+}
+
+/// 当前连接身份与所在虚拟服务器信息（`whoami`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct WhoAmI {
+    pub server_status: String,
+    pub server_id: u64,
+    pub server_uid: String,
+    pub server_port: u16,
+    pub client_id: i32,
+    pub channel_id: u64,
+    pub nickname: String,
+    pub database_id: u64,
+    pub login_name: String,
+    pub uid: String,
+    /// TS6 上报的 `virtualserver_uuid`；TS3 不下发时为 `None`。
+    pub server_uuid: Option<String>,
+    /// `client_origin_server_id`；未下发时为 `0`。
+    pub origin_server_id: u64,
+}
+
+pub(crate) fn parse_who_am_i(row: &HashMap<String, String>) -> WhoAmI {
+    let get = |k: &str| row.get(k).map(String::as_str).unwrap_or("");
+    WhoAmI {
+        server_status: get("virtualserver_status").to_string(),
+        server_id: helpers::parse_u64(get("virtualserver_id")),
+        server_uid: get("virtualserver_unique_identifier").to_string(),
+        server_port: helpers::parse_u16(get("virtualserver_port")) as u16,
+        client_id: helpers::parse_u16(get("client_id")),
+        channel_id: helpers::parse_u64(get("client_channel_id")),
+        nickname: get("client_nickname").to_string(),
+        database_id: helpers::parse_u64(get("client_database_id")),
+        login_name: get("client_login_name").to_string(),
+        uid: get("client_unique_identifier").to_string(),
+        server_uuid: row.get("virtualserver_uuid").cloned(),
+        origin_server_id: helpers::parse_u64(get("client_origin_server_id")),
+    }
+}
+
+/// 查询服务端视角下当前连接的身份与虚拟服务器信息（`whoami`）。
+pub async fn who_am_i(client: &Client) -> Result<WhoAmI, Error> {
+    let rows = client
+        .exec_command_with_response("whoami", QUERY_TIMEOUT_MS)
+        .await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| Error::Teamspeak("no data returned for whoami".into()))?;
+    Ok(parse_who_am_i(row))
+}
+
+// ---- Temporary server passwords --------------------------------------------
+
+/// 服务器临时密码条目（`servertemppasswordlist`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct TempPassword {
+    /// 临时密码明文（`pw_clear`）。
+    pub password: String,
+    /// 描述文案（`desc`）。
+    pub description: String,
+    pub creator_nickname: String,
+    pub creator_uid: String,
+    pub starts_at_ms: Option<i64>,
+    pub ends_at_ms: Option<i64>,
+    pub target_channel_id: u64,
+    pub target_channel_password: String,
+}
+
+/// 创建服务器临时密码参数（`servertemppasswordadd`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct TempPasswordOptions {
+    /// 临时密码明文（`pw`，不能为空，按上游规则以明文发送由服务端存管）。
+    pub password: String,
+    /// 说明文案（`desc`）。
+    pub description: String,
+    /// 有效时长（毫秒），发包转换为整秒（正数不足 1 秒向上取 1 秒）。
+    pub duration_ms: u64,
+    /// 目标落点频道 ID（`tcid`）；`None` 时发送 `0`（默认频道）。
+    pub target_channel_id: Option<u64>,
+    /// 目标频道明文密码（`tcpw`）；非空时经 `hash_password` 哈希后发送，`None` 或空串发送空 `tcpw=`。
+    pub target_channel_password: Option<String>,
+}
+
+pub(crate) fn parse_temp_password(row: &HashMap<String, String>) -> TempPassword {
+    let get = |k: &str| row.get(k).map(String::as_str).unwrap_or("");
+    TempPassword {
+        password: get("pw_clear").to_string(),
+        description: get("desc").to_string(),
+        creator_nickname: get("nickname").to_string(),
+        creator_uid: get("uid").to_string(),
+        starts_at_ms: crate::view::parse_timestamp_ms(get("start")),
+        ends_at_ms: crate::view::parse_timestamp_ms(get("end")),
+        target_channel_id: helpers::parse_u64(get("tcid")),
+        target_channel_password: get("tcpw").to_string(),
+    }
+}
+
+/// 列出服务器上活跃的临时密码（`servertemppasswordlist`）；1281 返回空列表。
+pub async fn list_temp_passwords(client: &Client) -> Result<Vec<TempPassword>, Error> {
+    let rows = match client
+        .exec_command_with_response("servertemppasswordlist", QUERY_TIMEOUT_MS)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(rows.iter().map(parse_temp_password).collect())
+}
+
+pub(crate) fn build_add_temp_password_command(temp: &TempPasswordOptions) -> Result<String, Error> {
+    if temp.password.is_empty() {
+        return Err(Error::Teamspeak(
+            "a temporary password cannot be empty".into(),
+        ));
+    }
+    let duration_secs = helpers::to_wire_seconds(temp.duration_ms);
+    let tcid = temp.target_channel_id.unwrap_or(0);
+    // Align with `teamspeak-js`: `pw` is sent cleartext; only `tcpw` is hashed via `hash_password`.
+    let tcpw = helpers::hash_password(temp.target_channel_password.as_deref().unwrap_or(""));
+    Ok(build_command_owned(
+        "servertemppasswordadd",
+        &[
+            ("pw".into(), temp.password.clone()),
+            ("desc".into(), temp.description.clone()),
+            ("duration".into(), duration_secs.to_string()),
+            ("tcid".into(), tcid.to_string()),
+            ("tcpw".into(), tcpw),
+        ],
+    ))
+}
+
+/// 创建服务器临时密码（`servertemppasswordadd`）；`pw` 明文发送，`tcpw` 经 `hash_password` 哈希。
+pub async fn add_temp_password(
+    client: &Client,
+    temp: &TempPasswordOptions,
+) -> Result<(), Error> {
+    let cmd = build_add_temp_password_command(temp)?;
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+pub(crate) fn build_delete_temp_password_command(password: &str) -> String {
+    build_command_ordered("servertemppassworddel", &[("pw", password)])
+}
+
+/// 删除服务器临时密码（`servertemppassworddel`）。
+pub async fn delete_temp_password(client: &Client, password: &str) -> Result<(), Error> {
+    let cmd = build_delete_temp_password_command(password);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +576,135 @@ mod tests {
         assert_eq!(info.connected_time_ms, 3_600_000);
         assert!((info.packet_loss - 0.025).abs() < 1e-9);
         assert!((info.ping_ms - 18.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_who_am_i_and_server_version() {
+        let ts6_row: HashMap<String, String> = [
+            ("virtualserver_status", "online"),
+            ("virtualserver_id", "1"),
+            ("virtualserver_unique_identifier", "srv-uid="),
+            ("virtualserver_port", "9987"),
+            ("client_id", "42"),
+            ("client_channel_id", "3"),
+            ("client_nickname", "Bot"),
+            ("client_database_id", "9"),
+            ("client_login_name", ""),
+            ("client_unique_identifier", ""),
+            ("virtualserver_uuid", "ef591a18-7fcc-550b-a4e1-db059a6d73ab"),
+            ("client_origin_server_id", "2"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+        let me = parse_who_am_i(&ts6_row);
+        assert_eq!(me.server_status, "online");
+        assert_eq!(me.server_id, 1);
+        assert_eq!(me.server_uid, "srv-uid=");
+        assert_eq!(me.server_port, 9987);
+        assert_eq!(me.client_id, 42);
+        assert_eq!(me.channel_id, 3);
+        assert_eq!(me.nickname, "Bot");
+        assert_eq!(me.database_id, 9);
+        assert_eq!(
+            me.server_uuid.as_deref(),
+            Some("ef591a18-7fcc-550b-a4e1-db059a6d73ab")
+        );
+        assert_eq!(me.origin_server_id, 2);
+
+        let ts3_row = HashMap::from([("client_origin_server_id".to_string(), "0".to_string())]);
+        let ts3_me = parse_who_am_i(&ts3_row);
+        assert_eq!(ts3_me.server_uuid, None);
+        assert_eq!(ts3_me.origin_server_id, 0);
+
+        let ver_row: HashMap<String, String> = [
+            ("version", "3.13.7"),
+            ("build", "1655727713"),
+            ("platform", "Linux"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(
+            parse_server_version(&ver_row),
+            ServerVersion {
+                version: "3.13.7".into(),
+                build: 1_655_727_713,
+                platform: "Linux".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn temp_password_encoding_hashing_and_parsing() {
+        assert!(
+            build_add_temp_password_command(&TempPasswordOptions {
+                password: String::new(),
+                description: "d".into(),
+                duration_ms: 1,
+                target_channel_id: None,
+                target_channel_password: None,
+            })
+            .is_err()
+        );
+
+        // `pw` stays cleartext; empty `tcpw` stays empty; tcid defaults to 0.
+        assert_eq!(
+            build_add_temp_password_command(&TempPasswordOptions {
+                password: "pw".into(),
+                description: "d".into(),
+                duration_ms: 60_000,
+                target_channel_id: None,
+                target_channel_password: None,
+            })
+            .unwrap(),
+            "servertemppasswordadd pw=pw desc=d duration=60 tcid=0 tcpw="
+        );
+
+        // Non-empty `tcpw` is hashed with SHA-1 + Base64; positive < 1s rounds up to 1s.
+        assert_eq!(
+            build_add_temp_password_command(&TempPasswordOptions {
+                password: "guest pass".into(),
+                description: "short".into(),
+                duration_ms: 250,
+                target_channel_id: Some(7),
+                target_channel_password: Some("secret".into()),
+            })
+            .unwrap(),
+            "servertemppasswordadd pw=guest\\spass desc=short duration=1 tcid=7 tcpw=5en6G6MezRroT3XKqkdPOmY\\/BfQ="
+        );
+
+        assert_eq!(
+            build_delete_temp_password_command("guest pass"),
+            "servertemppassworddel pw=guest\\spass"
+        );
+
+        let row: HashMap<String, String> = [
+            ("pw_clear", "abc"),
+            ("desc", "x"),
+            ("nickname", "Admin"),
+            ("uid", "adm-uid="),
+            ("start", "1700000000"),
+            ("end", "1700003600"),
+            ("tcid", "2"),
+            ("tcpw", "chanpw"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(
+            parse_temp_password(&row),
+            TempPassword {
+                password: "abc".into(),
+                description: "x".into(),
+                creator_nickname: "Admin".into(),
+                creator_uid: "adm-uid=".into(),
+                starts_at_ms: Some(1_700_000_000_000),
+                ends_at_ms: Some(1_700_003_600_000),
+                target_channel_id: 2,
+                target_channel_password: "chanpw".into(),
+            }
+        );
     }
 }
