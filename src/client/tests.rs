@@ -224,15 +224,8 @@ fn live_view_ignores_channellist_and_tracks_enter_and_update() {
         view.reset();
         view.collect_channel(ChannelInfo {
             id: 7,
-            parent_id: 0,
-            order: 0,
             name: "Live".to_string(),
-            description: String::new(),
-            password_protected: None,
-            max_clients: None,
-            max_clients_limited: None,
-            codec: None,
-            icon_id: None,
+            ..ChannelInfo::default()
         });
         view.finish();
     }
@@ -763,15 +756,8 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
         inner.view.write().unwrap().set_self_id(1);
         inner.view.write().unwrap().collect_channel(ChannelInfo {
             id: 1,
-            parent_id: 0,
-            order: 0,
             name: "Lobby".into(),
-            description: String::new(),
-            password_protected: None,
-            max_clients: None,
-            max_clients_limited: None,
-            codec: None,
-            icon_id: None,
+            ..ChannelInfo::default()
         });
         inner.view.write().unwrap().finish();
     }
@@ -1171,8 +1157,8 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
         }
     }));
     client.on_disconnected(Arc::new(move |ev| {
-        if let Event::Disconnected(err) = ev {
-            let _ = disc_tx.send(err);
+        if let Event::Disconnected(disc) = ev {
+            let _ = disc_tx.send(disc.error);
         }
     }));
 
@@ -1906,10 +1892,11 @@ async fn get_channel_info_parses_nameless_row_and_fills_channel_id() {
     assert_eq!(info.parent_id, 2);
     assert_eq!(info.order, 5);
     assert_eq!(info.name, "Lobby 1");
-    assert_eq!(info.description, "Rules and info");
+    assert_eq!(info.topic.as_deref(), Some("Topic"));
+    assert_eq!(info.description.as_deref(), Some("Rules and info"));
     assert_eq!(info.password_protected, Some(true));
     assert_eq!(info.max_clients, Some(16));
-    assert_eq!(info.max_clients_limited, Some(true));
+    assert_eq!(info.is_max_clients_unlimited, Some(false));
     assert_eq!(info.codec, Some(4));
     assert_eq!(info.icon_id, Some(u32::MAX));
 }
@@ -1932,15 +1919,9 @@ async fn get_channel_description_matches_target_channel_and_preserves_directory(
         view.reset();
         view.collect_channel(ChannelInfo {
             id: 7,
-            parent_id: 0,
-            order: 0,
             name: "Lobby".into(),
-            description: "Cached Topic".into(),
-            password_protected: None,
-            max_clients: None,
-            max_clients_limited: None,
-            codec: None,
-            icon_id: None,
+            topic: Some("Cached Topic".into()),
+            ..ChannelInfo::default()
         });
         view.finish();
     }
@@ -1978,7 +1959,8 @@ async fn get_channel_description_matches_target_channel_and_preserves_directory(
     );
     assert_eq!(desc, "Channel rules\nhere");
     let channels = client.channels();
-    assert_eq!(channels[0].description, "Updated Topic");
+    assert_eq!(channels[0].topic.as_deref(), Some("Updated Topic"));
+    assert_eq!(channels[0].description, None);
 
     let inner = Arc::clone(&client.inner);
     *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
@@ -2178,8 +2160,9 @@ async fn channel_notifications_dispatch_typed_events() {
             assert_eq!(ev.parent_id, 0);
             assert_eq!(ev.channel.name, "Room A");
             assert_eq!(ev.channel.password_protected, Some(true));
-            assert_eq!(ev.changes.get("channel_name").unwrap(), "Room A");
-            assert!(!ev.changes.contains_key("invokerid"));
+            assert_eq!(ev.changes.name.as_deref(), Some("Room A"));
+            assert_eq!(ev.changes.password_protected, Patch::Set(true));
+            assert_eq!(ev.changes.parent_id, Some(0));
             assert_eq!(ev.invoker_id, 3);
             assert_eq!(ev.invoker_name, "Alice");
             assert_eq!(ev.invoker_uid, "u1=");
@@ -2190,8 +2173,11 @@ async fn channel_notifications_dispatch_typed_events() {
         Event::ChannelEdited(ev) => {
             assert_eq!(ev.channel_id, 5);
             assert_eq!(ev.reason_id, 10);
-            assert_eq!(ev.changes.len(), 1);
-            assert_eq!(ev.changes.get("channel_name").unwrap(), "Room B");
+            assert_eq!(ev.changes.name.as_deref(), Some("Room B"));
+            assert_eq!(ev.changes.topic, Patch::Unchanged);
+            let current = ev.current.as_ref().expect("merged live channel");
+            assert_eq!(current.name, "Room B");
+            assert_eq!(current.password_protected, Some(true));
         }
         other => panic!("expected ChannelEdited, got {other:?}"),
     }
@@ -2688,7 +2674,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
         tokio::sync::mpsc::unbounded_channel();
 
     let client_for_conn = Arc::clone(&client);
-    client.on_connected(Arc::new(move || {
+    client.on_connected(Arc::new(move |_| {
         let _ = connected_seen_info_tx.send(client_for_conn.server_info());
     }));
     client.on_server_info_updated(Arc::new(move |event| {
@@ -3280,7 +3266,7 @@ async fn lifecycle_handlers_persist_across_reconnects_in_causal_order() {
 
     let log_conn = Arc::clone(&log);
     let tx_conn = done_tx.clone();
-    client.on_connected(Arc::new(move || {
+    client.on_connected(Arc::new(move |_| {
         log_conn.lock().unwrap().push("connected");
         let _ = tx_conn.send(());
     }));
@@ -4214,4 +4200,996 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
         .cmd_track
         .resolve(rc2, None);
     assert!(next_task.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn view_groups_absorption_coalescing_and_list_apis() {
+    let client = Arc::new(Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".to_string(),
+        "bot".to_string(),
+        ClientOptions::default(),
+    ));
+    let sender = client.handler.lock().unwrap().create_packet_sender();
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.crypt.crypto_init_complete = true;
+        inner.status = ClientStatus::Connected;
+        inner.clid = 1;
+        {
+            let mut view = inner.view.write().unwrap();
+            view.reset();
+            view.set_self_id(1);
+            view.finish();
+        }
+        inner.cmd_track.signal_welcome_complete();
+    }
+
+    assert!(!client.groups_loaded());
+    assert!(client.server_groups().is_empty());
+    assert!(client.channel_groups().is_empty());
+
+    let (vc_tx, mut vc_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    client.on_view_changed(Arc::new(move |ev| {
+        if let Event::ViewChanged(v) = ev {
+            let _ = vc_tx.send(v.revision);
+        }
+    }));
+
+    // 同一数据包内同时到达频道组列表、客户端进房与服务器组列表，仅触发一次 ViewChanged。
+    let packet_text = concat!(
+        "notifychannelgrouplist cgid=5 name=Channel\\sAdmin type=1 iconid=100 savedb=1 sortid=0 namemode=0 n_modifyp=75 n_member_addp=50 n_member_removep=50",
+        "|cgid=8 name=Guest type=1 iconid=0 savedb=0 sortid=0 namemode=0 n_modifyp=75 n_member_addp=0 n_member_removep=0\n",
+        "notifycliententerview cfid=0 ctid=1 reasonid=0 clid=40 client_nickname=Bob client_unique_identifier=u40 client_type=0\n",
+        "notifyservergrouplist sgid=6 name=Server\\sAdmin type=1 iconid=-1285107717 savedb=1 sortid=1 namemode=1 n_modifyp=75 n_member_addp=75 n_member_removep=75",
+        "|sgid=8 name=Guest type=1 iconid=0 savedb=0 sortid=2 namemode=0 n_modifyp=75 n_member_addp=0 n_member_removep=0"
+    );
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.defer_events = true;
+        inner.handle_command_lines(packet_text, &sender);
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+
+    let rev = tokio::time::timeout(Duration::from_secs(1), vc_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rev, client.view_revision());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(vc_rx.try_recv().is_err(), "same-packet updates coalesce into one ViewChanged");
+
+    assert!(client.groups_loaded());
+    assert!(client.handle.groups_loaded());
+    assert_eq!(client.server_groups().len(), 2);
+    assert_eq!(client.handle.server_groups().len(), 2);
+    assert_eq!(client.channel_groups().len(), 2);
+    assert_eq!(client.handle.channel_groups().len(), 2);
+
+    let sg6 = client.server_group(6).expect("sg6");
+    assert_eq!(sg6.name, "Server Admin");
+    assert_eq!(sg6.group_type, 1);
+    assert_eq!(sg6.icon_id, Some(3_009_859_579));
+    assert!(sg6.save_db);
+    assert_eq!(sg6.sort_id, 1);
+    assert_eq!(sg6.name_mode, 1);
+    assert_eq!(sg6.modify_power, 75);
+    assert_eq!(client.handle.server_group(6), Some(sg6));
+    assert_eq!(client.server_group(8).unwrap().icon_id, None);
+    assert_eq!(client.handle.channel_group(5).unwrap().name, "Channel Admin");
+
+    // 重复收到完全一致的列表不推进 revision 也不发 ViewChanged。
+    let before_rev = client.view_revision();
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.defer_events = true;
+        inner.handle_command_lines(
+            "notifyservergrouplist sgid=6 name=Server\\sAdmin type=1 iconid=-1285107717 savedb=1 sortid=1 namemode=1 n_modifyp=75 n_member_addp=75 n_member_removep=75|sgid=8 name=Guest type=1 iconid=0 savedb=0 sortid=2 namemode=0 n_modifyp=75 n_member_addp=0 n_member_removep=0",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    assert_eq!(client.view_revision(), before_rev);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(vc_rx.try_recv().is_err());
+
+    // list_channels / list_server_groups / list_channel_groups 均解析行并兼容 1281 空结果。
+    let inner_arc = Arc::clone(&client.inner);
+    let sender_cmd = client.handler.lock().unwrap().create_packet_sender();
+    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+        let rc: i32 = line.split("return_code=").last().unwrap().parse().unwrap();
+        let mut inner = inner_arc.lock().unwrap();
+        if line.starts_with("channellist ") {
+            inner.handle_command_str(
+                "channellist cid=1 cpid=0 channel_order=0 channel_name=Main channel_topic=Welcome channel_flag_default=1 channel_flag_permanent=1 channel_maxclients=-1 channel_flag_maxclients_unlimited=1 total_clients=3 seconds_empty=-1",
+                &sender_cmd,
+            );
+            inner.cmd_track.resolve(rc, None);
+        } else if line.starts_with("servergrouplist ") {
+            inner.handle_command_str(
+                "notifyservergrouplist sgid=10 name=Mod type=1 iconid=55 savedb=1 sortid=3 namemode=0 n_modifyp=75 n_member_addp=60 n_member_removep=60",
+                &sender_cmd,
+            );
+            inner.cmd_track.resolve(rc, None);
+        } else if line.starts_with("channelgrouplist ") {
+            inner.cmd_track.resolve(
+                rc,
+                Some(Error::ServerError {
+                    id: "1281".into(),
+                    server_message: "database empty result set".into(),
+                    extra_message: None,
+                }),
+            );
+        }
+        Box::pin(async { Ok(()) })
+    });
+
+    let channels = client.list_channels(ChannelListOptions::default()).await.unwrap();
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0].topic.as_deref(), Some("Welcome"));
+    assert_eq!(channels[0].description, None);
+    assert_eq!(channels[0].is_default, Some(true));
+    assert_eq!(channels[0].total_clients, Some(3));
+    assert_eq!(channels[0].empty_for_ms, None);
+
+    let sgs = client.list_server_groups().await.unwrap();
+    assert_eq!(sgs.len(), 1);
+    assert_eq!(sgs[0].id, 10);
+    assert_eq!(sgs[0].name, "Mod");
+    assert_eq!(sgs[0].icon_id, Some(55));
+    // 响应同时刷新 ViewStore 缓存。
+    assert_eq!(client.server_group(10).unwrap().name, "Mod");
+
+    // 1281 空结果返回空列表。
+    let cgs = client.list_channel_groups().await.unwrap();
+    assert!(cgs.is_empty());
+}
+
+#[tokio::test]
+async fn client_chat_composing_and_closed_dispatch_in_order_and_fallback_on_clid_zero() {
+    let client = Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".to_string(),
+        "bot".to_string(),
+        ClientOptions::default(),
+    );
+    client.inner.lock().unwrap().crypt.crypto_init_complete = true;
+    let sender = client.handler.lock().unwrap().create_packet_sender();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let tx_comp = tx.clone();
+    client.on_client_chat_composing(Arc::new(move |ev| {
+        if let Event::ClientChatComposing(e) = ev {
+            let _ = tx_comp.send(format!("composing:{}:{}", e.client_id, e.uid));
+        }
+    }));
+    let tx_closed = tx.clone();
+    client.on_client_chat_closed(Arc::new(move |ev| {
+        if let Event::ClientChatClosed(e) = ev {
+            let _ = tx_closed.send(format!("closed:{}:{}", e.client_id, e.uid));
+        }
+    }));
+    let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    client.on_raw_notification(Arc::new(move |ev| {
+        if let Event::RawNotification { name, .. } = ev {
+            let _ = raw_tx.send(name);
+        }
+    }));
+
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.defer_events = true;
+        inner.handle_command_lines(
+            "notifyclientchatcomposing clid=12 cluid=uid12=\n\
+             notifyclientchatclosed clid=12 cluid=uid12=\n\
+             notifyclientchatcomposing clid=0 cluid=bad=",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+
+    let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, "composing:12:uid12=");
+    assert_eq!(second, "closed:12:uid12=");
+
+    let raw = tokio::time::timeout(Duration::from_secs(1), raw_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw, "notifyclientchatcomposing");
+}
+
+#[tokio::test]
+async fn client_options_custom_version_platform_meta_data_and_one_time_privilege_key() {
+    let custom_sign = "A".repeat(86) + "==";
+    let client = Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".to_string(),
+        "TS Bot".to_string(),
+        ClientOptions {
+            privilege_key: Some("abc DEF+/=".to_string()),
+            meta_data: Some("{\"role\":\"bot\"}".to_string()),
+            version: Some("3.6.3 [Build: 1701166057]".to_string()),
+            platform: Some("Linux".to_string()),
+            version_sign: Some(custom_sign.clone()),
+            ..ClientOptions::default()
+        },
+    );
+    let sender = client.handler.lock().unwrap().create_packet_sender();
+
+    // 首次发送前，构建命令携带完整建连参数与一次性特权密钥。
+    let first_cmd = {
+        let mut inner = client.inner.lock().unwrap();
+        let cmd = crate::handshake::build_client_init_command(&inner);
+        crate::handshake::send_client_init(&mut inner, &sender);
+        cmd
+    };
+    let parsed_first = parse_command(&first_cmd).expect("valid first clientinit");
+    assert_eq!(parsed_first.name, "clientinit");
+    assert_eq!(
+        parsed_first.params.get("client_default_token").map(String::as_str),
+        Some("abc DEF+/=")
+    );
+    assert_eq!(
+        parsed_first.params.get("client_meta_data").map(String::as_str),
+        Some("{\"role\":\"bot\"}")
+    );
+    assert_eq!(
+        parsed_first.params.get("client_version").map(String::as_str),
+        Some("3.6.3 [Build: 1701166057]")
+    );
+    assert_eq!(
+        parsed_first.params.get("client_platform").map(String::as_str),
+        Some("Linux")
+    );
+    assert_eq!(
+        parsed_first.params.get("client_version_sign").map(String::as_str),
+        Some(custom_sign.as_str())
+    );
+
+    // 首次发送后实例内 privilege_key 已清空，重连再次发送 clientinit 不再携带特权密钥，但保留 meta_data / version / platform。
+    let second_cmd = {
+        let inner = client.inner.lock().unwrap();
+        assert!(inner.client_init_options.privilege_key.is_empty());
+        crate::handshake::build_client_init_command(&inner)
+    };
+    let parsed_second = parse_command(&second_cmd).expect("valid second clientinit");
+    assert_eq!(
+        parsed_second.params.get("client_default_token").map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        parsed_second.params.get("client_meta_data").map(String::as_str),
+        Some("{\"role\":\"bot\"}")
+    );
+    assert_eq!(
+        parsed_second.params.get("client_version").map(String::as_str),
+        Some("3.6.3 [Build: 1701166057]")
+    );
+    assert_eq!(
+        parsed_second.params.get("client_platform").map(String::as_str),
+        Some("Linux")
+    );
+
+    // 默认选项回退内置 Windows 版本、空 token 与空 meta_data。
+    let default_client = Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".to_string(),
+        "Bot".to_string(),
+        ClientOptions::default(),
+    );
+    let default_cmd =
+        crate::handshake::build_client_init_command(&default_client.inner.lock().unwrap());
+    let parsed_default = parse_command(&default_cmd).expect("valid default clientinit");
+    assert_eq!(
+        parsed_default.params.get("client_platform").map(String::as_str),
+        Some("Windows")
+    );
+    assert_eq!(
+        parsed_default.params.get("client_version").map(String::as_str),
+        Some("3.?.? [Build: 5680278000]")
+    );
+    assert_eq!(
+        parsed_default.params.get("client_default_token").map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        parsed_default.params.get("client_meta_data").map(String::as_str),
+        Some("")
+    );
+}
+
+#[tokio::test]
+async fn client_and_handle_send_whisper_and_group_whisper_enforce_state_and_targets() {
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink.local_addr().unwrap().to_string();
+
+    let client = Client::new(
+        crate::crypto::generate_identity(0),
+        sink_addr.clone(),
+        "Bot".to_string(),
+        ClientOptions::default(),
+    );
+
+    // 1. Disconnected client/handle rejects whisper and group whisper with NotConnected (even for empty targets).
+    assert!(matches!(
+        client.send_whisper(&[1, 2, 3], &WhisperTargets::default(), 5),
+        Err(Error::NotConnected)
+    ));
+    assert!(matches!(
+        client.send_group_whisper(
+            &[1, 2, 3],
+            GroupWhisperTarget::all_clients(GroupWhisperScope::AllChannels),
+            5
+        ),
+        Err(Error::NotConnected)
+    ));
+    assert!(matches!(
+        client
+            .handle
+            .send_whisper(&[1], &WhisperTargets::clients(vec![7]), 5),
+        Err(Error::NotConnected)
+    ));
+
+    // 2. Connect UDP socket and mark connected to inspect transmitted wire datagrams on loopback.
+    client.handler.lock().unwrap().connect(&sink_addr).await.unwrap();
+    client.handler.lock().unwrap().set_client_id(0x0042);
+    client.mark_connected();
+
+    // Discard initial Init1 packet emitted by start_with_socket.
+    let mut buf = [0u8; 4096];
+    let _ = tokio::time::timeout(Duration::from_secs(1), sink.recv_from(&mut buf))
+        .await
+        .expect("init1 packet timeout")
+        .unwrap();
+
+    // Direct whisper via Client (channels + clients).
+    client
+        .send_whisper(
+            &[0xde, 0xad],
+            &WhisperTargets {
+                clients: vec![7],
+                channels: vec![12],
+            },
+            4,
+        )
+        .unwrap();
+    let (n1, _) = tokio::time::timeout(Duration::from_secs(1), sink.recv_from(&mut buf))
+        .await
+        .expect("direct whisper recv timeout")
+        .unwrap();
+    assert_eq!(buf[8 + 4], 0x81); // VoiceWhisper (1) | Unencrypted (0x80)
+    assert_eq!(u16::from_be_bytes([buf[10], buf[11]]), 0x0042);
+    let payload1 = &buf[13..n1];
+    assert_eq!(u16::from_be_bytes([payload1[0], payload1[1]]), 0);
+    assert_eq!(payload1[2], 4);
+    assert_eq!(payload1[3], 1);
+    assert_eq!(payload1[4], 1);
+    assert_eq!(u64::from_be_bytes(payload1[5..13].try_into().unwrap()), 12);
+    assert_eq!(u16::from_be_bytes([payload1[13], payload1[14]]), 7);
+    assert_eq!(&payload1[15..], &[0xde, 0xad]);
+
+    // Group whisper validation: ServerGroup requires target_id, AllClients rejects non-zero target_id.
+    assert!(
+        client
+            .send_group_whisper(
+                &[1],
+                GroupWhisperTarget {
+                    target_type: GroupWhisperType::ServerGroup,
+                    scope: GroupWhisperScope::AllChannels,
+                    target_id: None,
+                },
+                5,
+            )
+            .is_err()
+    );
+    assert!(
+        client
+            .send_group_whisper(
+                &[1],
+                GroupWhisperTarget {
+                    target_type: GroupWhisperType::AllClients,
+                    scope: GroupWhisperScope::AllChannels,
+                    target_id: Some(9),
+                },
+                5,
+            )
+            .is_err()
+    );
+
+    // Group whisper via ClientHandle takes id=1 (previous invalid calls did not consume an id).
+    client
+        .handle
+        .send_group_whisper(
+            &[0xbe, 0xef],
+            GroupWhisperTarget::server_group(GroupWhisperScope::ChannelFamily, 6),
+            5,
+        )
+        .unwrap();
+    let (n2, _) = tokio::time::timeout(Duration::from_secs(1), sink.recv_from(&mut buf))
+        .await
+        .expect("group whisper recv timeout")
+        .unwrap();
+    assert_eq!(buf[8 + 4], 0xa1); // VoiceWhisper (1) | Unencrypted (0x80) | NewProtocol (0x20)
+    let payload2 = &buf[13..n2];
+    assert_eq!(u16::from_be_bytes([payload2[0], payload2[1]]), 1);
+    assert_eq!(payload2[2], 5);
+    assert_eq!(payload2[3], GroupWhisperType::ServerGroup as u8);
+    assert_eq!(payload2[4], GroupWhisperScope::ChannelFamily as u8);
+    assert_eq!(u64::from_be_bytes(payload2[5..13].try_into().unwrap()), 6);
+    assert_eq!(&payload2[13..], &[0xbe, 0xef]);
+
+    client.handler.lock().unwrap().close();
+}
+
+/// Complete a loopback handshake by installing a shared secret on `inner`/`handler` and sending
+/// an encrypted `initserver` (+ optional extra lines) UDP datagram from `server` to `peer`.
+async fn complete_loopback_handshake(
+    inner: &Arc<Mutex<ClientInner>>,
+    handler: &Arc<Mutex<PacketHandler>>,
+    server: &tokio::net::UdpSocket,
+    peer: std::net::SocketAddr,
+    extra_lines: &str,
+) -> Crypt {
+    let mut shared = Crypt::new(crate::crypto::generate_identity(0));
+    shared
+        .set_shared_secret(&[7u8; 10], &[8u8; 54], &[9u8; 64])
+        .unwrap();
+    inner.lock().unwrap().crypt = shared.clone();
+    handler
+        .lock()
+        .unwrap()
+        .create_packet_sender()
+        .set_crypt(shared.clone());
+
+    let lines = format!("initserver aclid=7 virtualserver_version=3.13.7{extra_lines}");
+    let datagram = build_s2c_encrypted_datagram(
+        &mut shared.clone(),
+        PacketType::Command,
+        0,
+        0,
+        lines.as_bytes(),
+        false,
+    );
+    server.send_to(&datagram, peer).await.unwrap();
+    shared
+}
+
+/// Wait for the next Init1 datagram from a new client socket on `server`.
+async fn recv_init1_from_new_peer(
+    server: &tokio::net::UdpSocket,
+    previous_peer: Option<std::net::SocketAddr>,
+) -> std::net::SocketAddr {
+    let mut buf = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let (_, peer) = tokio::time::timeout_at(deadline, server.recv_from(&mut buf))
+            .await
+            .expect("timed out waiting for client Init1")
+            .unwrap();
+        if previous_peer != Some(peer) {
+            return peer;
+        }
+    }
+}
+
+/// Run `client.connect()` concurrently with the loopback handshake responder and return the peer address.
+async fn connect_over_loopback(
+    client: &mut Client,
+    server: &tokio::net::UdpSocket,
+    previous_peer: Option<std::net::SocketAddr>,
+    extra_lines: &str,
+) -> std::net::SocketAddr {
+    let inner = Arc::clone(&client.inner);
+    let handler = Arc::clone(&client.handler);
+    let (res, peer) = tokio::join!(client.connect(), async {
+        let peer = recv_init1_from_new_peer(server, previous_peer).await;
+        complete_loopback_handshake(&inner, &handler, server, peer, extra_lines).await;
+        peer
+    });
+    res.expect("loopback connect must succeed");
+    peer
+}
+
+#[tokio::test]
+async fn reconnect_loop_reports_events_transitions_view_and_stops_on_disconnect() {
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap().to_string();
+
+    let mut client = Client::new(
+        crate::crypto::generate_identity(0),
+        addr,
+        "Bot".to_string(),
+        ClientOptions {
+            reconnect: Some(ReconnectOptions {
+                initial_delay_ms: 25,
+                max_delay_ms: 25,
+                factor: 1.0,
+                jitter: 0.0,
+                max_attempts: 0,
+                should_retry: None,
+            }),
+            ..Default::default()
+        },
+    );
+
+    let (conn_tx, mut conn_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    let (disc_tx, mut disc_rx) = tokio::sync::mpsc::unbounded_channel::<(bool, bool)>();
+    client.on_connected(Arc::new(move |ev| {
+        if let Event::Connected(c) = ev {
+            let _ = conn_tx.send(c.reconnected);
+        }
+    }));
+    client.on_disconnected(Arc::new(move |ev| {
+        if let Event::Disconnected(d) = ev {
+            let _ = disc_tx.send((d.error.is_some(), d.will_reconnect));
+        }
+    }));
+
+    // 1. Initial connect() -> ConnectedEvent { reconnected: false }, ViewStatus::Live.
+    let peer1 = connect_over_loopback(
+        &mut client,
+        &server,
+        None,
+        "\nchannellist cid=1 pid=0 channel_order=0 channel_name=Lobby\nchannellistfinished",
+    )
+    .await;
+
+    let first_reconnected = tokio::time::timeout(Duration::from_secs(1), conn_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!first_reconnected);
+    client.wait_view_ready(None).await.unwrap();
+    assert_eq!(client.view_status(), ViewStatus::Live);
+    assert_eq!(client.channels().len(), 1);
+
+    // 2. Simulate unexpected transport drop -> ViewStatus::Stale, Disconnected { error: Some, will_reconnect: true }.
+    let close_tx = client.inner.lock().unwrap().close_tx.clone();
+    let _ = close_tx.send(Some(Error::ConnectionTimeout));
+
+    let (had_err, will_reconnect) = tokio::time::timeout(Duration::from_secs(1), disc_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(had_err);
+    assert!(will_reconnect);
+    assert_eq!(client.view_status(), ViewStatus::Stale);
+
+    // 3. Reconnect loop opens a new UDP socket, resets view to Loading, and completes handshake -> reconnected: true.
+    let peer2 = recv_init1_from_new_peer(&server, Some(peer1)).await;
+    assert_eq!(client.view_status(), ViewStatus::Loading);
+    complete_loopback_handshake(
+        &client.inner,
+        &client.handler,
+        &server,
+        peer2,
+        "\nchannellist cid=2 pid=0 channel_order=0 channel_name=AfterReconnect\nchannellistfinished",
+    )
+    .await;
+
+    let second_reconnected = tokio::time::timeout(Duration::from_secs(2), conn_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(second_reconnected);
+    client.wait_view_ready(None).await.unwrap();
+    assert_eq!(client.view_status(), ViewStatus::Live);
+    assert_eq!(client.channels()[0].name, "AfterReconnect");
+
+    // 4. Explicit disconnect() -> Disconnected { error: None, will_reconnect: false }, no reconnect follows.
+    client.disconnect().await.unwrap();
+    let (explicit_err, explicit_retry) =
+        tokio::time::timeout(Duration::from_secs(1), disc_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(!explicit_err);
+    assert!(!explicit_retry);
+    assert_eq!(client.status(), ClientStatus::Disconnected);
+}
+
+#[tokio::test]
+async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_should_retry_once() {
+    // Part A: Explicit disconnect() during a 60s backoff sleep cancels immediately (< 500ms).
+    {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            addr,
+            "Bot".to_string(),
+            ClientOptions {
+                reconnect: Some(ReconnectOptions {
+                    initial_delay_ms: 60_000,
+                    max_delay_ms: 60_000,
+                    factor: 1.0,
+                    jitter: 0.0,
+                    max_attempts: 0,
+                    should_retry: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let (disc_tx, mut disc_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        client.on_disconnected(Arc::new(move |ev| {
+            if let Event::Disconnected(d) = ev {
+                let _ = disc_tx.send(d.will_reconnect);
+            }
+        }));
+
+        let _peer = connect_over_loopback(&mut client, &server, None, "").await;
+
+        let close_tx = client.inner.lock().unwrap().close_tx.clone();
+        let _ = close_tx.send(Some(Error::ConnectionStalled));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), disc_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        );
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_millis(500), client.disconnect())
+            .await
+            .expect("disconnect() must cancel 60s backoff immediately")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(!client.inner.lock().unwrap().reconnecting);
+    }
+
+    // Part B: Custom should_retry returning false is invoked once and reports will_reconnect=false.
+    {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let asked = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let asked_cb = Arc::clone(&asked);
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            addr,
+            "Bot".to_string(),
+            ClientOptions {
+                reconnect: Some(ReconnectOptions {
+                    initial_delay_ms: 15,
+                    max_delay_ms: 15,
+                    factor: 1.0,
+                    jitter: 0.0,
+                    max_attempts: 5,
+                    should_retry: Some(Arc::new(move |_err, attempt| {
+                        asked_cb.lock().unwrap().push(attempt);
+                        false
+                    })),
+                }),
+                ..Default::default()
+            },
+        );
+        let (disc_tx, mut disc_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        client.on_disconnected(Arc::new(move |ev| {
+            if let Event::Disconnected(d) = ev {
+                let _ = disc_tx.send(d.will_reconnect);
+            }
+        }));
+
+        let _peer = connect_over_loopback(&mut client, &server, None, "").await;
+
+        let close_tx = client.inner.lock().unwrap().close_tx.clone();
+        let _ = close_tx.send(Some(Error::ConnectionTimeout));
+        let will_reconnect = tokio::time::timeout(Duration::from_secs(1), disc_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!will_reconnect);
+        assert_eq!(*asked.lock().unwrap(), vec![1]);
+        assert!(!client.inner.lock().unwrap().reconnecting);
+    }
+}
+
+#[tokio::test]
+async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_max_attempts() {
+    // Part A: Reconnect attempt connects and immediately drops in the same datagram (server shutdown reasonid=11) -> keeps retrying.
+    {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            addr,
+            "Bot".to_string(),
+            ClientOptions {
+                reconnect: Some(ReconnectOptions {
+                    initial_delay_ms: 20,
+                    max_delay_ms: 20,
+                    factor: 1.0,
+                    jitter: 0.0,
+                    max_attempts: 0,
+                    should_retry: None,
+                }),
+                ..Default::default()
+            },
+        );
+
+        let peer1 = connect_over_loopback(&mut client, &server, None, "").await;
+
+        let close_tx = client.inner.lock().unwrap().close_tx.clone();
+        let _ = close_tx.send(Some(Error::ConnectionTimeout));
+
+        // Attempt 1 receives initserver + immediate server shutdown (reasonid=11) in one packet.
+        let peer2 = recv_init1_from_new_peer(&server, Some(peer1)).await;
+        complete_loopback_handshake(
+            &client.inner,
+            &client.handler,
+            &server,
+            peer2,
+            "\nnotifyclientleftview clid=7 reasonid=11 reasonmsg=stop",
+        )
+        .await;
+
+        // Loop must keep going and open a 3rd socket.
+        let peer3 = recv_init1_from_new_peer(&server, Some(peer2)).await;
+        complete_loopback_handshake(&client.inner, &client.handler, &server, peer3, "").await;
+        for _ in 0..100 {
+            if client.status() == ClientStatus::Connected
+                && !client.inner.lock().unwrap().reconnecting
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(client.status(), ClientStatus::Connected);
+        client.disconnect().await.unwrap();
+    }
+
+    // Part B: Manual connect() during backoff wait ends the reconnect loop cleanly without extra socket.
+    {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            addr,
+            "Bot".to_string(),
+            ClientOptions {
+                reconnect: Some(ReconnectOptions {
+                    initial_delay_ms: 120,
+                    max_delay_ms: 120,
+                    factor: 1.0,
+                    jitter: 0.0,
+                    max_attempts: 0,
+                    should_retry: None,
+                }),
+                ..Default::default()
+            },
+        );
+
+        let peer1 = connect_over_loopback(&mut client, &server, None, "").await;
+
+        let close_tx = client.inner.lock().unwrap().close_tx.clone();
+        let _ = close_tx.send(Some(Error::ConnectionTimeout));
+        for _ in 0..50 {
+            if client.status() == ClientStatus::Disconnected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(client.status(), ClientStatus::Disconnected);
+
+        // Manually connect while reconnect loop is sleeping.
+        let _peer2 = connect_over_loopback(&mut client, &server, Some(peer1), "").await;
+
+        // Wait past the 120ms backoff; loop must exit without creating a 3rd connection.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(client.status(), ClientStatus::Connected);
+        assert!(!client.inner.lock().unwrap().reconnecting);
+        client.disconnect().await.unwrap();
+    }
+
+    // Part C: Permanent refusal (RemovedError server kick reasonid=5) does NOT reconnect.
+    {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            addr,
+            "Bot".to_string(),
+            ClientOptions {
+                reconnect: Some(ReconnectOptions {
+                    initial_delay_ms: 15,
+                    max_delay_ms: 15,
+                    factor: 1.0,
+                    jitter: 0.0,
+                    max_attempts: 3,
+                    should_retry: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let (disc_tx, mut disc_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        client.on_disconnected(Arc::new(move |ev| {
+            if let Event::Disconnected(d) = ev {
+                let _ = disc_tx.send(d.will_reconnect);
+            }
+        }));
+
+        let _peer1 = connect_over_loopback(
+            &mut client,
+            &server,
+            None,
+            "\nnotifyclientleftview clid=7 reasonid=5 reasonmsg=kicked invokerid=1 invokername=Admin",
+        )
+        .await;
+
+        let will_reconnect = tokio::time::timeout(Duration::from_secs(1), disc_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!will_reconnect);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!client.inner.lock().unwrap().reconnecting);
+        assert_eq!(client.status(), ClientStatus::Disconnected);
+    }
+
+    // Part D: Transient error (521) stops once max_attempts is exhausted and reports will_reconnect=false on the last failure.
+    {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            addr,
+            "Bot".to_string(),
+            ClientOptions {
+                reconnect: Some(ReconnectOptions {
+                    initial_delay_ms: 15,
+                    max_delay_ms: 15,
+                    factor: 1.0,
+                    jitter: 0.0,
+                    max_attempts: 2,
+                    should_retry: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let (disc_tx, mut disc_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        client.on_disconnected(Arc::new(move |ev| {
+            if let Event::Disconnected(d) = ev {
+                let _ = disc_tx.send(d.will_reconnect);
+            }
+        }));
+
+        let peer1 = connect_over_loopback(&mut client, &server, None, "").await;
+        let close_tx = client.inner.lock().unwrap().close_tx.clone();
+        let _ = close_tx.send(Some(Error::ConnectionTimeout));
+
+        // Initial drop -> will_reconnect = true (attempt 1 scheduled).
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), disc_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        );
+
+        let mut last_peer = peer1;
+        for attempt_idx in 1..=2 {
+            let peer = recv_init1_from_new_peer(&server, Some(last_peer)).await;
+            last_peer = peer;
+            let mut dummy_crypt = Crypt::new(crate::crypto::generate_identity(0));
+            let err_pkt = build_s2c_encrypted_datagram(
+                &mut dummy_crypt,
+                PacketType::Command,
+                0,
+                0,
+                b"error id=521 msg=too\\smany\\sclones\\salready\\sconnected",
+                true,
+            );
+            server.send_to(&err_pkt, peer).await.unwrap();
+            let will_retry = tokio::time::timeout(Duration::from_secs(1), disc_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(will_retry, attempt_idx < 2);
+        }
+
+        for _ in 0..50 {
+            if !client.inner.lock().unwrap().reconnecting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!client.inner.lock().unwrap().reconnecting);
+        assert_eq!(client.status(), ClientStatus::Disconnected);
+    }
+}
+
+#[tokio::test]
+async fn client_inbound_syncs_own_clid_and_correlates_channelcreate_description_and_ft_status() {
+    let client = Arc::new(Client::new(
+        crate::crypto::generate_identity(0),
+        "127.0.0.1:9987".to_string(),
+        "Bot".to_string(),
+        ClientOptions::default(),
+    ));
+    let sender = client.handler.lock().unwrap().create_packet_sender();
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.status = ClientStatus::Connecting;
+        inner.crypt.crypto_init_complete = true;
+        inner.handle_command_lines("initserver aclid=11\nchannellistfinished", &sender);
+    }
+    assert_eq!(client.client_id(), 11);
+
+    // 1. channelcreate filters notifychannelcreated by own invokerid (11).
+    let (rc_create, mut rx_create) = client
+        .inner
+        .lock()
+        .unwrap()
+        .cmd_track
+        .register_command("channelcreate channel_name=Mine");
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.handle_command_lines(
+            &format!(
+                "notifychannelcreated cid=40 cpid=0 channel_name=Other invokerid=99 invokername=Other\n\
+                 notifychannelcreated cid=41 cpid=0 channel_name=Mine invokerid=11 invokername=Bot\n\
+                 error id=0 msg=ok return_code={rc_create}"
+            ),
+            &sender,
+        );
+    }
+    let created = rx_create.try_recv().unwrap();
+    assert_eq!(created.data.len(), 1);
+    assert_eq!(created.data[0]["cid"], "41");
+
+    // 2. channelgetdescription filters notifychanneledited by echoed cid.
+    let (rc_desc, mut rx_desc) = client
+        .inner
+        .lock()
+        .unwrap()
+        .cmd_track
+        .register_command("channelgetdescription cid=41");
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.handle_command_lines(
+            &format!(
+                "notifychanneledited cid=40 reasonid=9 channel_description=wrong\n\
+                 notifychanneledited cid=41 reasonid=9 channel_description=right\n\
+                 error id=0 msg=ok return_code={rc_desc}"
+            ),
+            &sender,
+        );
+    }
+    let desc = rx_desc.try_recv().unwrap();
+    assert_eq!(desc.data.len(), 1);
+    assert_eq!(desc.data[0]["channel_description"], "right");
+
+    // 3. ftinitupload turns delayed notifystatusfiletransfer (with extra_msg) into ServerError.
+    let (rc_ft, mut rx_ft) = client
+        .inner
+        .lock()
+        .unwrap()
+        .cmd_track
+        .register_command("ftinitupload clientftfid=7 name=/a.bin cid=0 size=16");
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc_ft}"), &sender);
+        assert!(rx_ft.try_recv().is_err());
+        inner.handle_command_lines(
+            "notifystatusfiletransfer clientftfid=7 status=2568 msg=insufficient\\sclient\\spermissions extra_msg=/a.bin",
+            &sender,
+        );
+    }
+    let ft = rx_ft.try_recv().unwrap();
+    match ft.err {
+        Some(Error::ServerError {
+            id, extra_message, ..
+        }) => {
+            assert_eq!(id, "2568");
+            assert_eq!(extra_message.as_deref(), Some("/a.bin"));
+        }
+        other => panic!("expected ServerError, got {other:?}"),
+    }
 }

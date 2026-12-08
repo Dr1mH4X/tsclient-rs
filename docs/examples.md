@@ -107,7 +107,24 @@ async fn main() -> Result<(), tsclient_rs::Error> {
 
     // Send voice data (Opus encoded; max 484 bytes per frame)
     let opus_frame: Vec<u8> = vec![/* Opus-encoded audio data */];
-    client.send_voice(opus_frame, 4)?; // codec 4 = Opus Voice, 5 = Opus Music
+    client.send_voice(opus_frame.clone(), 4)?; // codec 4 = Opus Voice, 5 = Opus Music
+
+    // Send direct whisper to specific channels (max 255) and/or clients (max 32)
+    client.send_whisper(
+        &opus_frame,
+        &WhisperTargets {
+            clients: vec![7],
+            channels: vec![1],
+        },
+        4,
+    )?;
+
+    // Send group whisper (ServerGroup / ChannelGroup / ChannelCommander / AllClients)
+    client.send_group_whisper(
+        &opus_frame,
+        GroupWhisperTarget::server_group(GroupWhisperScope::AllChannels, 6),
+        4,
+    )?;
 
     client.disconnect().await?;
     Ok(())
@@ -157,8 +174,12 @@ clientKick(&client, clid, KickReason::Server, "Goodbye").await?;
 // Ban a client (time_secs=0 for permanent)
 banClient(&client, clid, 3600, "Spamming").await?;
 
-// List all channels
-let channels = listChannels(&client).await?;
+// List all channels (defaults to -topic -flags -voice -limits -icon -secondsempty -banners)
+let channels = listChannels(&client, ChannelListOptions::default()).await?;
+
+// List server & channel groups (or read cached groups from view via client.server_groups())
+let server_groups = listServerGroups(&client).await?;
+let channel_groups = listChannelGroups(&client).await?;
 
 // Get detailed channel configuration (includes description)
 let channel_info = getChannelInfo(&client, channel_id).await?;
@@ -237,13 +258,28 @@ use tsclient_rs::*;
 
 client.on_channel_created(Arc::new(|event| {
     if let Event::ChannelCreated(ref ev) = event {
-        println!("channel {} '{}' created under {} by {}", ev.channel_id, ev.channel.name, ev.parent_id, ev.invoker_name);
+        println!(
+            "channel {} '{}' created under {} by {} (topic={:?})",
+            ev.channel_id, ev.channel.name, ev.parent_id, ev.invoker_name, ev.channel.topic
+        );
+    }
+}));
+client.on_channel_edited(Arc::new(|event| {
+    if let Event::ChannelEdited(ref ev) = event {
+        if let Patch::Set(ref topic) = ev.changes.topic {
+            println!("channel {} topic updated to '{topic}'", ev.channel_id);
+        }
     }
 }));
 client.on_channel_deleted(Arc::new(|event| {
     if let Event::ChannelDeleted(ref ev) = event {
         let name = ev.previous.as_ref().map(|c| c.name.as_str()).unwrap_or("?");
         println!("channel {} '{}' deleted by {}", ev.channel_id, name, ev.invoker_name);
+    }
+}));
+client.on_client_chat_composing(Arc::new(|event| {
+    if let Event::ClientChatComposing(ref ev) = event {
+        println!("client {} ({}) is typing a private message", ev.client_id, ev.uid);
     }
 }));
 ```
@@ -316,16 +352,34 @@ fileTransferDeleteFile(&client, channel_id, "/path/to/file", "").await?;
 ## Options
 
 ```rust
-let client = Client::new(
+let mut client = Client::new(
     identity,
     "ts.example.com".to_string(),
     "MyBot".to_string(),
     ClientOptions {
         server_password: Some("secret".into()),
         default_channel: Some("Lobby".into()),
+        privilege_key: Some("one-time-token".into()),
+        meta_data: Some("bot-v1".into()),
+        platform: Some("Linux".into()),
+        reconnect: Some(ReconnectOptions::default()),
         ..Default::default()
     },
 );
+
+client.on_connected(Arc::new(|event| {
+    if let Event::Connected(c) = event {
+        println!("connected (reconnected={})", c.reconnected);
+    }
+}));
+client.on_disconnected(Arc::new(|event| {
+    if let Event::Disconnected(d) = event {
+        println!(
+            "disconnected (error={:?}, will_reconnect={})",
+            d.error, d.will_reconnect
+        );
+    }
+}));
 ```
 
 ## Middleware

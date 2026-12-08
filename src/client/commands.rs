@@ -15,9 +15,10 @@ use crate::throttle::CommandThrottle;
 use crate::transfer::{self, FtNotification};
 use crate::transport::PacketSender;
 use crate::types::{
-    ChannelInfo, ClientFindOptions, ClientInfo, ClientListOptions, ClientMatch, ClientStatus,
-    ClientUidInfo, CommandHandler, CommandMiddleware, FileDownloadInfo, FileUploadInfo, Logger,
-    ServerInfo,
+    ChannelGroup, ChannelInfo, ChannelListOptions, ClientFindOptions, ClientInfo,
+    ClientListOptions, ClientMatch, ClientUidInfo, CommandHandler, CommandMiddleware,
+    FileDownloadInfo, FileUploadInfo, GroupWhisperTarget, Logger, ServerGroup, ServerInfo,
+    WhisperTargets,
 };
 
 use super::{Client, ClientInner};
@@ -60,17 +61,7 @@ impl Client {
         cmd: &str,
         timeout_ms: u64,
     ) -> Result<Vec<HashMap<String, String>>, Error> {
-        exec_command_parts(
-            &self.inner,
-            &self.throttle,
-            &self.final_cmd_handler,
-            &*self.logger,
-            cmd,
-            timeout_ms,
-            None,
-            None,
-        )
-        .await
+        self.handle.exec_command_with_response(cmd, timeout_ms).await
     }
 
     pub fn use_command_middleware(&self, mw: Vec<Box<dyn CommandMiddleware>>) -> &Self {
@@ -87,15 +78,50 @@ impl Client {
     // ---- API shorthand --------------------------------------------------------
 
     pub fn send_voice(&self, data: Vec<u8>, codec: i32) -> Result<(), Error> {
-        if self.inner.lock().unwrap().status != ClientStatus::Connected {
-            return Err(Error::NotConnected);
-        }
-        self.handler.lock().unwrap().send_voice_packet(data, codec)
+        self.handle.send_voice(data, codec)
+    }
+
+    /// Send an unencrypted direct voice whisper to up to 255 channels and/or 32 clients.
+    pub fn send_whisper(
+        &self,
+        data: &[u8],
+        targets: &WhisperTargets,
+        codec: i32,
+    ) -> Result<(), Error> {
+        self.handle.send_whisper(data, targets, codec)
+    }
+
+    /// Send an unencrypted group voice whisper (`NewProtocol | Unencrypted`).
+    pub fn send_group_whisper(
+        &self,
+        data: &[u8],
+        target: GroupWhisperTarget,
+        codec: i32,
+    ) -> Result<(), Error> {
+        self.handle.send_group_whisper(data, target, codec)
     }
 
     /// Fetch detailed configuration information for a channel via `channelinfo`.
     pub async fn get_channel_info(&self, channel_id: u64) -> Result<ChannelInfo, Error> {
         crate::api::get_channel_info(self, channel_id).await
+    }
+
+    /// 列出服务器上全部频道，按 [`ChannelListOptions`] 控制附加字段（默认全开）。
+    pub async fn list_channels(
+        &self,
+        options: ChannelListOptions,
+    ) -> Result<Vec<ChannelInfo>, Error> {
+        crate::api::list_channels(self, options).await
+    }
+
+    /// 列出服务器上全部服务器组（`servergrouplist`）。
+    pub async fn list_server_groups(&self) -> Result<Vec<ServerGroup>, Error> {
+        crate::api::list_server_groups(self).await
+    }
+
+    /// 列出服务器上全部频道组（`channelgrouplist`）。
+    pub async fn list_channel_groups(&self) -> Result<Vec<ChannelGroup>, Error> {
+        crate::api::list_channel_groups(self).await
     }
 
     /// Fetch a channel's description via `channelgetdescription`.
@@ -181,15 +207,32 @@ impl Client {
         let cmd =
             transfer::build_ft_init_upload(channel_id, path, password, size, cftid, overwrite);
 
-        if let Err(err) = self.exec_command(&cmd, 10_000).await {
-            let mut inner = self.inner.lock().unwrap();
-            inner.ft_track.unregister(cftid);
-            return Err(err);
-        }
-
-        let result = self
-            .wait_file_transfer(cftid, &mut ft_rx, Duration::from_secs(10))
-            .await?;
+        let result = tokio::select! {
+            biased;
+            cmd_res = self.exec_command_with_response(&cmd, 10_000) => {
+                self.inner.lock().unwrap().ft_track.unregister(cftid);
+                let rows = cmd_res?;
+                if let Some(row) = rows.first() {
+                    return Ok(FileUploadInfo {
+                        file_transfer_key: row.get("ftkey").cloned().unwrap_or_default(),
+                        seek_position: crate::helpers::parse_u64(
+                            row.get("seekpos").map(String::as_str).unwrap_or(""),
+                        ),
+                        client_file_transfer_id: crate::helpers::parse_i10(
+                            row.get("clientftfid").map(String::as_str).unwrap_or(""),
+                        ),
+                        server_file_transfer_id: crate::helpers::parse_i10(
+                            row.get("serverftfid").map(String::as_str).unwrap_or(""),
+                        ),
+                        port: crate::helpers::parse_i10(
+                            row.get("port").map(String::as_str).unwrap_or(""),
+                        ),
+                    });
+                }
+                return Err(Error::FileTransfer("empty file transfer upload response".into()));
+            }
+            ft_res = self.wait_file_transfer(cftid, &mut ft_rx, Duration::from_secs(10)) => ft_res?,
+        };
 
         match result {
             FtNotification::Upload(info) => Ok(info),
@@ -216,15 +259,32 @@ impl Client {
         };
         let cmd = transfer::build_ft_init_download(channel_id, path, password, cftid);
 
-        if let Err(err) = self.exec_command(&cmd, 10_000).await {
-            let mut inner = self.inner.lock().unwrap();
-            inner.ft_track.unregister(cftid);
-            return Err(err);
-        }
-
-        let result = self
-            .wait_file_transfer(cftid, &mut ft_rx, Duration::from_secs(10))
-            .await?;
+        let result = tokio::select! {
+            biased;
+            cmd_res = self.exec_command_with_response(&cmd, 10_000) => {
+                self.inner.lock().unwrap().ft_track.unregister(cftid);
+                let rows = cmd_res?;
+                if let Some(row) = rows.first() {
+                    return Ok(FileDownloadInfo {
+                        file_transfer_key: row.get("ftkey").cloned().unwrap_or_default(),
+                        size: crate::helpers::parse_u64(
+                            row.get("size").map(String::as_str).unwrap_or(""),
+                        ),
+                        client_file_transfer_id: crate::helpers::parse_i10(
+                            row.get("clientftfid").map(String::as_str).unwrap_or(""),
+                        ),
+                        server_file_transfer_id: crate::helpers::parse_i10(
+                            row.get("serverftfid").map(String::as_str).unwrap_or(""),
+                        ),
+                        port: crate::helpers::parse_i10(
+                            row.get("port").map(String::as_str).unwrap_or(""),
+                        ),
+                    });
+                }
+                return Err(Error::FileTransfer("empty file transfer download response".into()));
+            }
+            ft_res = self.wait_file_transfer(cftid, &mut ft_rx, Duration::from_secs(10)) => ft_res?,
+        };
 
         match result {
             FtNotification::Download(info) => Ok(info),
@@ -353,9 +413,8 @@ pub(super) async fn exec_command_parts(
     expected_epoch: Option<u64>,
     sent_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<HashMap<String, String>>, Error> {
-    if cmd
-        .split_whitespace()
-        .any(|part| part.starts_with("return_code="))
+    if crate::command::parse_command(cmd)
+        .is_some_and(|parsed| parsed.params.contains_key("return_code"))
     {
         return Err(Error::Teamspeak(
             "return_code is managed by the client".into(),

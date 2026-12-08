@@ -91,10 +91,11 @@ fn channellist_row_keeps_tree_order_topic_and_public_flags() {
     assert_eq!(channel.parent_id, 1);
     assert_eq!(channel.order, 17);
     assert_eq!(channel.name, "Lobby Room");
-    assert_eq!(channel.description, "A|B");
+    assert_eq!(channel.topic.as_deref(), Some("A|B"));
+    assert_eq!(channel.description, None);
     assert_eq!(channel.password_protected, Some(true));
     assert_eq!(channel.max_clients, Some(25));
-    assert_eq!(channel.max_clients_limited, Some(true));
+    assert_eq!(channel.is_max_clients_unlimited, Some(false));
     assert_eq!(channel.codec, Some(5));
 
     let info = parse_channel_info(
@@ -110,7 +111,8 @@ fn channellist_row_keeps_tree_order_topic_and_public_flags() {
     assert_eq!(info.id, 42);
     assert_eq!(info.parent_id, 1);
     assert_eq!(info.name, "Lobby Room");
-    assert_eq!(info.description, "Full Description");
+    assert_eq!(info.topic.as_deref(), Some("A|B"));
+    assert_eq!(info.description.as_deref(), Some("Full Description"));
 }
 
 #[test]
@@ -180,9 +182,9 @@ fn channel_events_wait_for_live_and_default_missing_parent() {
     assert_eq!(channels.len(), 1);
     assert_eq!((channels[0].id, channels[0].parent_id), (42, 0));
     assert_eq!(channels[0].password_protected, Some(false));
-    assert_eq!(channels[0].max_clients_limited, Some(false));
+    assert_eq!(channels[0].is_max_clients_unlimited, Some(true));
     assert_eq!(channels[0].codec, Some(4));
-    assert_eq!(channels[0].icon_id, Some(0));
+    assert_eq!(channels[0].icon_id, None);
     assert!(view.inconsistent());
 }
 
@@ -523,7 +525,7 @@ fn unknown_client_update_does_not_insert_or_bump_revision() {
 #[test]
 fn channel_icons_keep_unsigned_signed_and_missing_ids() {
     for (wire, expected) in [
-        ("0", Some(0)),
+        ("0", None),
         ("4294967295", Some(u32::MAX)),
         ("-1", Some(u32::MAX)),
         ("-1285107717", Some(3009859579)),
@@ -542,4 +544,222 @@ fn channel_icons_keep_unsigned_signed_and_missing_ids() {
         ]);
         assert_eq!(parse_channel(&params).expect("channel").icon_id, expected);
     }
+}
+
+#[test]
+fn parse_channel_all_fields_changes_and_clear_semantics() {
+    let full = parse_channel(&row(&[
+        ("cid", "9"),
+        ("pid", "2"),
+        ("channel_order", "3"),
+        ("channel_name", "Alpha"),
+        ("channel_topic", "Topic text"),
+        ("channel_description", "Desc text"),
+        ("channel_flag_password", "1"),
+        ("channel_flag_default", "1"),
+        ("channel_flag_permanent", "1"),
+        ("channel_flag_semi_permanent", "0"),
+        ("channel_codec", "4"),
+        ("channel_codec_quality", "7"),
+        ("channel_maxclients", "-1"),
+        ("channel_maxfamilyclients", "12"),
+        ("channel_flag_maxclients_unlimited", "1"),
+        ("channel_flag_maxfamilyclients_unlimited", "0"),
+        ("channel_flag_maxfamilyclients_inherited", "1"),
+        ("total_clients", "4"),
+        ("total_clients_family", "9"),
+        ("channel_needed_subscribe_power", "25"),
+        ("channel_needed_talk_power", "50"),
+        ("channel_icon_id", "-1285107717"),
+        ("channel_unique_identifier", "96fd8883-d846-4c13-88a8-680c2d4cad19"),
+        ("channel_codec_latency_factor", "2"),
+        ("channel_codec_is_unencrypted", "1"),
+        ("channel_delete_delay", "30"),
+        ("channel_name_phonetic", "al-fa"),
+        ("channel_forced_silence", "1"),
+        ("channel_banner_gfx_url", "https://example.invalid/banner.png"),
+        ("channel_banner_mode", "2"),
+        ("seconds_empty", "45"),
+        ("channel_storage_quota", "4294967295"),
+        ("channel_filepath", "files/virtualserver_1/channel_9"),
+    ]))
+    .expect("channel");
+
+    assert_eq!(full.id, 9);
+    assert_eq!(full.parent_id, 2);
+    assert_eq!(full.order, 3);
+    assert_eq!(full.name, "Alpha");
+    assert_eq!(full.topic.as_deref(), Some("Topic text"));
+    assert_eq!(full.description.as_deref(), Some("Desc text"));
+    assert_eq!(full.password_protected, Some(true));
+    assert_eq!(full.is_default, Some(true));
+    assert_eq!(full.is_permanent, Some(true));
+    assert_eq!(full.is_semi_permanent, Some(false));
+    assert_eq!(full.codec, Some(4));
+    assert_eq!(full.codec_quality, Some(7));
+    assert_eq!(full.max_clients, Some(-1));
+    assert_eq!(full.max_family_clients, Some(12));
+    assert_eq!(full.is_max_clients_unlimited, Some(true));
+    assert_eq!(full.is_max_family_clients_unlimited, Some(false));
+    assert_eq!(full.is_max_family_clients_inherited, Some(true));
+    assert_eq!(full.total_clients, Some(4));
+    assert_eq!(full.total_family_clients, Some(9));
+    assert_eq!(full.needed_subscribe_power, Some(25));
+    assert_eq!(full.needed_talk_power, Some(50));
+    assert_eq!(full.icon_id, Some(3_009_859_579));
+    assert_eq!(
+        full.uid.as_deref(),
+        Some("96fd8883-d846-4c13-88a8-680c2d4cad19")
+    );
+    assert_eq!(full.codec_latency_factor, Some(2));
+    assert_eq!(full.is_unencrypted, Some(true));
+    assert_eq!(full.delete_delay_ms, Some(30_000));
+    assert_eq!(full.name_phonetic.as_deref(), Some("al-fa"));
+    assert_eq!(full.is_forced_silence, Some(true));
+    assert_eq!(
+        full.banner_url.as_deref(),
+        Some("https://example.invalid/banner.png")
+    );
+    assert_eq!(full.banner_mode, Some(2));
+    assert_eq!(full.empty_for_ms, Some(45_000));
+    assert_eq!(full.storage_quota, Some(4_294_967_295));
+    assert_eq!(
+        full.file_path.as_deref(),
+        Some("files/virtualserver_1/channel_9")
+    );
+
+    // 仅携带变更键的差量，置 0 / 负值 / 空串产出 Patch::Clear。
+    let clear = parse_channel_changes(&row(&[
+        ("cid", "9"),
+        ("channel_icon_id", "0"),
+        ("seconds_empty", "-1"),
+        ("channel_banner_gfx_url", ""),
+        ("channel_unique_identifier", ""),
+    ]));
+    assert!(!clear.is_empty());
+    assert_eq!(clear.icon_id, Patch::Clear);
+    assert_eq!(clear.empty_for_ms, Patch::Clear);
+    assert_eq!(clear.banner_url, Patch::Clear);
+    assert_eq!(clear.uid, Patch::Clear);
+    assert_eq!(clear.topic, Patch::Unchanged);
+    assert_eq!(clear.is_unencrypted, Patch::Unchanged);
+
+    let cleared = apply_channel_changes(&full, &clear);
+    assert_eq!(cleared.icon_id, None);
+    assert_eq!(cleared.empty_for_ms, None);
+    assert_eq!(cleared.banner_url, None);
+    assert_eq!(cleared.uid, None);
+    // 原记录不被原地修改，未变更字段保持原值。
+    assert_eq!(full.icon_id, Some(3_009_859_579));
+    assert_eq!(cleared.topic.as_deref(), Some("Topic text"));
+    assert_eq!(cleared.is_unencrypted, Some(true));
+
+    // 未携带 icon_id 的编辑不会清空已有 icon_id。
+    let topic_only = parse_channel_changes(&row(&[("channel_topic", "New Topic")]));
+    let edited = apply_channel_changes(&full, &topic_only);
+    assert_eq!(edited.topic.as_deref(), Some("New Topic"));
+    assert_eq!(edited.icon_id, Some(3_009_859_579));
+    assert_eq!(edited.description.as_deref(), Some("Desc text"));
+}
+
+#[test]
+fn finish_clears_welcome_total_clients_and_total_family_clients() {
+    let mut view = ViewStore::default();
+    view.reset();
+    view.collect_channel(
+        parse_channel(&row(&[
+            ("cid", "1"),
+            ("cpid", "0"),
+            ("channel_order", "0"),
+            ("channel_name", "Lobby"),
+            ("total_clients", "5"),
+            ("total_clients_family", "12"),
+            ("channel_needed_subscribe_power", "25"),
+        ]))
+        .unwrap(),
+    );
+    view.finish().expect("live");
+    let ch = view.channel(1).expect("channel");
+    assert_eq!(ch.total_clients, None);
+    assert_eq!(ch.total_family_clients, None);
+    assert_eq!(ch.needed_subscribe_power, Some(25));
+}
+
+#[test]
+fn view_store_groups_lifecycle_dedup_stale_and_reset() {
+    let sg = |id: u64, name: &str| ServerGroup {
+        id,
+        name: name.to_string(),
+        group_type: 1,
+        icon_id: None,
+        save_db: true,
+        sort_id: 0,
+        name_mode: 0,
+        modify_power: 75,
+        member_add_power: 75,
+        member_remove_power: 75,
+    };
+    let cg = |id: u64, name: &str| ChannelGroup {
+        id,
+        name: name.to_string(),
+        group_type: 1,
+        icon_id: None,
+        save_db: true,
+        sort_id: 0,
+        name_mode: 0,
+        modify_power: 75,
+        member_add_power: 50,
+        member_remove_power: 50,
+    };
+
+    let mut view = ViewStore::default();
+    // Empty 状态拒绝写入群组。
+    view.set_server_groups(vec![sg(6, "Admin")]);
+    assert!(view.server_groups().is_empty());
+    assert!(!view.groups_loaded());
+
+    view.reset();
+    view.finish();
+    assert!(!view.groups_loaded());
+    let ready_rev = view.revision();
+
+    // 先到频道组：groups_loaded 仍为 false，但 revision 推进。
+    view.set_channel_groups(vec![cg(5, "Channel Admin")]);
+    assert!(!view.groups_loaded());
+    assert_eq!(view.revision(), ready_rev + 1);
+    assert_eq!(view.channel_group(5).unwrap().name, "Channel Admin");
+
+    // 再到服务器组：跳过 id=0，重复 id 保留首次位置并覆写为最后一条，groups_loaded 变 true。
+    view.set_server_groups(vec![sg(4, "A"), sg(0, "NoId"), sg(4, "B"), sg(2, "C")]);
+    assert!(view.groups_loaded());
+    assert_eq!(view.revision(), ready_rev + 2);
+    let ids_names: Vec<(u64, String)> = view
+        .server_groups()
+        .into_iter()
+        .map(|g| (g.id, g.name))
+        .collect();
+    assert_eq!(ids_names, vec![(4, "B".into()), (2, "C".into())]);
+    assert_eq!(view.server_group(4).unwrap().name, "B");
+    assert_eq!(view.server_group(99), None);
+
+    // 相同列表不推进 revision。
+    let same_rev = view.revision();
+    view.set_server_groups(vec![sg(4, "B"), sg(2, "C")]);
+    view.set_channel_groups(vec![cg(5, "Channel Admin")]);
+    assert_eq!(view.revision(), same_rev);
+
+    // 断线切 Stale：保留已有群组和 groups_loaded=true，并忽略后续写入。
+    view.end(None);
+    assert_eq!(view.status(), ViewStatus::Stale);
+    assert!(view.groups_loaded());
+    let stale_rev = view.revision();
+    view.set_server_groups(vec![sg(9, "Ignored")]);
+    assert_eq!(view.revision(), stale_rev);
+    assert_eq!(view.server_groups().len(), 2);
+
+    // 重连 reset 清空群组并重置 groups_loaded=false。
+    view.reset();
+    assert!(!view.groups_loaded());
+    assert!(view.server_groups().is_empty());
+    assert!(view.channel_groups().is_empty());
 }

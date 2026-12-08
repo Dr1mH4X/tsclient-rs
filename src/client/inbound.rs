@@ -1,7 +1,7 @@
 //! Inbound packet loop, command routing, pre-init whitelist, notification dispatch, and removal/ban handling.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 
@@ -14,7 +14,9 @@ use crate::helpers::split_command_rows;
 use crate::notifications::{NotificationResult, handle_notification};
 use crate::transfer::FtNotification;
 use crate::transport::{Packet, PacketSender, PacketType};
-use crate::types::{ClientStatus, Event, KickedEvent, ViewReadyEvent, VoiceData};
+use crate::types::{
+    ClientStatus, DisconnectedEvent, Event, EventHandler, KickedEvent, ViewReadyEvent, VoiceData,
+};
 use crate::view;
 
 use super::{Client, ClientInner};
@@ -24,13 +26,11 @@ const PRE_INIT_COMMANDS: &[&str] = &["clientinitiv", "initivexpand2", "error"];
 
 impl Client {
     /// Spawn the background inbound packet & connection-close processing task.
-    pub(super) fn spawn_inbound_loop(&self) -> tokio::task::JoinHandle<()> {
-        let inner = Arc::clone(&self.inner);
-        let final_event_handler = Arc::clone(&self.final_event_handler);
-        let sender = {
-            let handler = self.handler.lock().unwrap();
-            handler.create_packet_sender()
-        };
+    pub(super) fn spawn_inbound_loop_parts(
+        inner: Arc<Mutex<ClientInner>>,
+        final_event_handler: Arc<Mutex<EventHandler>>,
+        sender: PacketSender,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let (mut packet_rx, mut close_rx) = {
                 let mut i = inner.lock().unwrap();
@@ -68,6 +68,7 @@ impl Client {
                                 } else {
                                     let was_connected = i.status == ClientStatus::Connected;
                                     i.status = ClientStatus::Disconnected;
+                                    i.current_attempt_is_reconnect = false;
                                     i.connection_epoch = i.connection_epoch.wrapping_add(1);
                                     i.cmd_track.reset(cause.clone().unwrap_or(Error::NotConnected));
                                     i.defer_events = true;
@@ -86,7 +87,24 @@ impl Client {
                                 cmd_sender(b"clientdisconnect reasonmsg=Shutdown".to_vec());
                             }
                             sender.close();
-                            inner.lock().unwrap().emit_disconnected(cause);
+                            {
+                                let mut i = inner.lock().unwrap();
+                                let retry_cause = cause
+                                    .clone()
+                                    .unwrap_or_else(|| Error::Teamspeak("connection closed".into()));
+                                i.cached_retry_answer = None;
+                                let next_attempt = i.loop_attempt + 1;
+                                let will_reconnect =
+                                    i.evaluate_will_reconnect(&retry_cause, next_attempt);
+                                i.last_drop = Some(retry_cause.clone());
+                                i.emit_disconnected(DisconnectedEvent {
+                                    error: cause,
+                                    will_reconnect,
+                                });
+                                if will_reconnect {
+                                    i.maybe_spawn_reconnect(retry_cause);
+                                }
+                            }
                             break;
                         }
                     }
@@ -197,6 +215,7 @@ impl ClientInner {
 
     pub(super) fn handle_command_str(&mut self, s: &str, sender: &PacketSender) {
         let mut raw_notification: Option<(String, Vec<HashMap<String, String>>)> = None;
+        let mut group_line: Option<(&'static str, Vec<HashMap<String, String>>)> = None;
         for row in split_command_rows(s) {
             let cmd = match parse_command(&row) {
                 Some(c) => c,
@@ -214,10 +233,29 @@ impl ClientInner {
             }
 
             if cmd.name.starts_with("notify") {
+                self.cmd_track.set_own_client_id(self.clid);
                 self.cmd_track
                     .buffer_notification(&cmd.name, cmd.params.clone());
                 if cmd.name == "notifyconnectioninforequest" {
                     self.answer_connection_info_request(sender);
+                }
+                if cmd.name == "notifyservergrouplist" || cmd.name == "notifychannelgrouplist" {
+                    let group_kind: &'static str = if cmd.name == "notifyservergrouplist" {
+                        "notifyservergrouplist"
+                    } else {
+                        "notifychannelgrouplist"
+                    };
+                    if group_line
+                        .as_ref()
+                        .is_some_and(|(name, _)| *name != group_kind)
+                        && let Some((name, rows)) = group_line.take()
+                    {
+                        self.apply_group_line(name, &rows);
+                    }
+                    group_line
+                        .get_or_insert_with(|| (group_kind, Vec::new()))
+                        .1
+                        .push(cmd.params.clone());
                 }
                 if cmd.name == "notifyclientneededpermissions"
                     && self.status != ClientStatus::Disconnected
@@ -240,22 +278,9 @@ impl ClientInner {
                 }
 
                 // 写锁仅覆盖 ViewStore 状态变更，在进入事件派发队列前立即释放，防止回调同步读视图死锁。
-                let (result, deleted_channel) = {
+                let result = {
                     let mut view = self.view.write().unwrap();
-                    let deleted_channel = if cmd.name == "notifychanneldeleted" {
-                        cmd.params
-                            .get("cid")
-                            .and_then(|id| id.parse::<u64>().ok())
-                            .and_then(|id| view.channel_before_deletion(id))
-                    } else {
-                        None
-                    };
-                    view::apply_channel_notification(&cmd.name, &cmd.params, &mut view);
-                    let result = handle_notification(&cmd.name, &cmd.params, self.clid, &mut view);
-                    if let NotificationResult::ChannelUnsubscribed { ref event } = result {
-                        view.drop_channel(event.channel_id);
-                    }
-                    (result, deleted_channel)
+                    handle_notification(&cmd.name, &cmd.params, self.clid, &mut view)
                 };
 
                 match result {
@@ -264,13 +289,6 @@ impl ClientInner {
                             .get_or_insert_with(|| (name, Vec::new()))
                             .1
                             .extend(items);
-                    }
-                    NotificationResult::ChannelDeleted { mut event } => {
-                        event.previous = deleted_channel;
-                        self.process_notification_result(
-                            NotificationResult::ChannelDeleted { event },
-                            sender,
-                        );
                     }
                     other => {
                         self.process_notification_result(other, sender);
@@ -344,11 +362,25 @@ impl ClientInner {
                 }
             }
         }
+        if let Some((name, rows)) = group_line {
+            self.apply_group_line(name, &rows);
+        }
         if let Some((name, items)) = raw_notification {
             self.process_notification_result(
                 NotificationResult::RawNotification { name, items },
                 sender,
             );
+        }
+    }
+
+    fn apply_group_line(&self, name: &str, rows: &[HashMap<String, String>]) {
+        let mut view = self.view.write().unwrap();
+        if name == "notifyservergrouplist" {
+            let groups = rows.iter().filter_map(view::parse_server_group).collect();
+            view.set_server_groups(groups);
+        } else {
+            let groups = rows.iter().filter_map(view::parse_channel_group).collect();
+            view.set_channel_groups(groups);
         }
     }
 
@@ -538,6 +570,12 @@ impl ClientInner {
             NotificationResult::ChannelUnsubscribed { event } => {
                 self.dispatch_event(Event::ChannelUnsubscribed(event));
             }
+            NotificationResult::ClientChatComposing { event } => {
+                self.dispatch_event(Event::ClientChatComposing(event));
+            }
+            NotificationResult::ClientChatClosed { event } => {
+                self.dispatch_event(Event::ClientChatClosed(event));
+            }
             NotificationResult::RawNotification { name, items } => {
                 self.dispatch_event(Event::RawNotification { name, items });
             }
@@ -558,6 +596,7 @@ impl ClientInner {
             return;
         }
         self.status = ClientStatus::Disconnected;
+        self.current_attempt_is_reconnect = false;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         let reset_err = err.clone().unwrap_or(Error::NotConnected);
         self.cmd_track.reset(reset_err);
@@ -566,7 +605,18 @@ impl ClientInner {
         }
         self.announce_view_changed();
         self.reset_session_metadata();
-        self.emit_disconnected(err);
+        let cause = err.unwrap_or_else(|| Error::Teamspeak("connection closed".into()));
+        self.cached_retry_answer = None;
+        let next_attempt = self.loop_attempt + 1;
+        let will_reconnect = self.evaluate_will_reconnect(&cause, next_attempt);
+        self.last_drop = Some(cause.clone());
+        self.emit_disconnected(DisconnectedEvent {
+            error: Some(cause.clone()),
+            will_reconnect,
+        });
+        if will_reconnect {
+            self.maybe_spawn_reconnect(cause);
+        }
     }
 
     pub(crate) fn fail_connection(&mut self, err: Error, sender: Option<&PacketSender>) {
@@ -581,6 +631,7 @@ impl ClientInner {
             return;
         }
         self.status = ClientStatus::Disconnected;
+        self.current_attempt_is_reconnect = false;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         if let Some(sender) = sender {
             sender.close();
@@ -590,6 +641,12 @@ impl ClientInner {
         }
         self.announce_view_changed();
         self.reset_session_metadata();
-        self.emit_disconnected(Some(err));
+        self.cached_retry_answer = None;
+        let will_reconnect =
+            self.reconnecting && self.evaluate_will_reconnect(&err, self.loop_attempt + 1);
+        self.emit_disconnected(DisconnectedEvent {
+            error: Some(err),
+            will_reconnect,
+        });
     }
 }

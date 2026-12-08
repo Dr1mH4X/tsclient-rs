@@ -1,25 +1,28 @@
-//! Weak/strong internal client handles used by optional `open-protocol` and `stream` features.
+//! Strong/weak internal client handles shared by `Client` and optional `open-protocol` / `stream` features.
 
-#[cfg(feature = "stream")]
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::Error;
 use crate::throttle::CommandThrottle;
-use crate::types::{ClientInfo, ClientStatus, CommandHandler, Logger, ViewStatus};
+use crate::transport::PacketHandler;
 #[cfg(feature = "open-protocol")]
 use crate::types::PluginCommandTarget;
-#[cfg(feature = "stream")]
-use crate::types::ServerInfo;
+use crate::types::{
+    ChannelGroup, ClientInfo, ClientStatus, CommandHandler, GroupWhisperTarget, GroupWhisperType,
+    Logger, ServerGroup, ServerInfo, ViewStatus, WhisperTargets,
+};
 use crate::view::ViewStore;
 
+use super::ClientInner;
 use super::commands::exec_command_parts;
-use super::{Client, ClientInner};
 
-impl Client {
+#[cfg(any(feature = "open-protocol", feature = "stream"))]
+impl super::Client {
     pub(crate) fn weak_handle(&self) -> ClientWeak {
         ClientWeak {
             inner: Arc::downgrade(&self.inner),
+            handler: Arc::downgrade(&self.handler),
             view: Arc::downgrade(&self.view),
             throttle: Arc::downgrade(&self.throttle),
             final_cmd_handler: Arc::downgrade(&self.final_cmd_handler),
@@ -28,19 +31,23 @@ impl Client {
     }
 }
 
+#[cfg(any(feature = "open-protocol", feature = "stream"))]
 #[derive(Clone)]
 pub(crate) struct ClientWeak {
     inner: std::sync::Weak<Mutex<ClientInner>>,
+    handler: std::sync::Weak<Mutex<PacketHandler>>,
     view: std::sync::Weak<RwLock<ViewStore>>,
     throttle: std::sync::Weak<tokio::sync::Mutex<CommandThrottle>>,
     final_cmd_handler: std::sync::Weak<Mutex<CommandHandler>>,
     logger: std::sync::Weak<dyn Logger>,
 }
 
+#[cfg(any(feature = "open-protocol", feature = "stream"))]
 impl ClientWeak {
     pub(crate) fn upgrade(&self) -> Option<ClientHandle> {
         Some(ClientHandle {
             inner: self.inner.upgrade()?,
+            handler: self.handler.upgrade()?,
             view: self.view.upgrade()?,
             throttle: self.throttle.upgrade()?,
             final_cmd_handler: self.final_cmd_handler.upgrade()?,
@@ -51,6 +58,7 @@ impl ClientWeak {
 
 pub(crate) struct ClientHandle {
     inner: Arc<Mutex<ClientInner>>,
+    handler: Arc<Mutex<PacketHandler>>,
     view: Arc<RwLock<ViewStore>>,
     throttle: Arc<tokio::sync::Mutex<CommandThrottle>>,
     final_cmd_handler: Arc<Mutex<CommandHandler>>,
@@ -58,6 +66,24 @@ pub(crate) struct ClientHandle {
 }
 
 impl ClientHandle {
+    pub(super) fn new(
+        inner: Arc<Mutex<ClientInner>>,
+        handler: Arc<Mutex<PacketHandler>>,
+        view: Arc<RwLock<ViewStore>>,
+        throttle: Arc<tokio::sync::Mutex<CommandThrottle>>,
+        final_cmd_handler: Arc<Mutex<CommandHandler>>,
+        logger: Arc<dyn Logger>,
+    ) -> Self {
+        Self {
+            inner,
+            handler,
+            view,
+            throttle,
+            final_cmd_handler,
+            logger,
+        }
+    }
+
     pub(crate) fn status(&self) -> ClientStatus {
         self.inner.lock().unwrap().status
     }
@@ -71,7 +97,6 @@ impl ClientHandle {
         self.inner.lock().unwrap().clid
     }
 
-    #[cfg(feature = "open-protocol")]
     pub(crate) fn channel_id(&self) -> u64 {
         self.view
             .read()
@@ -93,9 +118,107 @@ impl ClientHandle {
         self.view.read().unwrap().client(clid)
     }
 
-    #[cfg(feature = "stream")]
+    pub(crate) fn server_groups(&self) -> Vec<ServerGroup> {
+        self.view.read().unwrap().server_groups()
+    }
+
+    pub(crate) fn server_group(&self, id: u64) -> Option<ServerGroup> {
+        self.view.read().unwrap().server_group(id)
+    }
+
+    pub(crate) fn channel_groups(&self) -> Vec<ChannelGroup> {
+        self.view.read().unwrap().channel_groups()
+    }
+
+    pub(crate) fn channel_group(&self, id: u64) -> Option<ChannelGroup> {
+        self.view.read().unwrap().channel_group(id)
+    }
+
+    pub(crate) fn groups_loaded(&self) -> bool {
+        self.view.read().unwrap().groups_loaded()
+    }
+
     pub(crate) fn server_info(&self) -> Option<ServerInfo> {
         self.inner.lock().unwrap().server_info()
+    }
+
+    pub(crate) fn send_voice(&self, data: Vec<u8>, codec: i32) -> Result<(), Error> {
+        if self.inner.lock().unwrap().status != ClientStatus::Connected {
+            return Err(Error::NotConnected);
+        }
+        self.handler.lock().unwrap().send_voice_packet(data, codec)
+    }
+
+    pub(crate) fn send_whisper(
+        &self,
+        data: &[u8],
+        targets: &WhisperTargets,
+        codec: i32,
+    ) -> Result<(), Error> {
+        if self.inner.lock().unwrap().status != ClientStatus::Connected {
+            return Err(Error::NotConnected);
+        }
+        self.handler.lock().unwrap().send_whisper_packet(
+            data,
+            &targets.clients,
+            codec,
+            &targets.channels,
+        )
+    }
+
+    pub(crate) fn send_group_whisper(
+        &self,
+        data: &[u8],
+        target: GroupWhisperTarget,
+        codec: i32,
+    ) -> Result<(), Error> {
+        if self.inner.lock().unwrap().status != ClientStatus::Connected {
+            return Err(Error::NotConnected);
+        }
+        let target_id = match target.target_type {
+            GroupWhisperType::ServerGroup | GroupWhisperType::ChannelGroup => {
+                target.target_id.ok_or_else(|| {
+                    Error::Teamspeak(
+                        "target_id is required for ServerGroup and ChannelGroup whispers"
+                            .to_string(),
+                    )
+                })?
+            }
+            GroupWhisperType::ChannelCommander | GroupWhisperType::AllClients => {
+                if target.target_id.is_some_and(|id| id != 0) {
+                    return Err(Error::Teamspeak(
+                        "target_id must be None (or 0) for ChannelCommander and AllClients whispers"
+                            .to_string(),
+                    ));
+                }
+                0
+            }
+        };
+        self.handler.lock().unwrap().send_group_whisper_packet(
+            data,
+            target.target_type as u8,
+            target.scope as u8,
+            target_id,
+            codec,
+        )
+    }
+
+    pub(crate) async fn exec_command_with_response(
+        &self,
+        cmd: &str,
+        timeout_ms: u64,
+    ) -> Result<Vec<HashMap<String, String>>, Error> {
+        exec_command_parts(
+            &self.inner,
+            &self.throttle,
+            &self.final_cmd_handler,
+            &*self.logger,
+            cmd,
+            timeout_ms,
+            None,
+            None,
+        )
+        .await
     }
 
     #[cfg(feature = "open-protocol")]

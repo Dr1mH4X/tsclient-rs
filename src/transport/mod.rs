@@ -10,8 +10,8 @@ mod traffic;
 pub use generation_window::GenerationWindow;
 #[allow(unused_imports)]
 pub use handler::{
-    MAX_DATAGRAM_SIZE, MAX_QUEUED_BYTES, MAX_REASSEMBLED_SIZE, MAX_VOICE_FRAME_SIZE, OnClose,
-    OnPacket, PacketHandler, PacketSender,
+    MAX_DATAGRAM_SIZE, MAX_QUEUED_BYTES, MAX_REASSEMBLED_SIZE, MAX_VOICE_FRAME_SIZE,
+    MAX_WHISPER_CHANNELS, MAX_WHISPER_CLIENTS, OnClose, OnPacket, PacketHandler, PacketSender,
 };
 #[allow(unused_imports)]
 pub use packet::{

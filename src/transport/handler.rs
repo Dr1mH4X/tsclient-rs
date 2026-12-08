@@ -30,6 +30,8 @@ const MAX_RETRY_INTERVAL_MS: u64 = 1000;
 const HEADER_SIZE: usize = 5;
 const TAG_SIZE: usize = 8;
 const VOICE_HEADER_SIZE: usize = 3;
+const WHISPER_HEADER_SIZE: usize = 5;
+const GROUP_WHISPER_HEADER_SIZE: usize = 13;
 const RESEND_BASE_INTERVAL_MS: u64 = 500;
 const RESEND_LOOP_INTERVAL_MS: u64 = 100;
 const MAX_PENDING_PINGS: usize = 16;
@@ -37,6 +39,10 @@ const COMMAND_HOLE_TIMEOUT_MS: u64 = 5_000;
 
 /// Largest audio payload a voice packet carries (`500 - 8 tag - 5 header - 3 voice header`).
 pub const MAX_VOICE_FRAME_SIZE: usize = 484;
+/// Maximum client targets carried by one direct whisper packet.
+pub const MAX_WHISPER_CLIENTS: usize = 32;
+/// Maximum channel targets carried by one direct whisper packet (`u8` count wire limit).
+pub const MAX_WHISPER_CHANNELS: usize = 255;
 /// Largest incoming UDP datagram accepted before decryption or queueing.
 pub const MAX_DATAGRAM_SIZE: usize = 4096;
 /// Maximum total payload bytes buffered across both command receive queues.
@@ -310,6 +316,9 @@ fn send_voice(
             max_size: MAX_VOICE_FRAME_SIZE,
         });
     }
+    if !(0..=u8::MAX as i32).contains(&codec) {
+        return Err(Error::Teamspeak(format!("invalid voice codec: {codec}")));
+    }
     let Some(tx) = send_tx.lock().unwrap().clone() else {
         return Err(Error::NotConnected);
     };
@@ -345,6 +354,136 @@ fn send_voice(
 
     tx.send(final_bytes).map_err(|_| Error::NotConnected)?;
     Ok(())
+}
+
+fn send_whisper_payload(
+    core: &Arc<Mutex<HandlerCore>>,
+    send_tx: &Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    mut payload: Vec<u8>,
+    extra_flags: u8,
+) -> Result<(), Error> {
+    let Some(tx) = send_tx.lock().unwrap().clone() else {
+        return Err(Error::NotConnected);
+    };
+
+    let final_bytes = {
+        let mut core = core.lock().unwrap();
+        if core.closed {
+            return Err(Error::NotConnected);
+        }
+
+        let p_id = core.packet_counter[PacketType::VoiceWhisper as usize];
+        core.packet_counter[PacketType::VoiceWhisper as usize] = p_id.wrapping_add(1);
+        if core.packet_counter[PacketType::VoiceWhisper as usize] == 0 {
+            core.generation_counter[PacketType::VoiceWhisper as usize] =
+                core.generation_counter[PacketType::VoiceWhisper as usize].wrapping_add(1);
+        }
+        payload[..2].copy_from_slice(&p_id.to_be_bytes());
+
+        let type_flagged =
+            (PacketType::VoiceWhisper as u8) | PacketFlags::Unencrypted | extra_flags;
+        let header = build_c2s_header_raw(p_id, core.client_id, type_flagged);
+
+        let mut final_bytes = Vec::with_capacity(TAG_SIZE + HEADER_SIZE + payload.len());
+        final_bytes.extend_from_slice(&core.crypt.fake_signature);
+        final_bytes.extend_from_slice(&header);
+        final_bytes.extend_from_slice(&payload);
+        final_bytes
+    };
+
+    tx.send(final_bytes).map_err(|_| Error::NotConnected)?;
+    Ok(())
+}
+
+fn send_whisper(
+    core: &Arc<Mutex<HandlerCore>>,
+    send_tx: &Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    data: &[u8],
+    target_client_ids: &[i32],
+    codec: i32,
+    target_channel_ids: &[u64],
+) -> Result<(), Error> {
+    if target_client_ids.is_empty() && target_channel_ids.is_empty() {
+        return Err(Error::Teamspeak(
+            "a whisper needs at least one target".to_string(),
+        ));
+    }
+    if target_client_ids.len() > MAX_WHISPER_CLIENTS {
+        return Err(Error::Teamspeak(format!(
+            "a whisper has at most {MAX_WHISPER_CLIENTS} client targets"
+        )));
+    }
+    if target_channel_ids.len() > MAX_WHISPER_CHANNELS {
+        return Err(Error::Teamspeak(format!(
+            "a whisper has at most {MAX_WHISPER_CHANNELS} channel targets"
+        )));
+    }
+    if target_client_ids
+        .iter()
+        .any(|&id| !(0..=u16::MAX as i32).contains(&id))
+    {
+        return Err(Error::Teamspeak("invalid whisper target".to_string()));
+    }
+    if !(0..=u8::MAX as i32).contains(&codec) {
+        return Err(Error::Teamspeak(format!("invalid voice codec: {codec}")));
+    }
+
+    let ids_len = target_channel_ids.len() * 8 + target_client_ids.len() * 2;
+    let overhead = TAG_SIZE + HEADER_SIZE + WHISPER_HEADER_SIZE + ids_len;
+    let max_frame = MAX_DATAGRAM_SIZE.saturating_sub(overhead);
+    if data.len() > max_frame {
+        return Err(Error::VoiceFrameTooLarge {
+            size: data.len(),
+            max_size: max_frame,
+        });
+    }
+
+    let mut payload = Vec::with_capacity(WHISPER_HEADER_SIZE + ids_len + data.len());
+    payload.extend_from_slice(&[
+        0,
+        0,
+        codec as u8,
+        target_channel_ids.len() as u8,
+        target_client_ids.len() as u8,
+    ]);
+    for &cid in target_channel_ids {
+        payload.extend_from_slice(&cid.to_be_bytes());
+    }
+    for &clid in target_client_ids {
+        payload.extend_from_slice(&(clid as u16).to_be_bytes());
+    }
+    payload.extend_from_slice(data);
+
+    send_whisper_payload(core, send_tx, payload, 0)
+}
+
+fn send_group_whisper(
+    core: &Arc<Mutex<HandlerCore>>,
+    send_tx: &Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    data: &[u8],
+    group_type: u8,
+    scope: u8,
+    target_id: u64,
+    codec: i32,
+) -> Result<(), Error> {
+    if !(0..=u8::MAX as i32).contains(&codec) {
+        return Err(Error::Teamspeak(format!("invalid voice codec: {codec}")));
+    }
+    let max_frame =
+        MAX_DATAGRAM_SIZE.saturating_sub(TAG_SIZE + HEADER_SIZE + GROUP_WHISPER_HEADER_SIZE);
+    if data.len() > max_frame {
+        return Err(Error::VoiceFrameTooLarge {
+            size: data.len(),
+            max_size: max_frame,
+        });
+    }
+
+    let mut payload = Vec::with_capacity(GROUP_WHISPER_HEADER_SIZE + data.len());
+    payload.extend_from_slice(&[0, 0, codec as u8, group_type, scope]);
+    payload.extend_from_slice(&target_id.to_be_bytes());
+    payload.extend_from_slice(data);
+
+    send_whisper_payload(core, send_tx, payload, PacketFlags::NewProtocol)
 }
 
 // ---- PacketSender (lightweight handle for bg tasks) --------------------------
@@ -574,6 +713,42 @@ impl PacketHandler {
 
     pub fn send_voice_packet(&self, data: Vec<u8>, codec: i32) -> Result<(), Error> {
         send_voice(&self.core, &self.send_tx, data, codec)
+    }
+
+    pub fn send_whisper_packet(
+        &self,
+        data: &[u8],
+        target_client_ids: &[i32],
+        codec: i32,
+        target_channel_ids: &[u64],
+    ) -> Result<(), Error> {
+        send_whisper(
+            &self.core,
+            &self.send_tx,
+            data,
+            target_client_ids,
+            codec,
+            target_channel_ids,
+        )
+    }
+
+    pub fn send_group_whisper_packet(
+        &self,
+        data: &[u8],
+        group_type: u8,
+        scope: u8,
+        target_id: u64,
+        codec: i32,
+    ) -> Result<(), Error> {
+        send_group_whisper(
+            &self.core,
+            &self.send_tx,
+            data,
+            group_type,
+            scope,
+            target_id,
+            codec,
+        )
     }
 
     pub fn create_command_sender(&self) -> Arc<dyn Fn(Vec<u8>) + Send + Sync> {
@@ -2047,6 +2222,190 @@ mod tests {
             assert_eq!(core.queued_bytes, 0);
             assert_eq!(delivered.lock().unwrap().len(), taken + 1);
         }
+    }
+
+    #[test]
+    fn send_whisper_packet_frames_clients_channels_and_rejects_limits_without_consuming_id() {
+        let crypt = Crypt::new(crate::crypto::generate_identity(0));
+        let handler = PacketHandler::new(crypt, Arc::new(crate::types::NoopLogger));
+        handler.set_client_id(0x1234);
+
+        // Disconnected handler returns NotConnected and leaves counter at 0.
+        assert!(matches!(
+            handler.send_whisper_packet(&[0xaa], &[7], 5, &[]),
+            Err(Error::NotConnected)
+        ));
+        assert_eq!(
+            handler.core.lock().unwrap().packet_counter[PacketType::VoiceWhisper as usize],
+            0
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *handler.send_tx.lock().unwrap() = Some(tx);
+
+        // 1. Client-only direct whisper: VoiceWhisper | Unencrypted, 0 channels, 2 clients.
+        handler
+            .send_whisper_packet(&[0xaa, 0xbb, 0xcc], &[0x0102, 0x0304], 5, &[])
+            .unwrap();
+        let d0 = rx.try_recv().expect("direct whisper datagram");
+        let header0 = &d0[TAG_SIZE..TAG_SIZE + HEADER_SIZE];
+        let payload0 = &d0[TAG_SIZE + HEADER_SIZE..];
+        assert_eq!(
+            header0[HEADER_SIZE - 1],
+            (PacketType::VoiceWhisper as u8) | PacketFlags::Unencrypted
+        );
+        assert_eq!(u16::from_be_bytes([header0[2], header0[3]]), 0x1234);
+        assert_eq!(
+            payload0,
+            &[
+                0, 0, // voice id 0
+                5, // codec
+                0, // 0 channels
+                2, // 2 clients
+                0x01, 0x02, 0x03, 0x04, // client ids u16 BE
+                0xaa, 0xbb, 0xcc,
+            ]
+        );
+
+        // 2. Channels + clients together: u64 BE channel IDs precede u16 BE client IDs; NewProtocol unset.
+        handler
+            .send_whisper_packet(&[0xaa], &[0x0102], 5, &[0x1122_3344_5566_7788, 9])
+            .unwrap();
+        let d1 = rx.try_recv().expect("channel+client whisper datagram");
+        assert_eq!(
+            d1[TAG_SIZE + HEADER_SIZE - 1],
+            (PacketType::VoiceWhisper as u8) | PacketFlags::Unencrypted
+        );
+        assert_eq!(
+            &d1[TAG_SIZE + HEADER_SIZE..],
+            &[
+                0, 1, // voice id 1
+                5, // codec
+                2, // 2 channels
+                1, // 1 client
+                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // channel 0
+                0, 0, 0, 0, 0, 0, 0, 9, // channel 1
+                0x01, 0x02, // client 0
+                0xaa,
+            ]
+        );
+
+        // 3. Channels alone (including 600-byte OpusMusic frame, which TS3/TS6 allows on whispers).
+        handler
+            .send_whisper_packet(&[0x5a; 600], &[], 5, &[3])
+            .unwrap();
+        let d2 = rx.try_recv().expect("channel-only 600B whisper");
+        assert_eq!(
+            u16::from_be_bytes([d2[TAG_SIZE + HEADER_SIZE], d2[TAG_SIZE + HEADER_SIZE + 1]]),
+            2
+        );
+
+        // 4. Rejections must NOT emit datagrams or consume a voice whisper packet ID.
+        assert!(handler.send_whisper_packet(&[1], &[], 5, &[]).is_err());
+        let too_many_clients: Vec<i32> = (1..=33).collect();
+        assert!(
+            handler
+                .send_whisper_packet(&[1], &too_many_clients, 5, &[])
+                .is_err()
+        );
+        let too_many_channels: Vec<u64> = (1..=256).collect();
+        assert!(
+            handler
+                .send_whisper_packet(&[1], &[], 5, &too_many_channels)
+                .is_err()
+        );
+        assert!(
+            handler
+                .send_whisper_packet(&[1], &[0x10000], 5, &[])
+                .is_err()
+        );
+        assert!(handler.send_whisper_packet(&[1], &[-1], 5, &[]).is_err());
+        assert!(handler.send_whisper_packet(&[1], &[7], 256, &[]).is_err());
+        assert!(handler.send_whisper_packet(&[1], &[7], -1, &[]).is_err());
+
+        // Assembled datagram (tag + header + whisper header + 255 channels + 32 clients + frame) > MAX_DATAGRAM_SIZE.
+        let max_channels: Vec<u64> = (1..=255).collect();
+        let max_clients: Vec<i32> = (1..=32).collect();
+        let overhead = TAG_SIZE + HEADER_SIZE + WHISPER_HEADER_SIZE + 255 * 8 + 32 * 2;
+        let max_frame = MAX_DATAGRAM_SIZE - overhead;
+        let oversize = handler
+            .send_whisper_packet(&vec![0x33; max_frame + 1], &max_clients, 5, &max_channels)
+            .expect_err("oversized assembled whisper must fail");
+        assert!(matches!(
+            oversize,
+            Error::VoiceFrameTooLarge { size, max_size } if size == max_frame + 1 && max_size == max_frame
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Next valid direct whisper gets id 3 (no skipped ids) and fits exact MAX_DATAGRAM_SIZE.
+        handler
+            .send_whisper_packet(&vec![0x44; max_frame], &max_clients, 5, &max_channels)
+            .unwrap();
+        let d3 = rx.try_recv().expect("exact max datagram whisper");
+        assert_eq!(d3.len(), MAX_DATAGRAM_SIZE);
+        assert_eq!(
+            u16::from_be_bytes([d3[TAG_SIZE + HEADER_SIZE], d3[TAG_SIZE + HEADER_SIZE + 1]]),
+            3
+        );
+    }
+
+    #[test]
+    fn send_group_whisper_packet_frames_new_protocol_and_shares_whisper_counter() {
+        let crypt = Crypt::new(crate::crypto::generate_identity(0));
+        let handler = PacketHandler::new(crypt, Arc::new(crate::types::NoopLogger));
+        handler.set_client_id(0x1234);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *handler.send_tx.lock().unwrap() = Some(tx);
+
+        // Direct whisper takes id 0.
+        handler.send_whisper_packet(&[1], &[7], 5, &[]).unwrap();
+        let direct = rx.try_recv().unwrap();
+        let direct_id = u16::from_be_bytes([
+            direct[TAG_SIZE + HEADER_SIZE],
+            direct[TAG_SIZE + HEADER_SIZE + 1],
+        ]);
+        assert_eq!(direct_id, 0);
+
+        // Group whisper takes id 1 from the same counter and sets NewProtocol | Unencrypted (0xa1).
+        handler
+            .send_group_whisper_packet(&[0xaa, 0xbb], 0, 4, 0x0102_0304_0506_0708, 5)
+            .unwrap();
+        let group = rx.try_recv().unwrap();
+        assert_eq!(
+            group[TAG_SIZE + HEADER_SIZE - 1],
+            (PacketType::VoiceWhisper as u8) | PacketFlags::Unencrypted | PacketFlags::NewProtocol
+        );
+        assert_eq!(group[TAG_SIZE + HEADER_SIZE - 1], 0xa1);
+        assert_eq!(
+            &group[TAG_SIZE + HEADER_SIZE..],
+            &[
+                0, 1, // voice id 1
+                5, // codec
+                0, // ServerGroup
+                4, // ChannelFamily
+                1, 2, 3, 4, 5, 6, 7, 8, // u64 target id
+                0xaa, 0xbb,
+            ]
+        );
+
+        // Oversized group whisper or invalid codec is rejected without consuming id 2.
+        let max_group_frame = MAX_DATAGRAM_SIZE - (TAG_SIZE + HEADER_SIZE + GROUP_WHISPER_HEADER_SIZE);
+        assert!(matches!(
+            handler.send_group_whisper_packet(&vec![0u8; max_group_frame + 1], 3, 0, 0, 5),
+            Err(Error::VoiceFrameTooLarge { .. })
+        ));
+        assert!(handler.send_group_whisper_packet(&[1], 3, 0, 0, 256).is_err());
+        assert!(rx.try_recv().is_err());
+
+        handler.send_group_whisper_packet(&[0xcc], 3, 0, 0, 5).unwrap();
+        let next = rx.try_recv().unwrap();
+        assert_eq!(
+            u16::from_be_bytes([
+                next[TAG_SIZE + HEADER_SIZE],
+                next[TAG_SIZE + HEADER_SIZE + 1]
+            ]),
+            2
+        );
     }
 
     #[test]

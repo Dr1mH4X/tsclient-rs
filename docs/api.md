@@ -21,6 +21,11 @@
 | `client.client(id)`                        | Look up a client by `clid` in the view roster (`Option<ClientInfo>`) |
 | `client.clients_in(channel_id)`            | Get all visible clients in a channel (`Vec<ClientInfo>`) |
 | `client.self_client()`                     | Get this client's roster entry (`Option<ClientInfo>`) |
+| `client.server_groups()`                   | Get cached server group definitions in server row order (`Vec<ServerGroup>`) |
+| `client.server_group(id)`                  | Look up a server group by `sgid` (`Option<ServerGroup>`) |
+| `client.channel_groups()`                  | Get cached channel group definitions in server row order (`Vec<ChannelGroup>`) |
+| `client.channel_group(id)`                 | Look up a channel group by `cgid` (`Option<ChannelGroup>`) |
+| `client.groups_loaded()`                   | True once both `notifyservergrouplist` and `notifychannelgrouplist` arrived for this session |
 | `client.current_nickname()`                | Get effective nickname (synced with server renames on self enter/update) |
 | `client.server_info()`                     | Get cached virtual server snapshot (`Option<ServerInfo>`) |
 | `client.disconnect()`                      | Gracefully disconnect (awaits bg tasks)  |
@@ -35,8 +40,8 @@
 
 | Method                                    | Description                        |
 | ----------------------------------------- | ---------------------------------- |
-| `client.on_connected(handler)`            | Fires when fully connected         |
-| `client.on_disconnected(handler)`         | Fires on disconnect                |
+| `client.on_connected(handler)`            | Fires when connected (`Event::Connected(ConnectedEvent { reconnected })`) |
+| `client.on_disconnected(handler)`         | Fires on disconnect (`Event::Disconnected(DisconnectedEvent { error, will_reconnect })`) |
 | `client.on_text_message(handler)`         | Fires on text messages             |
 | `client.on_client_enter(handler)`         | Fires on `notifycliententerview` (`Event::ClientEnter(ClientEnterEvent)`) |
 | `client.on_client_leave(handler)`         | Fires on `notifyclientleftview` (`Event::ClientLeave(ClientLeftViewEvent)`) |
@@ -49,14 +54,16 @@
 | `client.on_view_changed(handler)`         | Fires when the live/stale view revision advances (`Event::ViewChanged(ViewChangedEvent)`); silent during `Loading` |
 | `client.on_server_info_updated(handler)`  | Fires serially when cached `ServerInfo` changes (`Event::ServerInfoUpdated`) |
 | `client.on_server_edited(handler)`        | Fires on `notifyserveredited` (`Event::ServerEdited`) |
-| `client.on_channel_created(handler)`      | Fires on `notifychannelcreated` (`Event::ChannelCreated`) |
-| `client.on_channel_edited(handler)`       | Fires on `notifychanneledited` (`Event::ChannelEdited`) |
+| `client.on_channel_created(handler)`      | Fires on `notifychannelcreated` (`Event::ChannelCreated(Box<ChannelCreatedEvent>)`) |
+| `client.on_channel_edited(handler)`       | Fires on `notifychanneledited` (`Event::ChannelEdited(Box<ChannelEditedEvent>)`) |
 | `client.on_channel_moved(handler)`        | Fires on `notifychannelmoved` (`Event::ChannelMoved`) |
-| `client.on_channel_deleted(handler)`      | Fires on `notifychanneldeleted` (`Event::ChannelDeleted`) |
+| `client.on_channel_deleted(handler)`      | Fires on `notifychanneldeleted` (`Event::ChannelDeleted(Box<ChannelDeletedEvent>)`) |
 | `client.on_channel_description_changed(handler)` | Fires on `notifychanneldescriptionchanged` (`Event::ChannelDescriptionChanged`) |
 | `client.on_channel_password_changed(handler)` | Fires on `notifychannelpasswordchanged` (`Event::ChannelPasswordChanged`) |
 | `client.on_channel_subscribed(handler)`   | Fires on `notifychannelsubscribed` (`Event::ChannelSubscribed`) |
 | `client.on_channel_unsubscribed(handler)` | Fires on `notifychannelunsubscribed` (`Event::ChannelUnsubscribed`); the channel's clients (except self) are dropped first |
+| `client.on_client_chat_composing(handler)` | Fires on `notifyclientchatcomposing` (`Event::ClientChatComposing(ClientChatComposingEvent)`) |
+| `client.on_client_chat_closed(handler)`   | Fires on `notifyclientchatclosed` (`Event::ClientChatClosed(ClientChatClosedEvent)`) |
 | `client.on_kicked(handler)`               | Fires on self channel kick (`reason_id=4`), server kick (`reason_id=5`), or server ban (`reason_id=6`) (`Event::Kicked(KickedEvent)`) |
 | `client.on_poked(handler)`                | Fires when poked by a client       |
 | `client.on_voice_data(handler)`           | Fires serially with `Event::VoiceData(VoiceData)` (incl. `session`, `seq`, `whisper`, `received_at`, and 0-byte end-of-speech tail frames) |
@@ -88,13 +95,21 @@ Channel lifecycle notifications are typed events (mirroring JS `channelCreated`,
 longer fall into `Event::RawNotification`.
 They are dispatched after the live view applied the change, so
 `client.channels()` / `client.channel(id)` read from a handler already reflect it.
-`ChannelCreatedEvent.channel` is the record parsed from the notification and
-`changes` holds the raw `channel_*` properties; `ChannelEditedEvent.changes`
-carries only the properties the edit sent. The server's answer to
-`channelgetdescription` (`notifychanneledited` with reason 9 and no invoker) is
-not an edit: it stays on the raw catch-all. `ChannelDeletedEvent.previous` is
-the channel as the view held it just before deletion, `None` before the
-view is `Live` or when it did not hold the channel.
+`ChannelCreatedEvent.channel` is the full record built from server defaults overlaid with the notification, and `changes` holds the typed `ChannelChanges` (mergeable via `apply_channel_changes` / `applyChannelChanges`); `ChannelEditedEvent.changes` carries only the properties the edit sent (with `Patch::Clear` when a sentinel clears `icon_id=0`, `seconds_empty=-1`, empty `banner_url`, or empty `uid`), alongside `current: Option<ChannelInfo>` reflecting the merged live channel. The server's answer to `channelgetdescription` (`notifychanneledited` with reason 9 and no invoker) is not an edit: it stays on the raw catch-all. `ChannelDeletedEvent.previous` is the channel as the view held it just before deletion, `None` before the view is `Live` or when it did not hold the channel.
+
+`ChannelInfo` models the full JS `Channel` field set (`id`, `parent_id`, `order`, `name`, separate `topic: Option<String>` and `description: Option<String>`, `password_protected`, `is_default`, `is_permanent`, `is_semi_permanent`, `codec`, `codec_quality`, `max_clients`, `max_family_clients`, `is_max_clients_unlimited`, `is_max_family_clients_unlimited`, `is_max_family_clients_inherited`, `total_clients`, `total_family_clients`, `needed_subscribe_power`, `needed_talk_power`, `icon_id`, TS6 `uid`, `codec_latency_factor`, `is_unencrypted`, `delete_delay_ms`, `name_phonetic`, `is_forced_silence`, `banner_url`, `banner_mode`, `empty_for_ms`, `storage_quota`, `file_path`). Welcome `channellist` rows have their static `total_clients` / `total_family_clients` counts cleared to `None` when `channellistfinished` completes the view.
+
+`ViewStore` also caches `ServerGroup` and `ChannelGroup` definitions automatically from `notifyservergrouplist` and `notifychannelgrouplist` (preserving server row order, skipping `id == 0`, replacing repeated IDs in place, suppressing `ViewChanged` when an identical list arrives, retaining cached groups and `groups_loaded() == true` when `Stale`, and clearing on reconnect `reset`).
+
+`ClientOptions` supports `server_password`, `default_channel`, `default_channel_password`, `privilege_key` (`client_default_token`, consumed once on the first `clientinit` and cleared so reconnects never resend it), `meta_data` (`client_meta_data`, resent on reconnect), custom `version` / `platform` / `version_sign` overrides, and optional `reconnect: Option<ReconnectOptions>` (off by default).
+
+### Optional Built-in Reconnect Loop
+
+Setting `ClientOptions.reconnect = Some(ReconnectOptions::default())` enables automatic exponential-backoff reconnection after an established session drops (manual `connect()` failures are never auto-retried, and an explicit `disconnect()` immediately cancels any active backoff timer and never reconnects):
+
+- **`ReconnectOptions`**: `initial_delay_ms` (default `1_000`), `max_delay_ms` (default `60_000`), `factor` (default `2.0`), `jitter` (default `0.2`), `max_attempts` (default `0` = unlimited), and optional `should_retry: Option<ShouldRetryFn>`. Helpers: `backoff_delay` / `backoffDelay`, `default_should_retry` / `defaultShouldRetry`, `validate_reconnect_options`.
+- **Retry classification (`default_should_retry`)**: retries transient transport failures (`ConnectionTimeout`, `ConnectionStalled`, IO/DNS errors), server stop/shutdown removals (`reason_id` 7 / 11), and transient server errors (`521` too many clones); stops on permanent refusals (`AlreadyConnected`, `InvalidAddress`, `PuzzleTooHard`, `RemovedError` server kick/ban `reason_id` 5 / 6, and `ServerError` codes `3329` / `3331` / `1028` / `781` / `2568`).
+- **Lifecycle & `ViewStore` coordination**: `Event::Connected(ConnectedEvent { reconnected })` marks whether the reconnect loop established the session; `Event::Disconnected(DisconnectedEvent { error, will_reconnect })` reports the cause (`None` on explicit `disconnect()`) and whether another attempt will follow (`should_retry` is evaluated once per failure). On drop `ViewStore` enters `ViewStatus::Stale`, resets to `ViewStatus::Loading` when the reconnect handshake starts, and returns to `ViewStatus::Live` upon `channellistfinished`.
 
 The channel tree follows the JS `ChannelTree` rules exactly:
 
@@ -133,9 +148,13 @@ When the server ends an established session with error 3329 (banned), the
 | `poke(client, clid, message)`                          | Poke a client                              |
 | `sendPluginCommand(client, name, data, target, targetId?)` / `send_plugin_command(...)` | Send a plugin command to channel (0), server (1), or a client (2) |
 | `client.send_voice(data, codec)`                       | Send Opus voice data (`Result<(), Error>`; enforces connected state and `MAX_VOICE_FRAME_SIZE` = 484 bytes) |
-| `listChannels(client)`                                 | List all channels                          |
+| `client.send_whisper(data, targets, codec)`            | Send direct unencrypted `VoiceWhisper` to up to 255 channels and/or 32 clients (`WhisperTargets`); rejects disconnected state, invalid IDs, and assembled datagrams over `MAX_DATAGRAM_SIZE` without advancing packet counter |
+| `client.send_group_whisper(data, target, codec)`       | Send group `VoiceWhisper` (`NewProtocol \| Unencrypted`) using `GroupWhisperTarget` (`GroupWhisperType`, `GroupWhisperScope`, optional `target_id`) |
+| `listChannels(client, options)` / `client.list_channels(options)` | List all channels with `ChannelListOptions` (defaults to all 7 flags; 1281 -> empty) |
 | `getChannelInfo(client, channelId)` / `client.get_channel_info(channel_id)` | Get detailed channel configuration and description |
 | `getChannelDescription(client, channelId)` / `client.get_channel_description(channel_id)` | Fetch a channel's description via `channelgetdescription` |
+| `listServerGroups(client)` / `client.list_server_groups()` | List all server groups (`servergrouplist`; 1281 -> empty) |
+| `listChannelGroups(client)` / `client.list_channel_groups()` | List all channel groups (`channelgrouplist`; 1281 -> empty) |
 | `subscribeChannel(client, channelId)` / `client.subscribe_channel(channel_id)` | Subscribe to a single channel (`channelsubscribe`, errors returned verbatim) |
 | `unsubscribeChannel(client, channelId)` / `client.unsubscribe_channel(channel_id)` | Unsubscribe from a single channel (`channelunsubscribe`) |
 | `subscribeAllChannels(client)` / `client.subscribe_all_channels()` | Subscribe to all channels on the server (`channelsubscribeall`) |
@@ -174,7 +193,7 @@ When the server ends an established session with error 3329 (banned), the
 
 ## 频道图标与客户端头像
 
-`ChannelInfo.icon_id` 保存 `channel_icon_id`，类型为 `Option<u32>`。`None` 表示服务器未报告该字段，`Some(0)` 表示没有自定义图标；协议中的有符号 32 位 id 以及零扩展到 64 位的无符号形式都会按同一组位转换成无符号值。频道创建和编辑通知会更新后续目录快照，未携带图标字段的通知保留已有值。`listChannels` 请求 `channellist -icon`，因此该接口返回的频道也带有图标 id。
+`ChannelInfo.icon_id`、`ServerGroup.icon_id` 与 `ChannelGroup.icon_id` 与 `ClientInfo.icon_id` 对齐：缺失、非法或 `0` 统一归一化为 `None`（编辑通知收到 `channel_icon_id=0` 时产出 `Patch::Clear`），非零有符号 32 位与 64 位符号扩展形式均转换为无符号 32 位值。`listChannels` 默认请求全部 7 项扩展标志（含 `-icon`）。
 
 `ClientInfo.avatar_hash` 保存 `client_flag_avatar`，类型为 `Option<String>`，空值规范化为 `None`；`notifyclientupdated` 中携带空 `client_flag_avatar=` 会显式清空为 `None`，缺省该键时保留原有值。
 
@@ -199,7 +218,7 @@ When the server ends an established session with error 3329 (banned), the
 
 ## 查询通知与有效权限
 
-`exec_command_with_response` 收集当前命令对应的内联通知（权限组、权限列表、频道文件列表、封禁与客户端数据库查询等），返回其中的数据行；普通成员状态通知不会混入查询。通知仍正常更新客户端状态。命令串行发送时，通知行归属于随后返回确认的查询，与 JS 参考实现的内联响应规则一致。
+`exec_command_with_response` 收集当前命令对应的内联通知（权限组、权限列表、频道文件列表、封禁与客户端数据库查询等），返回其中的数据行；普通成员状态通知不会混入查询。通知仍正常更新客户端状态。响应匹配表对齐上游 `ResponseSpec`：支持 `own_rows_only`（如 `channelcreate` 按本端 `clid` 过滤 `invokerid`）、`echo_key`（如 `channelgetdescription` 按回显键 `cid` 隔离并发通知）以及按回显键或 `return_code` 匹配的通用 `correlated` 关联机制（涵盖 `setupstream`、`clientgetvariables`、`getconnectioninfo`、`ftinitupload` / `ftinitdownload` 含 `notifystatusfiletransfer` 失败转 `Error::ServerError`、`s3ft_*` 含无尾部 `error` 的 `ends_command` 结算）。
 
 `client.permission_value(permid)` 返回服务器通过 `notifyclientneededpermissions` 最近推送的本端有效权限；未报告或撤销时返回 `None`，断开连接后清空。`on_own_permissions_changed` 收到 `Event::OwnPermissionsChanged` 后，调用方可重新读取受影响的操作权限。权限 id 由服务器的 `permissionlist` 数据确定，不能跨服务器版本写死。
 

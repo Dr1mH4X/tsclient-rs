@@ -6,9 +6,12 @@ use tokio::sync::oneshot;
 
 use crate::errors::Error;
 use crate::helpers::parse_u64;
-use crate::types::{ChannelInfo, ClientChanges, ClientInfo, Patch, ViewStatus};
+use crate::types::{
+    ChannelChanges, ChannelGroup, ChannelInfo, ClientChanges, ClientInfo, Patch, ServerGroup,
+    ViewStatus,
+};
 
-/// 视图与名册状态容器，统一管理频道树、客户端名册、状态机、版本号与就绪等待者。
+/// 视图与名册状态容器，统一管理频道树、客户端名册、群组定义、状态机、版本号与就绪等待者。
 #[derive(Default)]
 pub(crate) struct ViewStore {
     status: ViewStatus,
@@ -20,6 +23,12 @@ pub(crate) struct ViewStore {
     welcome_rows: Vec<ChannelInfo>,
     inconsistent: bool,
     clients: HashMap<i32, ClientInfo>,
+    server_groups: Vec<ServerGroup>,
+    server_group_index: HashMap<u64, usize>,
+    channel_groups: Vec<ChannelGroup>,
+    channel_group_index: HashMap<u64, usize>,
+    server_groups_seen: bool,
+    channel_groups_seen: bool,
     ended_by: Option<Error>,
     waiters: Vec<(u64, oneshot::Sender<Result<(), Error>>)>,
     next_waiter_id: u64,
@@ -74,6 +83,12 @@ impl ViewStore {
         self.welcome_rows.clear();
         self.channels.clear();
         self.children.clear();
+        self.server_groups.clear();
+        self.server_group_index.clear();
+        self.channel_groups.clear();
+        self.channel_group_index.clear();
+        self.server_groups_seen = false;
+        self.channel_groups_seen = false;
         self.inconsistent = false;
         self.self_clid = 0;
         self.ended_by = None;
@@ -88,12 +103,16 @@ impl ViewStore {
         }
     }
 
-    /// 收到 `channellistfinished`：构建频道树，切入 `Live`，唤醒所有就绪等待者。
+    /// 收到 `channellistfinished`：清理欢迎期静态在线计数、构建频道树、切入 `Live` 并唤醒等待者。
     pub(crate) fn finish(&mut self) -> Option<u64> {
         if self.status != ViewStatus::Loading {
             return None;
         }
-        let rows = std::mem::take(&mut self.welcome_rows);
+        let mut rows = std::mem::take(&mut self.welcome_rows);
+        for row in &mut rows {
+            row.total_clients = None;
+            row.total_family_clients = None;
+        }
         self.build_channel_tree(rows);
         self.status = ViewStatus::Live;
         self.bump();
@@ -269,6 +288,145 @@ impl ViewStore {
             .flatten()
     }
 
+    // ---- 服务器组与频道组缓存（对齐 JS `serverGroups` / `channelGroups` / `groupsLoaded`） ----
+
+    fn accepting(&self) -> bool {
+        matches!(self.status, ViewStatus::Loading | ViewStatus::Live)
+    }
+
+    pub(crate) fn groups_loaded(&self) -> bool {
+        self.server_groups_seen && self.channel_groups_seen
+    }
+
+    pub(crate) fn server_groups(&self) -> Vec<ServerGroup> {
+        self.server_groups.clone()
+    }
+
+    pub(crate) fn server_group(&self, id: u64) -> Option<ServerGroup> {
+        self.server_group_index
+            .get(&id)
+            .and_then(|&idx| self.server_groups.get(idx))
+            .cloned()
+    }
+
+    pub(crate) fn channel_groups(&self) -> Vec<ChannelGroup> {
+        self.channel_groups.clone()
+    }
+
+    pub(crate) fn channel_group(&self, id: u64) -> Option<ChannelGroup> {
+        self.channel_group_index
+            .get(&id)
+            .and_then(|&idx| self.channel_groups.get(idx))
+            .cloned()
+    }
+
+    /// 整表替换服务器组缓存；跳过 `id == 0`，同 id 保留首次位置并覆写为最后一条。
+    pub(crate) fn set_server_groups(&mut self, groups: Vec<ServerGroup>) {
+        if !self.accepting() {
+            return;
+        }
+        let was_loaded = self.groups_loaded();
+        let mut next: Vec<ServerGroup> = Vec::with_capacity(groups.len());
+        let mut next_index: HashMap<u64, usize> = HashMap::with_capacity(groups.len());
+        for group in groups {
+            if group.id == 0 {
+                continue;
+            }
+            if let Some(&idx) = next_index.get(&group.id) {
+                next[idx] = group;
+            } else {
+                let idx = next.len();
+                next_index.insert(group.id, idx);
+                next.push(group);
+            }
+        }
+        self.server_groups_seen = true;
+        let changed = self.server_groups != next;
+        if changed {
+            self.server_groups = next;
+            self.server_group_index = next_index;
+        }
+        if changed || was_loaded != self.groups_loaded() {
+            self.bump();
+        }
+    }
+
+    /// 整表替换频道组缓存；规则与 [`Self::set_server_groups`] 一致。
+    pub(crate) fn set_channel_groups(&mut self, groups: Vec<ChannelGroup>) {
+        if !self.accepting() {
+            return;
+        }
+        let was_loaded = self.groups_loaded();
+        let mut next: Vec<ChannelGroup> = Vec::with_capacity(groups.len());
+        let mut next_index: HashMap<u64, usize> = HashMap::with_capacity(groups.len());
+        for group in groups {
+            if group.id == 0 {
+                continue;
+            }
+            if let Some(&idx) = next_index.get(&group.id) {
+                next[idx] = group;
+            } else {
+                let idx = next.len();
+                next_index.insert(group.id, idx);
+                next.push(group);
+            }
+        }
+        self.channel_groups_seen = true;
+        let changed = self.channel_groups != next;
+        if changed {
+            self.channel_groups = next;
+            self.channel_group_index = next_index;
+        }
+        if changed || was_loaded != self.groups_loaded() {
+            self.bump();
+        }
+    }
+
+    pub(crate) fn mark_channel_inconsistent(&mut self) {
+        if self.status == ViewStatus::Live {
+            self.inconsistent = true;
+            self.bump();
+        }
+    }
+
+    pub(crate) fn apply_channel_created(
+        &mut self,
+        channel: ChannelInfo,
+        after: Option<u64>,
+    ) -> bool {
+        if self.status != ViewStatus::Live {
+            return false;
+        }
+        self.create_channel(channel, after)
+    }
+
+    pub(crate) fn apply_channel_edited(
+        &mut self,
+        id: u64,
+        changes: &ChannelChanges,
+    ) -> Option<ChannelInfo> {
+        if self.status != ViewStatus::Live {
+            return None;
+        }
+        self.edit_channel(id, changes)
+    }
+
+    pub(crate) fn apply_channel_moved(&mut self, id: u64, parent_id: u64, after: u64) -> bool {
+        if self.status != ViewStatus::Live {
+            return false;
+        }
+        self.move_channel(id, parent_id, after)
+    }
+
+    pub(crate) fn apply_channel_deleted(&mut self, id: u64) -> Option<ChannelInfo> {
+        if self.status != ViewStatus::Live {
+            return None;
+        }
+        let previous = self.channel_before_deletion(id);
+        self.remove_channel(id);
+        previous
+    }
+
     // ---- 频道树维护（对齐 JS `ChannelTree`） -------------------------------------
 
     fn build_channel_tree(&mut self, rows: Vec<ChannelInfo>) {
@@ -344,32 +502,27 @@ impl ViewStore {
         true
     }
 
-    fn edit_channel(
-        &mut self,
-        id: u64,
-        after: Option<u64>,
-        update: impl FnOnce(&mut ChannelInfo) -> bool,
-    ) -> bool {
+    fn edit_channel(&mut self, id: u64, changes: &ChannelChanges) -> Option<ChannelInfo> {
         let Some(current) = self.channels.get(&id) else {
             self.inconsistent = true;
             self.bump();
-            return false;
+            return None;
         };
         let parent_id = current.parent_id;
-        let mut next = current.clone();
-        let mut changed = update(&mut next);
-        if changed {
-            next.parent_id = parent_id;
-            self.channels.insert(id, next);
-        }
-        if let Some(after) = after {
-            let before = self.children.get(&parent_id).cloned();
+        let current_order = current.order;
+        let mut rest = changes.clone();
+        rest.parent_id = None;
+        rest.order = None;
+        let mut next = apply_channel_changes(current, &rest);
+        next.parent_id = parent_id;
+        next.order = current_order;
+        self.channels.insert(id, next);
+        if let Some(after) = changes.order {
             self.detach(id);
             self.attach(parent_id, id, Some(after));
-            changed |= self.children.get(&parent_id) != before.as_ref();
         }
         self.bump();
-        changed
+        self.channels.get(&id).cloned()
     }
 
     fn move_channel(&mut self, id: u64, parent_id: u64, after: u64) -> bool {
@@ -566,30 +719,25 @@ impl ViewStore {
     }
 }
 
-// ---- 频道行与频道事件解析 -----------------------------------------------------
+// ---- 频道行、差量解析与群组行解析 --------------------------------------------
 
-/// 解析单条 `channellist` 行。
+/// 解析单条 `channellist` 行；`cid` 缺失或为 0 时返回 `None`。
 pub fn parse_channel(params: &HashMap<String, String>) -> Option<ChannelInfo> {
     let id = parse_u64(params.get("cid")?);
     if id == 0 {
         return None;
     }
-    let parent_id = params
-        .get("pid")
-        .or_else(|| params.get("cpid"))
-        .map(|value| parse_u64(value))
-        .unwrap_or(0);
-    Some(parse_channel_fields(id, parent_id, params))
+    Some(parse_channel_info(id, params))
 }
 
 /// 解析单条 `channelinfo` 行（`channelinfo` 省略 `cid`，由调用方传入）。
 pub fn parse_channel_info(id: u64, params: &HashMap<String, String>) -> ChannelInfo {
-    let parent_id = params
-        .get("pid")
-        .or_else(|| params.get("cpid"))
-        .map(|value| parse_u64(value))
-        .unwrap_or(0);
-    parse_channel_fields(id, parent_id, params)
+    let base = ChannelInfo {
+        id,
+        ..ChannelInfo::default()
+    };
+    let changes = parse_channel_changes(params);
+    apply_channel_changes(&base, &changes)
 }
 
 const CREATED_CHANNEL_DEFAULTS: &[(&str, &str)] = &[
@@ -617,57 +765,296 @@ const CREATED_CHANNEL_DEFAULTS: &[(&str, &str)] = &[
     ("channel_banner_mode", "0"),
 ];
 
-pub(crate) fn parse_created_channel(params: &HashMap<String, String>) -> Option<ChannelInfo> {
-    let id = parse_u64(params.get("cid")?);
-    if id == 0 {
-        return None;
-    }
-    let mut row: HashMap<String, String> = CREATED_CHANNEL_DEFAULTS
+pub(crate) fn build_created_channel(id: u64, changes: &ChannelChanges) -> ChannelInfo {
+    let defaults: HashMap<String, String> = CREATED_CHANNEL_DEFAULTS
         .iter()
         .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
         .collect();
-    row.extend(params.iter().map(|(k, v)| (k.clone(), v.clone())));
-    let parent_id = match row.get("pid").map(|value| parse_u64(value)) {
-        Some(pid) if pid != 0 => pid,
-        _ => row
-            .get("cpid")
-            .map(|value| parse_u64(value))
-            .unwrap_or(0),
-    };
-    Some(parse_channel_fields(id, parent_id, &row))
+    let base = parse_channel_info(id, &defaults);
+    apply_channel_changes(&base, changes)
 }
 
-fn parse_channel_fields(id: u64, parent_id: u64, params: &HashMap<String, String>) -> ChannelInfo {
-    ChannelInfo {
-        id,
-        parent_id,
-        order: params
-            .get("channel_order")
-            .or_else(|| params.get("order"))
-            .map(|value| parse_u64(value))
-            .unwrap_or(0),
-        name: params.get("channel_name").cloned().unwrap_or_default(),
-        description: params
-            .get("channel_description")
-            .or_else(|| params.get("channel_topic"))
-            .cloned()
-            .unwrap_or_default(),
-        password_protected: parse_bool_strict(params.get("channel_flag_password")),
-        max_clients: params
-            .get("channel_maxclients")
-            .and_then(|value| value.parse::<u16>().ok()),
-        max_clients_limited: parse_bool_strict(params.get("channel_flag_maxclients_unlimited"))
-            .map(|unlimited| !unlimited),
-        codec: params
-            .get("channel_codec")
-            .and_then(|value| value.parse::<i32>().ok()),
-        icon_id: params
-            .get("channel_icon_id")
-            .and_then(|value| parse_icon_id(value)),
+/// 仅解析行中实际出现的频道属性键为 [`ChannelChanges`]；支持清空的字段在置空/置 0/负值时产出 [`Patch::Clear`]。
+pub fn parse_channel_changes(params: &HashMap<String, String>) -> ChannelChanges {
+    let mut c = ChannelChanges::default();
+
+    if params.contains_key("pid") || params.contains_key("cpid") {
+        let pid = params.get("pid").map(|v| parse_u64(v)).unwrap_or(0);
+        let parent_id = if pid != 0 {
+            pid
+        } else {
+            params.get("cpid").map(|v| parse_u64(v)).unwrap_or(0)
+        };
+        c.parent_id = Some(parent_id);
     }
+    if let Some(v) = params.get("channel_order") {
+        c.order = Some(parse_u64(v));
+    }
+    if let Some(v) = params.get("channel_name") {
+        c.name = Some(v.clone());
+    }
+    if let Some(v) = params.get("channel_topic") {
+        c.topic = Patch::Set(v.clone());
+    }
+    if let Some(v) = params.get("channel_description") {
+        c.description = Patch::Set(v.clone());
+    }
+    if let Some(v) = params.get("channel_flag_password") {
+        c.password_protected = Patch::Set(parse_flag(v));
+    }
+    if let Some(v) = params.get("channel_flag_default") {
+        c.is_default = Patch::Set(parse_flag(v));
+    }
+    if let Some(v) = params.get("channel_flag_permanent") {
+        c.is_permanent = Patch::Set(parse_flag(v));
+    }
+    if let Some(v) = params.get("channel_flag_semi_permanent") {
+        c.is_semi_permanent = Patch::Set(parse_flag(v));
+    }
+    if let Some(v) = params.get("channel_codec") {
+        c.codec = Patch::Set(parse_i32_num(v));
+    }
+    if let Some(v) = params.get("channel_codec_quality") {
+        c.codec_quality = Patch::Set(parse_i32_num(v));
+    }
+    if let Some(v) = params.get("channel_maxclients") {
+        c.max_clients = Patch::Set(parse_i32_num(v));
+    }
+    if let Some(v) = params.get("channel_maxfamilyclients") {
+        c.max_family_clients = Patch::Set(parse_i32_num(v));
+    }
+    if let Some(v) = params.get("channel_flag_maxclients_unlimited") {
+        c.is_max_clients_unlimited = Patch::Set(parse_flag(v));
+    }
+    if let Some(v) = params.get("channel_flag_maxfamilyclients_unlimited") {
+        c.is_max_family_clients_unlimited = Patch::Set(parse_flag(v));
+    }
+    if let Some(v) = params.get("channel_flag_maxfamilyclients_inherited") {
+        c.is_max_family_clients_inherited = Patch::Set(parse_flag(v));
+    }
+    if let Some(v) = params.get("total_clients") {
+        c.total_clients = Patch::Set(parse_i32_num(v));
+    }
+    if let Some(v) = params.get("total_clients_family") {
+        c.total_family_clients = Patch::Set(parse_i32_num(v));
+    }
+    if let Some(v) = params.get("channel_needed_subscribe_power") {
+        c.needed_subscribe_power = Patch::Set(parse_i32_num(v));
+    }
+    if let Some(v) = params.get("channel_needed_talk_power") {
+        c.needed_talk_power = Patch::Set(parse_i32_num(v));
+    }
+    if let Some(v) = params.get("channel_icon_id") {
+        c.icon_id = match parse_nonzero_icon_id(v) {
+            Some(id) => Patch::Set(id),
+            None => Patch::Clear,
+        };
+    }
+    if let Some(v) = params.get("channel_unique_identifier") {
+        c.uid = if v.is_empty() {
+            Patch::Clear
+        } else {
+            Patch::Set(v.clone())
+        };
+    }
+    if let Some(v) = params.get("channel_codec_latency_factor") {
+        c.codec_latency_factor = Patch::Set(parse_i32_num(v));
+    }
+    if let Some(v) = params.get("channel_codec_is_unencrypted") {
+        c.is_unencrypted = Patch::Set(parse_flag(v));
+    }
+    if let Some(v) = params.get("channel_delete_delay") {
+        c.delete_delay_ms = Patch::Set(parse_duration_secs_ms(v));
+    }
+    if let Some(v) = params.get("channel_name_phonetic") {
+        c.name_phonetic = Patch::Set(v.clone());
+    }
+    if let Some(v) = params.get("channel_forced_silence") {
+        c.is_forced_silence = Patch::Set(parse_flag(v));
+    }
+    if let Some(v) = params.get("channel_banner_gfx_url") {
+        c.banner_url = if v.is_empty() {
+            Patch::Clear
+        } else {
+            Patch::Set(v.clone())
+        };
+    }
+    if let Some(v) = params.get("channel_banner_mode") {
+        c.banner_mode = Patch::Set(parse_i32_num(v));
+    }
+    if let Some(v) = params.get("seconds_empty") {
+        c.empty_for_ms = match parse_empty_for_ms(v) {
+            Some(ms) => Patch::Set(ms),
+            None => Patch::Clear,
+        };
+    }
+    if let Some(v) = params.get("channel_storage_quota") {
+        c.storage_quota = Patch::Set(parse_i64_num(v));
+    }
+    if let Some(v) = params.get("channel_filepath") {
+        c.file_path = Patch::Set(v.clone());
+    }
+
+    c
+}
+
+/// 不可变地将 [`ChannelChanges`] 合并到 [`ChannelInfo`]，返回新记录。
+pub fn apply_channel_changes(entry: &ChannelInfo, changes: &ChannelChanges) -> ChannelInfo {
+    let mut next = entry.clone();
+
+    if let Some(v) = changes.parent_id {
+        next.parent_id = v;
+    }
+    if let Some(v) = changes.order {
+        next.order = v;
+    }
+    if let Some(v) = &changes.name {
+        next.name = v.clone();
+    }
+
+    changes.topic.apply_to(&mut next.topic);
+    changes.description.apply_to(&mut next.description);
+    changes
+        .password_protected
+        .apply_to(&mut next.password_protected);
+    changes.is_default.apply_to(&mut next.is_default);
+    changes.is_permanent.apply_to(&mut next.is_permanent);
+    changes
+        .is_semi_permanent
+        .apply_to(&mut next.is_semi_permanent);
+    changes.codec.apply_to(&mut next.codec);
+    changes.codec_quality.apply_to(&mut next.codec_quality);
+    changes.max_clients.apply_to(&mut next.max_clients);
+    changes
+        .max_family_clients
+        .apply_to(&mut next.max_family_clients);
+    changes
+        .is_max_clients_unlimited
+        .apply_to(&mut next.is_max_clients_unlimited);
+    changes
+        .is_max_family_clients_unlimited
+        .apply_to(&mut next.is_max_family_clients_unlimited);
+    changes
+        .is_max_family_clients_inherited
+        .apply_to(&mut next.is_max_family_clients_inherited);
+    changes.total_clients.apply_to(&mut next.total_clients);
+    changes
+        .total_family_clients
+        .apply_to(&mut next.total_family_clients);
+    changes
+        .needed_subscribe_power
+        .apply_to(&mut next.needed_subscribe_power);
+    changes
+        .needed_talk_power
+        .apply_to(&mut next.needed_talk_power);
+    changes.icon_id.apply_to(&mut next.icon_id);
+    changes.uid.apply_to(&mut next.uid);
+    changes
+        .codec_latency_factor
+        .apply_to(&mut next.codec_latency_factor);
+    changes.is_unencrypted.apply_to(&mut next.is_unencrypted);
+    changes.delete_delay_ms.apply_to(&mut next.delete_delay_ms);
+    changes.name_phonetic.apply_to(&mut next.name_phonetic);
+    changes
+        .is_forced_silence
+        .apply_to(&mut next.is_forced_silence);
+    changes.banner_url.apply_to(&mut next.banner_url);
+    changes.banner_mode.apply_to(&mut next.banner_mode);
+    changes.empty_for_ms.apply_to(&mut next.empty_for_ms);
+    changes.storage_quota.apply_to(&mut next.storage_quota);
+    changes.file_path.apply_to(&mut next.file_path);
+
+    next
+}
+
+/// 解析 `servergrouplist` / `notifyservergrouplist` 单行；`sgid` 缺失或为 0 时返回 `None`。
+pub fn parse_server_group(params: &HashMap<String, String>) -> Option<ServerGroup> {
+    let id = parse_u64(params.get("sgid")?);
+    if id == 0 {
+        return None;
+    }
+    Some(ServerGroup {
+        id,
+        name: params.get("name").cloned().unwrap_or_default(),
+        group_type: params
+            .get("type")
+            .map(|v| parse_i32_num(v))
+            .unwrap_or_default(),
+        icon_id: params
+            .get("iconid")
+            .and_then(|v| parse_nonzero_icon_id(v)),
+        save_db: params
+            .get("savedb")
+            .map(|v| parse_flag(v))
+            .unwrap_or(false),
+        sort_id: params
+            .get("sortid")
+            .map(|v| parse_i32_num(v))
+            .unwrap_or_default(),
+        name_mode: params
+            .get("namemode")
+            .map(|v| parse_i32_num(v))
+            .unwrap_or_default(),
+        modify_power: params
+            .get("n_modifyp")
+            .map(|v| parse_i32_num(v))
+            .unwrap_or_default(),
+        member_add_power: params
+            .get("n_member_addp")
+            .map(|v| parse_i32_num(v))
+            .unwrap_or_default(),
+        member_remove_power: params
+            .get("n_member_removep")
+            .map(|v| parse_i32_num(v))
+            .unwrap_or_default(),
+    })
+}
+
+/// 解析 `channelgrouplist` / `notifychannelgrouplist` 单行；`cgid` 缺失或为 0 时返回 `None`。
+pub fn parse_channel_group(params: &HashMap<String, String>) -> Option<ChannelGroup> {
+    let id = parse_u64(params.get("cgid")?);
+    if id == 0 {
+        return None;
+    }
+    Some(ChannelGroup {
+        id,
+        name: params.get("name").cloned().unwrap_or_default(),
+        group_type: params
+            .get("type")
+            .map(|v| parse_i32_num(v))
+            .unwrap_or_default(),
+        icon_id: params
+            .get("iconid")
+            .and_then(|v| parse_nonzero_icon_id(v)),
+        save_db: params
+            .get("savedb")
+            .map(|v| parse_flag(v))
+            .unwrap_or(false),
+        sort_id: params
+            .get("sortid")
+            .map(|v| parse_i32_num(v))
+            .unwrap_or_default(),
+        name_mode: params
+            .get("namemode")
+            .map(|v| parse_i32_num(v))
+            .unwrap_or_default(),
+        modify_power: params
+            .get("n_modifyp")
+            .map(|v| parse_i32_num(v))
+            .unwrap_or_default(),
+        member_add_power: params
+            .get("n_member_addp")
+            .map(|v| parse_i32_num(v))
+            .unwrap_or_default(),
+        member_remove_power: params
+            .get("n_member_removep")
+            .map(|v| parse_i32_num(v))
+            .unwrap_or_default(),
+    })
 }
 
 /// 将 4 类频道生命周期通知应用到处于 `Live` 状态的 `ViewStore`。
+#[cfg(test)]
 pub(crate) fn apply_channel_notification(
     name: &str,
     params: &HashMap<String, String>,
@@ -687,21 +1074,16 @@ pub(crate) fn apply_channel_notification(
                 | "notifychannelmoved"
                 | "notifychanneldeleted"
         ) {
-            view.inconsistent = true;
-            view.bump();
+            view.mark_channel_inconsistent();
         }
         return false;
     }
 
     match name {
         "notifychannelcreated" => {
-            let Some(channel) = parse_created_channel(params) else {
-                return false;
-            };
-            let after = params
-                .get("channel_order")
-                .map(|value| parse_u64(value));
-            view.create_channel(channel, after)
+            let changes = parse_channel_changes(params);
+            let channel = build_created_channel(id, &changes);
+            view.apply_channel_created(channel, changes.order)
         }
         "notifychanneledited" => {
             if params.get("reasonid").map(String::as_str) == Some("9")
@@ -709,70 +1091,8 @@ pub(crate) fn apply_channel_notification(
             {
                 return false;
             }
-            let after = params
-                .get("channel_order")
-                .map(|value| parse_u64(value));
-            view.edit_channel(id, after, |current| {
-                let mut changed = false;
-                if let Some(value) = params.get("channel_name") {
-                    if current.name.as_str() != value {
-                        current.name = value.clone();
-                        changed = true;
-                    }
-                }
-                if let Some(value) = params
-                    .get("channel_topic")
-                    .or_else(|| params.get("channel_description"))
-                {
-                    if current.description.as_str() != value {
-                        current.description = value.clone();
-                        changed = true;
-                    }
-                }
-                if let Some(value) = parse_bool_strict(params.get("channel_flag_password")) {
-                    if current.password_protected != Some(value) {
-                        current.password_protected = Some(value);
-                        changed = true;
-                    }
-                }
-                if let Some(value) = params
-                    .get("channel_maxclients")
-                    .and_then(|value| value.parse::<u16>().ok())
-                {
-                    if current.max_clients != Some(value) {
-                        current.max_clients = Some(value);
-                        changed = true;
-                    }
-                }
-                if let Some(value) =
-                    parse_bool_strict(params.get("channel_flag_maxclients_unlimited"))
-                {
-                    let limited = !value;
-                    if current.max_clients_limited != Some(limited) {
-                        current.max_clients_limited = Some(limited);
-                        changed = true;
-                    }
-                }
-                if let Some(value) = params
-                    .get("channel_icon_id")
-                    .and_then(|value| parse_icon_id(value))
-                {
-                    if current.icon_id != Some(value) {
-                        current.icon_id = Some(value);
-                        changed = true;
-                    }
-                }
-                if let Some(value) = params
-                    .get("channel_codec")
-                    .and_then(|value| value.parse::<i32>().ok())
-                {
-                    if current.codec != Some(value) {
-                        current.codec = Some(value);
-                        changed = true;
-                    }
-                }
-                changed
-            })
+            let changes = parse_channel_changes(params);
+            view.apply_channel_edited(id, &changes).is_some()
         }
         "notifychannelmoved" => {
             let parent_id = params
@@ -783,9 +1103,9 @@ pub(crate) fn apply_channel_notification(
                 .get("order")
                 .map(|value| parse_u64(value))
                 .unwrap_or(0);
-            view.move_channel(id, parent_id, after)
+            view.apply_channel_moved(id, parent_id, after)
         }
-        "notifychanneldeleted" => view.remove_channel(id),
+        "notifychanneldeleted" => view.apply_channel_deleted(id).is_some(),
         _ => false,
     }
 }
@@ -907,7 +1227,7 @@ pub fn parse_client_changes(params: &HashMap<String, String>) -> ClientChanges {
         };
     }
     if let Some(v) = params.get("client_icon_id") {
-        c.icon_id = match parse_client_icon_id(v) {
+        c.icon_id = match parse_nonzero_icon_id(v) {
             Some(id) => Patch::Set(id),
             None => Patch::Clear,
         };
@@ -1060,8 +1380,8 @@ pub(crate) fn parse_icon_id(value: &str) -> Option<u32> {
     Some(value as i64 as u32)
 }
 
-/// 客户端图标解析：0 与非法值视作无图标（`None`），对齐 JS `parseIconID`。
-fn parse_client_icon_id(value: &str) -> Option<u32> {
+/// 客户端、频道与群组图标解析：0 与非法值视作无图标（`None`），对齐 JS `parseIconID`。
+fn parse_nonzero_icon_id(value: &str) -> Option<u32> {
     parse_icon_id(value).filter(|&id| id != 0)
 }
 
@@ -1087,6 +1407,48 @@ fn parse_i32_num(value: &str) -> i32 {
     }
 }
 
+fn parse_i64_num(value: &str) -> i64 {
+    if value.is_empty() {
+        return 0;
+    }
+    if let Ok(v) = value.parse::<i64>() {
+        return v;
+    }
+    match value.parse::<f64>() {
+        Ok(v) if v.is_finite() => v as i64,
+        _ => 0,
+    }
+}
+
+fn parse_duration_secs_ms(value: &str) -> u64 {
+    let secs = parse_i64_num(value);
+    if secs <= 0 {
+        0
+    } else {
+        (secs as u64).saturating_mul(1000)
+    }
+}
+
+fn parse_empty_for_ms(value: &str) -> Option<u64> {
+    if value.is_empty() {
+        return Some(0);
+    }
+    let secs = if let Ok(v) = value.parse::<i64>() {
+        v
+    } else if let Ok(v) = value.parse::<f64>()
+        && v.is_finite()
+    {
+        v as i64
+    } else {
+        return Some(0);
+    };
+    if secs < 0 {
+        None
+    } else {
+        Some((secs as u64).saturating_mul(1000))
+    }
+}
+
 fn parse_flag(value: &str) -> bool {
     if value.is_empty() {
         return false;
@@ -1094,14 +1456,6 @@ fn parse_flag(value: &str) -> bool {
     match value.parse::<f64>() {
         Ok(v) if !v.is_nan() => v != 0.0,
         _ => false,
-    }
-}
-
-fn parse_bool_strict(value: Option<&String>) -> Option<bool> {
-    match value.map(String::as_str) {
-        Some("0") => Some(false),
-        Some("1") => Some(true),
-        _ => None,
     }
 }
 

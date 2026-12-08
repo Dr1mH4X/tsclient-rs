@@ -71,6 +71,10 @@ pub struct ViewChangedEvent {
 
 /// 三态差量补丁：区分未变更、显式清空（如 `icon_id=0` / `avatar=""`）与设置新值。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum Patch<T> {
     #[default]
     Unchanged,
@@ -415,20 +419,205 @@ pub struct ClientUidInfo {
     pub mytsid: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `list_channels` 可选参数，默认开启全部 7 项扩展标志（对齐 JS `listChannels`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ChannelListOptions {
+    pub topic: bool,
+    pub flags: bool,
+    pub voice: bool,
+    pub limits: bool,
+    pub icon: bool,
+    pub seconds_empty: bool,
+    pub banners: bool,
+}
+
+impl Default for ChannelListOptions {
+    fn default() -> Self {
+        Self {
+            topic: true,
+            flags: true,
+            voice: true,
+            limits: true,
+            icon: true,
+            seconds_empty: true,
+            banners: true,
+        }
+    }
+}
+
+/// 频道完整记录，对齐 JS `Channel`。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct ChannelInfo {
-    pub name: String,
-    pub description: String,
     pub id: u64,
     pub parent_id: u64,
     pub order: u64,
-    /// Whether joining requires a password. The password itself is never exposed.
+    pub name: String,
+    /// 频道主题（`channel_topic`），与 `description` 独立。
+    pub topic: Option<String>,
+    /// 频道描述（`channel_description`），仅由 `channelinfo` / `channelgetdescription` 返回。
+    pub description: Option<String>,
+    /// Whether joining requires a password (`channel_flag_password`). The password itself is never exposed.
     pub password_protected: Option<bool>,
-    pub max_clients: Option<u16>,
-    pub max_clients_limited: Option<bool>,
+    pub is_default: Option<bool>,
+    pub is_permanent: Option<bool>,
+    pub is_semi_permanent: Option<bool>,
     pub codec: Option<i32>,
-    /// 服务器自定义图标的无符号 32 位 id；缺失与明确的 0 分别保留。
+    pub codec_quality: Option<i32>,
+    /// 频道最大人数（`channel_maxclients`，`-1` 表示无限制）。
+    pub max_clients: Option<i32>,
+    /// 频道及子频道总人数上限（`channel_maxfamilyclients`，`-1` 表示无限制）。
+    pub max_family_clients: Option<i32>,
+    pub is_max_clients_unlimited: Option<bool>,
+    pub is_max_family_clients_unlimited: Option<bool>,
+    pub is_max_family_clients_inherited: Option<bool>,
+    /// 频道当前人数（`total_clients`）；`ViewStore::finish()` 完成欢迎流后清空为 `None`。
+    pub total_clients: Option<i32>,
+    /// 频道及子频道当前总人数（`total_clients_family`）；`ViewStore::finish()` 完成后清空为 `None`。
+    pub total_family_clients: Option<i32>,
+    pub needed_subscribe_power: Option<i32>,
+    pub needed_talk_power: Option<i32>,
+    /// 无符号 32 位自定义图标 id；`0` 或缺失归一化为 `None`。
     pub icon_id: Option<u32>,
+    /// TS6 频道唯一标识（`channel_unique_identifier`）；TS3 下为 `None`。
+    pub uid: Option<String>,
+    pub codec_latency_factor: Option<i32>,
+    pub is_unencrypted: Option<bool>,
+    /// 临时频道无人后的删除延迟（毫秒，由线缆秒数 `channel_delete_delay` 换算）。
+    pub delete_delay_ms: Option<u64>,
+    pub name_phonetic: Option<String>,
+    pub is_forced_silence: Option<bool>,
+    pub banner_url: Option<String>,
+    pub banner_mode: Option<i32>,
+    /// 频道空闲时长（毫秒，由 `seconds_empty` 换算；有人时服务端返回 `-1`，解析为 `None`）。
+    pub empty_for_ms: Option<u64>,
+    /// 频道文件存储配额（`channel_storage_quota`，TS6 专用）。
+    pub storage_quota: Option<i64>,
+    /// 频道在服务端的文件目录（`channel_filepath`，仅 `channelinfo` 返回）。
+    pub file_path: Option<String>,
+}
+
+/// 频道属性差量变更，对齐 JS `ChannelChanges`（支持置空/置 0 清空的字段复用 `Patch<T>`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ChannelChanges {
+    pub parent_id: Option<u64>,
+    pub order: Option<u64>,
+    pub name: Option<String>,
+    pub topic: Patch<String>,
+    pub description: Patch<String>,
+    pub password_protected: Patch<bool>,
+    pub is_default: Patch<bool>,
+    pub is_permanent: Patch<bool>,
+    pub is_semi_permanent: Patch<bool>,
+    pub codec: Patch<i32>,
+    pub codec_quality: Patch<i32>,
+    pub max_clients: Patch<i32>,
+    pub max_family_clients: Patch<i32>,
+    pub is_max_clients_unlimited: Patch<bool>,
+    pub is_max_family_clients_unlimited: Patch<bool>,
+    pub is_max_family_clients_inherited: Patch<bool>,
+    pub total_clients: Patch<i32>,
+    pub total_family_clients: Patch<i32>,
+    pub needed_subscribe_power: Patch<i32>,
+    pub needed_talk_power: Patch<i32>,
+    pub icon_id: Patch<u32>,
+    pub uid: Patch<String>,
+    pub codec_latency_factor: Patch<i32>,
+    pub is_unencrypted: Patch<bool>,
+    pub delete_delay_ms: Patch<u64>,
+    pub name_phonetic: Patch<String>,
+    pub is_forced_silence: Patch<bool>,
+    pub banner_url: Patch<String>,
+    pub banner_mode: Patch<i32>,
+    pub empty_for_ms: Patch<u64>,
+    pub storage_quota: Patch<i64>,
+    pub file_path: Patch<String>,
+}
+
+impl ChannelChanges {
+    pub fn is_empty(&self) -> bool {
+        self.parent_id.is_none()
+            && self.order.is_none()
+            && self.name.is_none()
+            && self.topic.is_unchanged()
+            && self.description.is_unchanged()
+            && self.password_protected.is_unchanged()
+            && self.is_default.is_unchanged()
+            && self.is_permanent.is_unchanged()
+            && self.is_semi_permanent.is_unchanged()
+            && self.codec.is_unchanged()
+            && self.codec_quality.is_unchanged()
+            && self.max_clients.is_unchanged()
+            && self.max_family_clients.is_unchanged()
+            && self.is_max_clients_unlimited.is_unchanged()
+            && self.is_max_family_clients_unlimited.is_unchanged()
+            && self.is_max_family_clients_inherited.is_unchanged()
+            && self.total_clients.is_unchanged()
+            && self.total_family_clients.is_unchanged()
+            && self.needed_subscribe_power.is_unchanged()
+            && self.needed_talk_power.is_unchanged()
+            && self.icon_id.is_unchanged()
+            && self.uid.is_unchanged()
+            && self.codec_latency_factor.is_unchanged()
+            && self.is_unencrypted.is_unchanged()
+            && self.delete_delay_ms.is_unchanged()
+            && self.name_phonetic.is_unchanged()
+            && self.is_forced_silence.is_unchanged()
+            && self.banner_url.is_unchanged()
+            && self.banner_mode.is_unchanged()
+            && self.empty_for_ms.is_unchanged()
+            && self.storage_quota.is_unchanged()
+            && self.file_path.is_unchanged()
+    }
+}
+
+/// 服务器组定义，对齐 JS `ServerGroup`。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ServerGroup {
+    pub id: u64,
+    pub name: String,
+    pub group_type: i32,
+    pub icon_id: Option<u32>,
+    pub save_db: bool,
+    pub sort_id: i32,
+    pub name_mode: i32,
+    pub modify_power: i32,
+    pub member_add_power: i32,
+    pub member_remove_power: i32,
+}
+
+/// 频道组定义，对齐 JS `ChannelGroup`。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ChannelGroup {
+    pub id: u64,
+    pub name: String,
+    pub group_type: i32,
+    pub icon_id: Option<u32>,
+    pub save_db: bool,
+    pub sort_id: i32,
+    pub name_mode: i32,
+    pub modify_power: i32,
+    pub member_add_power: i32,
+    pub member_remove_power: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -465,6 +654,10 @@ pub struct ServerEditedEvent {
 
 /// A channel being created (`notifychannelcreated`) — mirrors JS `ChannelCreatedEvent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct ChannelCreatedEvent {
     /// The new channel.
     pub channel_id: u64,
@@ -477,8 +670,8 @@ pub struct ChannelCreatedEvent {
     /// there is one. `parent_id`/`order` are as the server sent them; the
     /// view may place it differently when it cannot follow them.
     pub channel: ChannelInfo,
-    /// The `channel_*` properties the server sent, by wire name.
-    pub changes: HashMap<String, String>,
+    /// The typed properties the notification carried; merge with `apply_channel_changes`.
+    pub changes: ChannelChanges,
     pub invoker_id: i32,
     pub invoker_name: String,
     pub invoker_uid: String,
@@ -488,17 +681,23 @@ pub struct ChannelCreatedEvent {
 /// `ChannelEditedEvent`. The server's answer to `channelgetdescription`
 /// (reason 9 without an invoker) is not an edit and is not delivered here.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct ChannelEditedEvent {
     /// The channel that changed.
     pub channel_id: u64,
     /// Why it changed (`reasonid`); 10 for an edit.
     pub reason_id: i32,
-    /// Only the `channel_*` properties the notification carried, by wire name.
+    /// Only the typed properties the notification carried.
     /// A description change is reported by `ChannelDescriptionChanged` instead.
-    pub changes: HashMap<String, String>,
+    pub changes: ChannelChanges,
     pub invoker_id: i32,
     pub invoker_name: String,
     pub invoker_uid: String,
+    /// 合并变更后的频道记录；视图未就绪或未知频道时为 `None`。
+    pub current: Option<ChannelInfo>,
 }
 
 /// A channel being moved under another channel or reordered
@@ -522,6 +721,10 @@ pub struct ChannelMovedEvent {
 /// `ChannelDeletedEvent`. An expired temporary channel names the server as
 /// invoker (id 0).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct ChannelDeletedEvent {
     /// The channel that was deleted.
     pub channel_id: u64,
@@ -606,6 +809,135 @@ pub struct VoiceData {
     pub received_at: std::time::Instant,
 }
 
+/// Targets for a direct voice whisper packet ([`Client::send_whisper`](crate::Client::send_whisper)).
+///
+/// Carries up to 32 client IDs and up to 255 channel IDs; at least one target is required.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct WhisperTargets {
+    pub clients: Vec<i32>,
+    pub channels: Vec<u64>,
+}
+
+impl WhisperTargets {
+    /// Target one or more clients by `clid`.
+    pub fn clients(clients: impl Into<Vec<i32>>) -> Self {
+        Self {
+            clients: clients.into(),
+            channels: Vec::new(),
+        }
+    }
+
+    /// Target one or more channels by `cid`.
+    pub fn channels(channels: impl Into<Vec<u64>>) -> Self {
+        Self {
+            clients: Vec::new(),
+            channels: channels.into(),
+        }
+    }
+}
+
+/// Which clients a group whisper reaches (`GroupWhisperType` in the packet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(u8)]
+pub enum GroupWhisperType {
+    ServerGroup = 0,
+    ChannelGroup = 1,
+    ChannelCommander = 2,
+    AllClients = 3,
+}
+
+/// Which channels a group whisper reaches (`GroupWhisperTarget` in the packet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[repr(u8)]
+pub enum GroupWhisperScope {
+    AllChannels = 0,
+    CurrentChannel = 1,
+    ParentChannel = 2,
+    AllParentChannels = 3,
+    ChannelFamily = 4,
+    CompleteChannelFamily = 5,
+    Subchannels = 6,
+}
+
+/// Target for a group voice whisper packet ([`Client::send_group_whisper`](crate::Client::send_group_whisper)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct GroupWhisperTarget {
+    pub target_type: GroupWhisperType,
+    pub scope: GroupWhisperScope,
+    /// Group ID (`sgid` / `cgid`) for `ServerGroup` / `ChannelGroup`; `None` (encoded as `0`) for `ChannelCommander` / `AllClients`.
+    pub target_id: Option<u64>,
+}
+
+impl GroupWhisperTarget {
+    pub const fn server_group(scope: GroupWhisperScope, group_id: u64) -> Self {
+        Self {
+            target_type: GroupWhisperType::ServerGroup,
+            scope,
+            target_id: Some(group_id),
+        }
+    }
+
+    pub const fn channel_group(scope: GroupWhisperScope, group_id: u64) -> Self {
+        Self {
+            target_type: GroupWhisperType::ChannelGroup,
+            scope,
+            target_id: Some(group_id),
+        }
+    }
+
+    pub const fn channel_commander(scope: GroupWhisperScope) -> Self {
+        Self {
+            target_type: GroupWhisperType::ChannelCommander,
+            scope,
+            target_id: None,
+        }
+    }
+
+    pub const fn all_clients(scope: GroupWhisperScope) -> Self {
+        Self {
+            target_type: GroupWhisperType::AllClients,
+            scope,
+            target_id: None,
+        }
+    }
+}
+
+/// Payload of [`Event::Connected`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ConnectedEvent {
+    /// `true` when established by the built-in reconnect loop, `false` for manual `connect()`.
+    pub reconnected: bool,
+}
+
+/// Payload of [`Event::Disconnected`].
+#[derive(Debug, Clone)]
+pub struct DisconnectedEvent {
+    /// `None` after an explicit `disconnect()`, or the failure/removal cause otherwise.
+    pub error: Option<Error>,
+    /// Whether the built-in reconnect loop will attempt to reconnect after this disconnect.
+    pub will_reconnect: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginCommandEvent {
     pub name: String,
@@ -613,6 +945,28 @@ pub struct PluginCommandEvent {
     pub invoker_id: i32,
     pub invoker_name: String,
     pub invoker_uid: String,
+}
+
+/// 对端正在向本端输入私聊消息（`notifyclientchatcomposing`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ClientChatComposingEvent {
+    pub client_id: i32,
+    pub uid: String,
+}
+
+/// 对端关闭了与本端的私聊窗口（`notifyclientchatclosed`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ClientChatClosedEvent {
+    pub client_id: i32,
+    pub uid: String,
 }
 
 // ---- Event enum (replaces TS EventMap mapped type) --------------------------
@@ -631,19 +985,21 @@ pub enum Event {
     ViewChanged(ViewChangedEvent),
     ServerInfoUpdated(ServerInfo),
     ServerEdited(ServerEditedEvent),
-    ChannelCreated(ChannelCreatedEvent),
-    ChannelEdited(ChannelEditedEvent),
+    ChannelCreated(Box<ChannelCreatedEvent>),
+    ChannelEdited(Box<ChannelEditedEvent>),
     ChannelMoved(ChannelMovedEvent),
-    ChannelDeleted(ChannelDeletedEvent),
+    ChannelDeleted(Box<ChannelDeletedEvent>),
     ChannelDescriptionChanged(ChannelDescriptionChangedEvent),
     ChannelPasswordChanged(ChannelPasswordChangedEvent),
     ChannelSubscribed(ChannelSubscribedEvent),
     ChannelUnsubscribed(ChannelUnsubscribedEvent),
+    ClientChatComposing(ClientChatComposingEvent),
+    ClientChatClosed(ClientChatClosedEvent),
     Poked(PokeEvent),
     OwnPermissionsChanged,
     VoiceData(VoiceData),
-    Connected,
-    Disconnected(Option<Error>),
+    Connected(ConnectedEvent),
+    Disconnected(DisconnectedEvent),
     Kicked(KickedEvent),
     PluginCommand(PluginCommandEvent),
     RawNotification {
@@ -773,16 +1129,80 @@ pub trait AddrResolver: Send + Sync {
     ) -> Result<Vec<ResolvedAddr>, Error>;
 }
 
+/// Custom reconnect retry predicate: `(error, attempt_1_based) -> should_retry`.
+pub type ShouldRetryFn = Arc<dyn Fn(&Error, u32) -> bool + Send + Sync>;
+
+/// Backoff and retry configuration for automatic reconnection after an established session drops.
+///
+/// Mirrors `teamspeak-js`'s `ReconnectOptions` + `BackoffPolicy`:
+/// default is 1s initial delay, 2.0x factor, 60s max delay, 0.2 jitter, unlimited attempts (`0`).
+#[derive(Clone)]
+pub struct ReconnectOptions {
+    /// Delay before the first retry attempt in milliseconds (must be > 0). Default: `1_000`.
+    pub initial_delay_ms: u64,
+    /// Ceiling for backoff delay in milliseconds (must be >= `initial_delay_ms`). Default: `60_000`.
+    pub max_delay_ms: u64,
+    /// Exponential backoff multiplier applied after each failed attempt (must be finite and >= 1.0). Default: `2.0`.
+    pub factor: f64,
+    /// Fraction of the computed delay to randomize (`<= 1.0`; `<= 0.0` disables jitter). Default: `0.2`.
+    pub jitter: f64,
+    /// Maximum consecutive reconnect attempts (`0` means never give up). Default: `0`.
+    pub max_attempts: u32,
+    /// Optional custom retry predicate `(error, attempt_1_based) -> bool`; defaults to [`crate::default_should_retry`].
+    pub should_retry: Option<ShouldRetryFn>,
+}
+
+impl Default for ReconnectOptions {
+    fn default() -> Self {
+        Self {
+            initial_delay_ms: crate::reconnect::DEFAULT_RECONNECT_INITIAL_DELAY_MS,
+            max_delay_ms: crate::reconnect::DEFAULT_RECONNECT_MAX_DELAY_MS,
+            factor: crate::reconnect::DEFAULT_RECONNECT_FACTOR,
+            jitter: crate::reconnect::DEFAULT_RECONNECT_JITTER,
+            max_attempts: crate::reconnect::DEFAULT_RECONNECT_MAX_ATTEMPTS,
+            should_retry: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ReconnectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReconnectOptions")
+            .field("initial_delay_ms", &self.initial_delay_ms)
+            .field("max_delay_ms", &self.max_delay_ms)
+            .field("factor", &self.factor)
+            .field("jitter", &self.jitter)
+            .field("max_attempts", &self.max_attempts)
+            .field(
+                "should_retry",
+                &self.should_retry.as_ref().map(|_| "<fn>"),
+            )
+            .finish()
+    }
+}
+
 // ---- ClientOptions ----------------------------------------------------------
 
 pub struct ClientOptions {
     pub logger: Arc<dyn Logger>,
     pub resolver: Option<Box<dyn AddrResolver>>,
+    /// 可选内置自动重连配置；默认 `None`（关闭，保持单次连接行为）。
+    pub reconnect: Option<ReconnectOptions>,
     pub command_middleware: Vec<Box<dyn CommandMiddleware>>,
     pub event_middleware: Vec<Box<dyn EventMiddleware>>,
     pub server_password: Option<String>,
     pub default_channel: Option<String>,
     pub default_channel_password: Option<String>,
+    /// 建连一次性特权密钥（`client_default_token`）；首次发送 `clientinit` 后即清空，重连不再发送。
+    pub privilege_key: Option<String>,
+    /// 建连附加元数据（`client_meta_data`）；每次重连继续携带。
+    pub meta_data: Option<String>,
+    /// 覆盖 `clientinit` 上报的 `client_version`；为 `None` 或空串时使用内置默认值。
+    pub version: Option<String>,
+    /// 覆盖 `clientinit` 上报的 `client_platform`；为 `None` 或空串时使用内置默认值。
+    pub platform: Option<String>,
+    /// 覆盖 `clientinit` 上报的 `client_version_sign`；为 `None` 或空串时使用内置默认值。
+    pub version_sign: Option<String>,
 }
 
 impl Default for ClientOptions {
@@ -790,11 +1210,17 @@ impl Default for ClientOptions {
         Self {
             logger: Arc::new(NoopLogger),
             resolver: None,
+            reconnect: None,
             command_middleware: Vec::new(),
             event_middleware: Vec::new(),
             server_password: None,
             default_channel: None,
             default_channel_password: None,
+            privilege_key: None,
+            meta_data: None,
+            version: None,
+            platform: None,
+            version_sign: None,
         }
     }
 }

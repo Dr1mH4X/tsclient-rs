@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let mut failures = 0;
         std::fs::create_dir_all(&output)?;
         for channel in channels {
-            let Some(id) = channel.icon_id.filter(|id| *id != 0) else {
+            let Some(id) = channel.icon_id else {
                 continue;
             };
             if !seen.insert(id) {

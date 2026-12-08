@@ -2,9 +2,9 @@
 
 mod commands;
 mod events;
-#[cfg(any(feature = "open-protocol", feature = "stream"))]
 mod handle;
 mod inbound;
+mod reconnect;
 #[cfg(test)]
 mod tests;
 
@@ -30,30 +30,15 @@ pub use crate::types::ClientStatus;
 use crate::types::*;
 use crate::view::ViewStore;
 
+use crate::handshake::ClientInitOptions;
+
 use self::events::{EventHandlers, LifecycleDispatcher, OrderedEventDispatcher};
+use self::handle::ClientHandle as InnerClientHandle;
 #[cfg(feature = "stream")]
 pub(crate) use self::handle::ClientHandle;
 #[cfg(any(feature = "open-protocol", feature = "stream"))]
 pub(crate) use self::handle::ClientWeak;
-
-// ---- Internal helpers -----------------------------------------------------------
-
-#[derive(Clone)]
-pub(crate) struct ClientInitOptions {
-    pub(crate) server_password: String,
-    pub(crate) default_channel: String,
-    pub(crate) default_channel_password: String,
-}
-
-impl From<&ClientOptions> for ClientInitOptions {
-    fn from(opts: &ClientOptions) -> Self {
-        Self {
-            server_password: opts.server_password.clone().unwrap_or_default(),
-            default_channel: opts.default_channel.clone().unwrap_or_default(),
-            default_channel_password: opts.default_channel_password.clone().unwrap_or_default(),
-        }
-    }
-}
+use self::reconnect::{ConnectContext, WeakConnectContext};
 
 // ---- ClientInner (all private mutable state) ------------------------------------
 
@@ -72,6 +57,22 @@ pub(crate) struct ClientInner {
     pub(crate) connection_epoch: u64,
     pub(crate) session_count: u64,
     pub(crate) capabilities: ServerCapabilities,
+    pub(crate) reconnect_options: Option<ReconnectOptions>,
+    /// Set by explicit `disconnect()` or `Drop` to prevent any reconnect loop from continuing.
+    pub(crate) stopped: bool,
+    /// True while a background reconnect loop is active.
+    pub(crate) reconnecting: bool,
+    /// True while the connection attempt in progress was initiated by the reconnect loop.
+    pub(crate) current_attempt_is_reconnect: bool,
+    /// 1-based attempt number currently executed by the reconnect loop (`0` outside a loop).
+    pub(crate) loop_attempt: u32,
+    /// Cached `(attempt, retry)` decision so `should_retry` is called once per failure.
+    pub(crate) cached_retry_answer: Option<(u32, bool)>,
+    /// Drop cause captured if a reconnect attempt connected and dropped before the loop resumed.
+    pub(crate) last_drop: Option<Error>,
+    pub(crate) reconnect_cancel_tx: Option<watch::Sender<bool>>,
+    pub(crate) reconnect_task: Option<tokio::task::JoinHandle<()>>,
+    connect_ctx: Option<WeakConnectContext>,
     pub(crate) cmd_track: CommandTracker,
     own_permissions: HashMap<u32, i32>,
     pub(crate) ft_track: FileTransferTracker,
@@ -109,6 +110,7 @@ impl ClientInner {
         identity: Identity,
         addr: String,
         client_init_options: ClientInitOptions,
+        reconnect_options: Option<ReconnectOptions>,
         cmd_middlewares: Vec<Box<dyn CommandMiddleware>>,
         event_middlewares: Vec<Box<dyn EventMiddleware>>,
         close_tx: mpsc::UnboundedSender<Option<Error>>,
@@ -132,6 +134,16 @@ impl ClientInner {
             connection_epoch: 0,
             session_count: 0,
             capabilities: unknown_server_capabilities(),
+            reconnect_options,
+            stopped: false,
+            reconnecting: false,
+            current_attempt_is_reconnect: false,
+            loop_attempt: 0,
+            cached_retry_answer: None,
+            last_drop: None,
+            reconnect_cancel_tx: None,
+            reconnect_task: None,
+            connect_ctx: None,
             cmd_track: CommandTracker::new(),
             own_permissions: HashMap::new(),
             ft_track: FileTransferTracker::new(),
@@ -159,15 +171,23 @@ impl ClientInner {
     }
 
     pub(crate) fn mark_connected(&mut self) {
+        if self.status == ClientStatus::Connected {
+            return;
+        }
+        let reconnected = self.current_attempt_is_reconnect;
+        self.current_attempt_is_reconnect = false;
         self.status = ClientStatus::Connected;
         self.session_count = self.session_count.wrapping_add(1);
+        if !self.client_init_options.privilege_key.is_empty() {
+            self.client_init_options.privilege_key.clear();
+        }
         for (_, waker) in self.connected_wakers.drain(..) {
             let _ = waker.send(Ok(()));
         }
-        self.emit_connected();
+        self.emit_connected(ConnectedEvent { reconnected });
     }
 
-    fn reset_session_metadata(&mut self) {
+    pub(super) fn reset_session_metadata(&mut self) {
         self.server_properties = None;
         if !self.own_permissions.is_empty() {
             self.own_permissions.clear();
@@ -210,7 +230,7 @@ impl ClientInner {
         }
     }
 
-    fn register_connected_waker(&mut self) -> (u64, oneshot::Receiver<Result<(), Error>>) {
+    pub(super) fn register_connected_waker(&mut self) -> (u64, oneshot::Receiver<Result<(), Error>>) {
         let id = self.next_waker_id;
         self.next_waker_id += 1;
         let (tx, rx) = oneshot::channel();
@@ -219,16 +239,16 @@ impl ClientInner {
     }
 }
 
-struct ConnectAttemptGuard {
-    inner: Arc<Mutex<ClientInner>>,
-    final_event_handler: Arc<Mutex<EventHandler>>,
-    sender: PacketSender,
-    waker_id: u64,
-    armed: bool,
+pub(super) struct ConnectAttemptGuard {
+    pub(super) inner: Arc<Mutex<ClientInner>>,
+    pub(super) final_event_handler: Arc<Mutex<EventHandler>>,
+    pub(super) sender: PacketSender,
+    pub(super) waker_id: u64,
+    pub(super) armed: bool,
 }
 
 impl ConnectAttemptGuard {
-    fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -285,31 +305,37 @@ impl Drop for ViewWaiterGuard {
 // ---- Client --------------------------------------------------------------------
 
 pub struct Client {
-    pub handler: Mutex<PacketHandler>,
+    pub handler: Arc<Mutex<PacketHandler>>,
     pub logger: Arc<dyn Logger>,
     pub nickname: String,
-    resolver: Box<dyn AddrResolver>,
+    resolver: Arc<dyn AddrResolver>,
     throttle: Arc<tokio::sync::Mutex<CommandThrottle>>,
     final_cmd_handler: Arc<Mutex<CommandHandler>>,
     final_event_handler: Arc<Mutex<EventHandler>>,
     view: Arc<RwLock<ViewStore>>,
     inner: Arc<Mutex<ClientInner>>,
-    _bg_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    handle: InnerClientHandle,
+    _bg_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl Client {
     pub fn new(identity: Identity, addr: String, nickname: String, options: ClientOptions) -> Self {
         let client_init_options = ClientInitOptions::from(&options);
+        let reconnect_options = options.reconnect;
         let logger: Arc<dyn Logger> = options.logger;
-        let resolver: Box<dyn AddrResolver> = options
-            .resolver
-            .unwrap_or_else(|| Box::new(Resolver::new()));
+        let resolver: Arc<dyn AddrResolver> = match options.resolver {
+            Some(r) => Arc::from(r),
+            None => Arc::new(Resolver::new()),
+        };
         let cmd_middlewares = options.command_middleware;
         let event_middlewares = options.event_middleware;
 
         let crypt = Crypt::new(identity.clone());
-        let handler = PacketHandler::new(crypt.clone(), Arc::clone(&logger));
-        let packet_sender = handler.create_packet_sender();
+        let handler = Arc::new(Mutex::new(PacketHandler::new(
+            crypt.clone(),
+            Arc::clone(&logger),
+        )));
+        let packet_sender = handler.lock().unwrap().create_packet_sender();
 
         let final_cmd_handler = Arc::new(Mutex::new(Self::build_cmd_handler_simple(
             &cmd_middlewares,
@@ -317,6 +343,7 @@ impl Client {
         )));
         let throttle = Arc::new(tokio::sync::Mutex::new(CommandThrottle::new()));
         let view = Arc::new(RwLock::new(ViewStore::default()));
+        let bg_task = Arc::new(Mutex::new(None));
 
         let (close_tx, _close_rx_dummy) = mpsc::unbounded_channel();
         let inner = Arc::new_cyclic(|weak| {
@@ -327,6 +354,7 @@ impl Client {
                 identity,
                 addr,
                 client_init_options,
+                reconnect_options,
                 cmd_middlewares,
                 event_middlewares,
                 close_tx,
@@ -342,8 +370,28 @@ impl Client {
             Arc::downgrade(&inner),
         )));
 
+        let handle = InnerClientHandle::new(
+            Arc::clone(&inner),
+            Arc::clone(&handler),
+            Arc::clone(&view),
+            Arc::clone(&throttle),
+            Arc::clone(&final_cmd_handler),
+            Arc::clone(&logger),
+        );
+
+        let ctx = ConnectContext {
+            inner: Arc::clone(&inner),
+            handler: Arc::clone(&handler),
+            logger: Arc::clone(&logger),
+            resolver: Arc::clone(&resolver),
+            final_cmd_handler: Arc::clone(&final_cmd_handler),
+            final_event_handler: Arc::clone(&final_event_handler),
+            bg_task: Arc::clone(&bg_task),
+        };
+        inner.lock().unwrap().connect_ctx = Some(WeakConnectContext::from_context(&ctx));
+
         Self {
-            handler: Mutex::new(handler),
+            handler,
             logger,
             nickname,
             resolver,
@@ -352,18 +400,19 @@ impl Client {
             final_event_handler,
             view,
             inner,
-            _bg_task: Mutex::new(None),
+            handle,
+            _bg_task: bg_task,
         }
     }
 
     // ---- Status & view --------------------------------------------------------
 
     pub fn status(&self) -> ClientStatus {
-        self.inner.lock().unwrap().status
+        self.handle.status()
     }
 
     pub fn client_id(&self) -> i32 {
-        self.inner.lock().unwrap().clid
+        self.handle.client_id()
     }
 
     /// Monotonic count of completed connection sessions (starts at 0 before first connect).
@@ -391,17 +440,12 @@ impl Client {
     }
 
     pub fn channel_id(&self) -> u64 {
-        self.view
-            .read()
-            .unwrap()
-            .self_client()
-            .map(|info| info.channel_id)
-            .unwrap_or(0)
+        self.handle.channel_id()
     }
 
     /// 视图当前生命周期状态（Empty / Loading / Live / Stale）。
     pub fn view_status(&self) -> ViewStatus {
-        self.view.read().unwrap().status()
+        self.handle.view_status()
     }
 
     /// 视图单调递增版本号（跨重连不回退）。
@@ -431,12 +475,12 @@ impl Client {
 
     /// 返回视图名册中所有已知在线客户端（按 `id` 升序）。
     pub fn clients(&self) -> Vec<ClientInfo> {
-        self.view.read().unwrap().clients()
+        self.handle.clients()
     }
 
     /// 按 `clid` 读取名册中的客户端记录。
     pub fn client(&self, id: i32) -> Option<ClientInfo> {
-        self.view.read().unwrap().client(id)
+        self.handle.client(id)
     }
 
     /// 返回指定频道内所有已知在线客户端（按 `id` 升序）。
@@ -449,9 +493,34 @@ impl Client {
         self.view.read().unwrap().self_client()
     }
 
+    /// 返回服务端推送的服务器组定义列表（保持服务端行顺序）。
+    pub fn server_groups(&self) -> Vec<ServerGroup> {
+        self.handle.server_groups()
+    }
+
+    /// 按 `sgid` 读取单个服务器组定义。
+    pub fn server_group(&self, id: u64) -> Option<ServerGroup> {
+        self.handle.server_group(id)
+    }
+
+    /// 返回服务端推送的频道组定义列表（保持服务端行顺序）。
+    pub fn channel_groups(&self) -> Vec<ChannelGroup> {
+        self.handle.channel_groups()
+    }
+
+    /// 按 `cgid` 读取单个频道组定义。
+    pub fn channel_group(&self, id: u64) -> Option<ChannelGroup> {
+        self.handle.channel_group(id)
+    }
+
+    /// 当前连接的服务器组与频道组列表是否均已到达（重连清空，断线 `Stale` 保持）。
+    pub fn groups_loaded(&self) -> bool {
+        self.handle.groups_loaded()
+    }
+
     /// 读取当前本地缓存的虚拟服务器信息快照；未连接或尚未收到 `initserver` 时返回 `None`。
     pub fn server_info(&self) -> Option<ServerInfo> {
-        self.inner.lock().unwrap().server_info()
+        self.handle.server_info()
     }
 
     /// 服务器最近推送的本端有效权限；未报告或已撤销时为 None。
@@ -483,97 +552,51 @@ impl Client {
     // ---- Connection -----------------------------------------------------------
 
     pub async fn connect(&mut self) -> Result<(), Error> {
-        loop {
-            let rx = self.inner.lock().unwrap().pending_disconnect_done.clone();
-            let Some(mut rx) = rx else { break };
-            if *rx.borrow() {
-                break;
-            }
-            if rx.changed().await.is_err() {
-                break;
-            }
-        }
-
-        let addr = {
-            let inner = self.inner.lock().unwrap();
-            if inner.status != ClientStatus::Disconnected {
-                return Err(Error::AlreadyConnected);
-            }
-            inner.addr.clone()
-        };
-
-        crate::helpers::parse_connect_address(&addr)?;
-
-        self.reset_for_connect();
-
-        let (waker_id, connect_rx) = {
-            let mut inner = self.inner.lock().unwrap();
-            inner.status = ClientStatus::Connecting;
-            inner.register_connected_waker()
-        };
-        let guard_sender = self.handler.lock().unwrap().create_packet_sender();
-        let mut attempt_guard = ConnectAttemptGuard {
-            inner: Arc::clone(&self.inner),
-            final_event_handler: Arc::clone(&self.final_event_handler),
-            sender: guard_sender,
-            waker_id,
-            armed: true,
-        };
-
-        let target_addr = resolve_addr_impl(&addr, &*self.resolver).await;
-        self.logger
-            .info(&format!("connecting to server: {target_addr}"), &[]);
-        let socket = match PacketHandler::bind_socket(&target_addr).await {
-            Ok(socket) => socket,
-            Err(err) => {
-                attempt_guard.disarm();
-                {
-                    let mut inner = self.inner.lock().unwrap();
-                    inner.defer_events = true;
-                    inner.fail_connection(err.clone(), None);
-                }
-                Self::flush_deferred_events(&self.inner, &self.final_event_handler);
-                return Err(err);
-            }
-        };
-        self.handler.lock().unwrap().start_with_socket(socket);
-
-        let handle = self.spawn_inbound_loop();
-        *self._bg_task.lock().unwrap() = Some(handle);
-
-        let handshake_result = connect_rx.await;
-        attempt_guard.disarm();
-        match handshake_result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                self.handler.lock().unwrap().close();
-                Err(err)
-            }
-            Err(_) => {
-                self.handler.lock().unwrap().close();
-                Err(Error::NotConnected)
-            }
-        }
+        self.connect_context().connect_once(false, None, None).await
     }
 
     pub async fn disconnect(&self) -> Result<(), Error> {
-        let was_connected = {
+        let (was_connected, was_active, reconnect_task, pending_done_rx) = {
             let mut inner = self.inner.lock().unwrap();
-            if inner.status == ClientStatus::Disconnected {
-                return Ok(());
+            inner.stopped = true;
+            if let Some(cancel_tx) = inner.reconnect_cancel_tx.take() {
+                let _ = cancel_tx.send(true);
             }
+            let reconnect_task = inner.reconnect_task.take();
+            let was_active = inner.status != ClientStatus::Disconnected;
             let was_connected = inner.status == ClientStatus::Connected;
-            inner.status = ClientStatus::Disconnected;
-            inner.connection_epoch = inner.connection_epoch.wrapping_add(1);
-            for (_, waker) in inner.connected_wakers.drain(..) {
-                let _ = waker.send(Err(Error::NotConnected));
+            if was_active {
+                inner.status = ClientStatus::Disconnected;
+                inner.current_attempt_is_reconnect = false;
+                inner.connection_epoch = inner.connection_epoch.wrapping_add(1);
+                for (_, waker) in inner.connected_wakers.drain(..) {
+                    let _ = waker.send(Err(Error::NotConnected));
+                }
+                inner.defer_events = true;
+                inner.view.write().unwrap().end(None);
+                inner.announce_view_changed();
+                inner.reset_session_metadata();
             }
-            inner.defer_events = true;
-            inner.view.write().unwrap().end(None);
-            inner.announce_view_changed();
-            inner.reset_session_metadata();
-            was_connected
+            let pending_done_rx = (!was_active)
+                .then(|| inner.pending_disconnect_done.clone())
+                .flatten();
+            (was_connected, was_active, reconnect_task, pending_done_rx)
         };
+
+        if !was_active {
+            if let Some(task) = reconnect_task {
+                let _ = task.await;
+            }
+            if let Some(mut rx) = pending_done_rx {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         Self::flush_deferred_events(&self.inner, &self.final_event_handler);
 
         self.logger.info("disconnecting from server", &[]);
@@ -585,6 +608,11 @@ impl Client {
         }
 
         self.handler.lock().unwrap().close();
+        {
+            // Drop the session's close_tx clone so the inbound loop's close_rx terminates cleanly.
+            let (dummy_close_tx, _) = mpsc::unbounded_channel();
+            self.inner.lock().unwrap().close_tx = dummy_close_tx;
+        }
         let handler_handle = self.handler.lock().unwrap().take_handle();
         if let Some(h) = handler_handle {
             let _ = h.await;
@@ -594,10 +622,17 @@ impl Client {
             let _ = handle.await;
         }
 
+        if let Some(task) = reconnect_task {
+            let _ = task.await;
+        }
+
         let done_rx = {
             let mut inner = self.inner.lock().unwrap();
             inner.cmd_track.reset(Error::NotConnected);
-            inner.emit_disconnected(None)
+            inner.emit_disconnected(DisconnectedEvent {
+                error: None,
+                will_reconnect: false,
+            })
         };
         if let Some(mut rx) = done_rx {
             while !*rx.borrow() {
@@ -681,54 +716,37 @@ impl Client {
 
     // ---- Private --------------------------------------------------------------
 
-    fn reset_for_connect(&mut self) {
-        self.handler.lock().unwrap().close();
-
-        let new_crypt = {
-            let inner = self.inner.lock().unwrap();
-            Crypt::new(inner.identity.clone())
-        };
-
-        // Replace the PacketHandler entirely, matching JS resetForConnect
-        *self.handler.lock().unwrap() =
-            PacketHandler::new(new_crypt.clone(), Arc::clone(&self.logger));
-
-        let (packet_tx, packet_rx) = mpsc::unbounded_channel();
-        let (close_tx, close_rx) = mpsc::unbounded_channel();
-
-        self.handler
-            .lock()
-            .unwrap()
-            .set_on_packet(Box::new(move |p: Packet| {
-                let _ = packet_tx.send(p);
-            }));
-        let close_tx_for_inner = close_tx.clone();
-        self.handler
-            .lock()
-            .unwrap()
-            .set_on_close(Box::new(move |err: Option<Error>| {
-                let _ = close_tx.send(err);
-            }));
-
-        let sender = self.handler.lock().unwrap().create_packet_sender();
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.connection_epoch = inner.connection_epoch.wrapping_add(1);
-            inner.pending_disconnect_done = None;
-            inner.crypt = new_crypt;
-            inner.capabilities = unknown_server_capabilities();
-            inner.cmd_track.reset(Error::NotConnected);
-            inner.ft_track.reset();
-            inner.view.write().unwrap().reset();
-            inner.reset_session_metadata();
-            inner.nickname = inner.requested_nickname.clone();
-            inner.clid = 0;
-            inner.packet_rx = packet_rx;
-            inner.close_rx = close_rx;
-            inner.close_tx = close_tx_for_inner;
+    fn connect_context(&self) -> ConnectContext {
+        ConnectContext {
+            inner: Arc::clone(&self.inner),
+            handler: Arc::clone(&self.handler),
+            logger: Arc::clone(&self.logger),
+            resolver: Arc::clone(&self.resolver),
+            final_cmd_handler: Arc::clone(&self.final_cmd_handler),
+            final_event_handler: Arc::clone(&self.final_event_handler),
+            bg_task: Arc::clone(&self._bg_task),
         }
-        *self.final_cmd_handler.lock().unwrap() =
-            Self::build_cmd_handler_simple(&self.inner.lock().unwrap().cmd_middlewares, &sender);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_for_connect(&mut self) {
+        self.connect_context().reset_for_connect();
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Ok(handler) = self.handler.lock() {
+            handler.close();
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.stopped = true;
+            if let Some(cancel_tx) = inner.reconnect_cancel_tx.take() {
+                let _ = cancel_tx.send(true);
+            }
+            let (dummy_close_tx, _) = mpsc::unbounded_channel();
+            inner.close_tx = dummy_close_tx;
+        }
     }
 }
 

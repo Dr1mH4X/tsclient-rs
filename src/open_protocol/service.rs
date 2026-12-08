@@ -147,7 +147,7 @@ impl OpenProtocolHandle {
     fn register_handlers(client: &Client, weak_client: &ClientWeak, handle: &Arc<Self>) {
         let weak_handle = Arc::downgrade(handle);
         let client_ref = weak_client.clone();
-        client.on_connected(Arc::new(move || {
+        client.on_connected(Arc::new(move |_| {
             let Some(handle) = weak_handle.upgrade() else {
                 return;
             };

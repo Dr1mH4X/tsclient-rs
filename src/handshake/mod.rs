@@ -9,9 +9,51 @@ use crate::client::ClientInner;
 use crate::command::build_command_ordered;
 use crate::crypto::primitives::{generate_temporary_key, sign};
 use crate::errors::HandshakeError;
-use crate::helpers::hash_password;
 use crate::server_info::parse_server_capabilities;
 use crate::transport::{PacketSender, PacketType};
+
+pub(crate) const DEFAULT_CLIENT_VERSION: &str = "3.?.? [Build: 5680278000]";
+pub(crate) const DEFAULT_CLIENT_PLATFORM: &str = "Windows";
+pub(crate) const DEFAULT_CLIENT_VERSION_SIGN: &str =
+    "DX5NIYLvfJEUjuIbCidnoeozxIDRRkpq3I9vVMBmE9L2qnekOoBzSenkzsg2lC9CMv8K5hkEzhr2TYUYSwUXCg==";
+
+#[derive(Clone)]
+pub(crate) struct ClientInitOptions {
+    pub(crate) server_password_hash: String,
+    pub(crate) default_channel: String,
+    pub(crate) default_channel_password_hash: String,
+    pub(crate) privilege_key: String,
+    pub(crate) meta_data: String,
+    pub(crate) version: String,
+    pub(crate) platform: String,
+    pub(crate) version_sign: String,
+}
+
+fn non_empty_or(opt: &Option<String>, fallback: &str) -> String {
+    opt.as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+impl From<&crate::types::ClientOptions> for ClientInitOptions {
+    fn from(opts: &crate::types::ClientOptions) -> Self {
+        Self {
+            server_password_hash: crate::helpers::hash_password(
+                opts.server_password.as_deref().unwrap_or(""),
+            ),
+            default_channel: opts.default_channel.clone().unwrap_or_default(),
+            default_channel_password_hash: crate::helpers::hash_password(
+                opts.default_channel_password.as_deref().unwrap_or(""),
+            ),
+            privilege_key: opts.privilege_key.clone().unwrap_or_default(),
+            meta_data: opts.meta_data.clone().unwrap_or_default(),
+            version: non_empty_or(&opts.version, DEFAULT_CLIENT_VERSION),
+            platform: non_empty_or(&opts.platform, DEFAULT_CLIENT_PLATFORM),
+            version_sign: non_empty_or(&opts.version_sign, DEFAULT_CLIENT_VERSION_SIGN),
+        }
+    }
+}
 
 pub mod crypt_handshake;
 pub mod crypt_init2;
@@ -88,6 +130,7 @@ pub fn handle_init_server(
     };
 
     inner.clid = clid;
+    inner.cmd_track.set_own_client_id(clid);
     sender.set_client_id(clid);
     inner.view.write().unwrap().set_self_id(clid);
     inner.capabilities = parse_server_capabilities(params);
@@ -122,41 +165,43 @@ fn build_client_ek_proof(inner: &ClientInner, public_key: &[u8], beta: &str) -> 
     base64_encode(&sig)
 }
 
-/// Build and send the `clientinit` command.
-pub fn send_client_init(inner: &ClientInner, sender: &PacketSender) {
+/// Build and send the `clientinit` command, consuming any one-time `privilege_key`.
+pub fn send_client_init(inner: &mut ClientInner, sender: &PacketSender) {
     let cmd = build_client_init_command(inner);
     sender.send_packet(PacketType::Command, cmd.into_bytes(), 0);
+    // Privilege key is one-time: clear immediately after sending first clientinit so reconnects never resend it.
+    if !inner.client_init_options.privilege_key.is_empty() {
+        inner.client_init_options.privilege_key.clear();
+    }
 }
 
-fn build_client_init_command(inner: &ClientInner) -> String {
+pub(crate) fn build_client_init_command(inner: &ClientInner) -> String {
     let pub_key_base64 = inner.crypt.identity.public_key_base64().to_string();
     let init_options = &inner.client_init_options;
-    let default_channel_password = hash_password(&init_options.default_channel_password);
-    let server_password = hash_password(&init_options.server_password);
     let hwid = base64_encode(&Sha1::digest(pub_key_base64.as_bytes()));
 
     build_command_ordered(
         "clientinit",
         &[
             ("client_nickname", &inner.requested_nickname),
-            ("client_version", "3.?.? [Build: 5680278000]"),
-            ("client_platform", "Windows"),
+            ("client_version", &init_options.version),
+            ("client_platform", &init_options.platform),
             ("client_input_hardware", "1"),
             ("client_output_hardware", "1"),
             ("client_default_channel", &init_options.default_channel),
-            ("client_default_channel_password", &default_channel_password),
-            ("client_server_password", &server_password),
-            ("client_meta_data", ""),
             (
-                "client_version_sign",
-                "DX5NIYLvfJEUjuIbCidnoeozxIDRRkpq3I9vVMBmE9L2qnekOoBzSenkzsg2lC9CMv8K5hkEzhr2TYUYSwUXCg==",
+                "client_default_channel_password",
+                &init_options.default_channel_password_hash,
             ),
+            ("client_server_password", &init_options.server_password_hash),
+            ("client_meta_data", &init_options.meta_data),
+            ("client_version_sign", &init_options.version_sign),
             (
                 "client_key_offset",
                 &inner.crypt.identity.offset.to_string(),
             ),
             ("client_nickname_phonetic", ""),
-            ("client_default_token", ""),
+            ("client_default_token", &init_options.privilege_key),
             ("hwid", &hwid),
         ],
     )

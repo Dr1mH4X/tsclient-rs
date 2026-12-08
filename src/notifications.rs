@@ -55,16 +55,16 @@ pub enum NotificationResult {
         params: HashMap<String, String>,
     },
     ChannelCreated {
-        event: ChannelCreatedEvent,
+        event: Box<ChannelCreatedEvent>,
     },
     ChannelEdited {
-        event: ChannelEditedEvent,
+        event: Box<ChannelEditedEvent>,
     },
     ChannelMoved {
         event: ChannelMovedEvent,
     },
     ChannelDeleted {
-        event: ChannelDeletedEvent,
+        event: Box<ChannelDeletedEvent>,
     },
     ChannelDescriptionChanged {
         event: ChannelDescriptionChangedEvent,
@@ -77,6 +77,12 @@ pub enum NotificationResult {
     },
     ChannelUnsubscribed {
         event: ChannelUnsubscribedEvent,
+    },
+    ClientChatComposing {
+        event: ClientChatComposingEvent,
+    },
+    ClientChatClosed {
+        event: ClientChatClosedEvent,
     },
     RawNotification {
         name: String,
@@ -108,20 +114,28 @@ pub(crate) fn handle_notification(
             params: params.clone(),
         },
         "notifyplugincmd" | "notifyplugincommand" => handle_plugin_command(params, view),
-        "notifychannelcreated" => handle_channel_created(cmd_name, params),
-        "notifychanneledited" => handle_channel_edited(cmd_name, params),
-        "notifychannelmoved" => handle_channel_moved(cmd_name, params),
+        "notifyclientchatcomposing" => handle_chat_composing(cmd_name, params),
+        "notifyclientchatclosed" => handle_chat_closed(cmd_name, params),
+        "notifychannelcreated" => handle_channel_created(cmd_name, params, view),
+        "notifychanneledited" => handle_channel_edited(cmd_name, params, view),
+        "notifychannelmoved" => handle_channel_moved(cmd_name, params, view),
         "notifychanneldeleted" => match channel_id_of(params, "cid") {
-            0 => raw_notification(cmd_name, params),
-            channel_id => NotificationResult::ChannelDeleted {
-                event: ChannelDeletedEvent {
-                    channel_id,
-                    previous: None,
-                    invoker_id: invoker_id_of(params),
-                    invoker_name: invoker_name_of(params),
-                    invoker_uid: invoker_uid_of(params),
-                },
-            },
+            0 => {
+                view.mark_channel_inconsistent();
+                raw_notification(cmd_name, params)
+            }
+            channel_id => {
+                let previous = view.apply_channel_deleted(channel_id);
+                NotificationResult::ChannelDeleted {
+                    event: Box::new(ChannelDeletedEvent {
+                        channel_id,
+                        previous,
+                        invoker_id: invoker_id_of(params),
+                        invoker_name: invoker_name_of(params),
+                        invoker_uid: invoker_uid_of(params),
+                    }),
+                }
+            }
         },
         "notifychanneldescriptionchanged" => match channel_id_of(params, "cid") {
             0 => raw_notification(cmd_name, params),
@@ -143,9 +157,12 @@ pub(crate) fn handle_notification(
         },
         "notifychannelunsubscribed" => match channel_id_of(params, "cid") {
             0 => raw_notification(cmd_name, params),
-            channel_id => NotificationResult::ChannelUnsubscribed {
-                event: ChannelUnsubscribedEvent { channel_id },
-            },
+            channel_id => {
+                view.drop_channel(channel_id);
+                NotificationResult::ChannelUnsubscribed {
+                    event: ChannelUnsubscribedEvent { channel_id },
+                }
+            }
         },
         "notifystartupload" => {
             let info = handle_start_upload(params);
@@ -194,49 +211,80 @@ fn invoker_uid_of(params: &HashMap<String, String>) -> String {
     params.get("invokeruid").cloned().unwrap_or_default()
 }
 
-fn channel_changes(params: &HashMap<String, String>) -> HashMap<String, String> {
-    params
-        .iter()
-        .filter(|(k, _)| k.starts_with("channel_"))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
-}
-
-fn handle_channel_created(cmd_name: &str, params: &HashMap<String, String>) -> NotificationResult {
+fn handle_channel_created(
+    cmd_name: &str,
+    params: &HashMap<String, String>,
+    view: &mut ViewStore,
+) -> NotificationResult {
     let channel_id = channel_id_of(params, "cid");
     if channel_id == 0 {
+        view.mark_channel_inconsistent();
         return raw_notification(cmd_name, params);
     }
-    let Some(channel) = crate::view::parse_created_channel(params) else {
-        return raw_notification(cmd_name, params);
-    };
+    let changes = crate::view::parse_channel_changes(params);
+    let channel = crate::view::build_created_channel(channel_id, &changes);
+    view.apply_channel_created(channel.clone(), changes.order);
     NotificationResult::ChannelCreated {
-        event: ChannelCreatedEvent {
+        event: Box::new(ChannelCreatedEvent {
             channel_id,
             parent_id: channel_id_of(params, "cpid"),
             channel,
-            changes: channel_changes(params),
+            changes,
             invoker_id: invoker_id_of(params),
             invoker_name: invoker_name_of(params),
             invoker_uid: invoker_uid_of(params),
-        },
+        }),
     }
 }
 
-fn handle_channel_edited(cmd_name: &str, params: &HashMap<String, String>) -> NotificationResult {
+fn handle_channel_edited(
+    cmd_name: &str,
+    params: &HashMap<String, String>,
+    view: &mut ViewStore,
+) -> NotificationResult {
     let channel_id = channel_id_of(params, "cid");
     if channel_id == 0 {
+        view.mark_channel_inconsistent();
         return raw_notification(cmd_name, params);
     }
     let reason_id = parse_i10(params.get("reasonid").map(|s| s.as_str()).unwrap_or(""));
     if reason_id == 9 && !params.contains_key("invokerid") {
         return raw_notification(cmd_name, params);
     }
+    let changes = crate::view::parse_channel_changes(params);
+    let current = view.apply_channel_edited(channel_id, &changes);
     NotificationResult::ChannelEdited {
-        event: ChannelEditedEvent {
+        event: Box::new(ChannelEditedEvent {
             channel_id,
             reason_id,
-            changes: channel_changes(params),
+            changes,
+            invoker_id: invoker_id_of(params),
+            invoker_name: invoker_name_of(params),
+            invoker_uid: invoker_uid_of(params),
+            current,
+        }),
+    }
+}
+
+fn handle_channel_moved(
+    cmd_name: &str,
+    params: &HashMap<String, String>,
+    view: &mut ViewStore,
+) -> NotificationResult {
+    let channel_id = channel_id_of(params, "cid");
+    if channel_id == 0 {
+        view.mark_channel_inconsistent();
+        return raw_notification(cmd_name, params);
+    }
+    let parent_id = channel_id_of(params, "cpid");
+    let order = channel_id_of(params, "order");
+    view.apply_channel_moved(channel_id, parent_id, order);
+    NotificationResult::ChannelMoved {
+        event: ChannelMovedEvent {
+            channel_id,
+            parent_id,
+            order,
+            reason_id: parse_i10(params.get("reasonid").map(|s| s.as_str()).unwrap_or("")),
             invoker_id: invoker_id_of(params),
             invoker_name: invoker_name_of(params),
             invoker_uid: invoker_uid_of(params),
@@ -244,20 +292,28 @@ fn handle_channel_edited(cmd_name: &str, params: &HashMap<String, String>) -> No
     }
 }
 
-fn handle_channel_moved(cmd_name: &str, params: &HashMap<String, String>) -> NotificationResult {
-    let channel_id = channel_id_of(params, "cid");
-    if channel_id == 0 {
+fn handle_chat_composing(cmd_name: &str, params: &HashMap<String, String>) -> NotificationResult {
+    let clid = client_id_of(params);
+    if clid == 0 {
         return raw_notification(cmd_name, params);
     }
-    NotificationResult::ChannelMoved {
-        event: ChannelMovedEvent {
-            channel_id,
-            parent_id: channel_id_of(params, "cpid"),
-            order: channel_id_of(params, "order"),
-            reason_id: parse_i10(params.get("reasonid").map(|s| s.as_str()).unwrap_or("")),
-            invoker_id: invoker_id_of(params),
-            invoker_name: invoker_name_of(params),
-            invoker_uid: invoker_uid_of(params),
+    NotificationResult::ClientChatComposing {
+        event: ClientChatComposingEvent {
+            client_id: clid,
+            uid: params.get("cluid").cloned().unwrap_or_default(),
+        },
+    }
+}
+
+fn handle_chat_closed(cmd_name: &str, params: &HashMap<String, String>) -> NotificationResult {
+    let clid = client_id_of(params);
+    if clid == 0 {
+        return raw_notification(cmd_name, params);
+    }
+    NotificationResult::ClientChatClosed {
+        event: ClientChatClosedEvent {
+            client_id: clid,
+            uid: params.get("cluid").cloned().unwrap_or_default(),
         },
     }
 }
@@ -985,5 +1041,180 @@ mod tests {
             handle_notification(&updated_cmd.name, &updated_cmd.params, 0, &mut view),
             NotificationResult::ServerUpdated { .. }
         ));
+    }
+
+    #[test]
+    fn channel_created_and_edited_parse_typed_changes_and_current() {
+        let mut view = ViewStore::default();
+        view.reset();
+        view.finish();
+
+        // 1. 临时频道创建：仅携带 name / order / cpid。
+        let created = handle_notification(
+            "notifychannelcreated",
+            &make_params(&[
+                ("cid", "247"),
+                ("cpid", "0"),
+                ("channel_name", "tmp-room"),
+                ("channel_order", "0"),
+                ("channel_unique_identifier", "96fd8883-d846-4c13-88a8-680c2d4cad19"),
+                ("invokerid", "413"),
+                ("invokername", "admin"),
+                ("invokeruid", "serveradmin"),
+            ]),
+            1,
+            &mut view,
+        );
+        match created {
+            NotificationResult::ChannelCreated { event } => {
+                assert_eq!(event.channel_id, 247);
+                assert_eq!(event.parent_id, 0);
+                assert_eq!(event.changes.name.as_deref(), Some("tmp-room"));
+                assert_eq!(event.changes.parent_id, Some(0));
+                assert_eq!(event.changes.order, Some(0));
+                assert_eq!(
+                    event.changes.uid,
+                    Patch::Set("96fd8883-d846-4c13-88a8-680c2d4cad19".to_string())
+                );
+                assert_eq!(event.changes.description, Patch::Unchanged);
+                assert_eq!(event.channel.codec, Some(4));
+                assert_eq!(event.channel.max_clients, Some(-1));
+                assert_eq!(event.channel.is_max_clients_unlimited, Some(true));
+                assert_eq!(event.channel.description, None);
+            }
+            other => panic!("expected ChannelCreated, got {other:?}"),
+        }
+
+        // 2. 频道编辑：返回强类型 changes 及合并后的 current。
+        let edited = handle_notification(
+            "notifychanneledited",
+            &make_params(&[
+                ("cid", "247"),
+                ("reasonid", "10"),
+                ("invokerid", "413"),
+                ("invokername", "admin"),
+                ("invokeruid", "serveradmin"),
+                ("channel_topic", "New Topic"),
+                ("channel_maxclients", "8"),
+                ("channel_flag_maxclients_unlimited", "0"),
+            ]),
+            1,
+            &mut view,
+        );
+        match edited {
+            NotificationResult::ChannelEdited { event } => {
+                assert_eq!(event.channel_id, 247);
+                assert_eq!(event.reason_id, 10);
+                assert_eq!(event.changes.topic, Patch::Set("New Topic".to_string()));
+                assert_eq!(event.changes.max_clients, Patch::Set(8));
+                assert_eq!(event.changes.is_max_clients_unlimited, Patch::Set(false));
+                let current = event.current.expect("live channel merged");
+                assert_eq!(current.name, "tmp-room");
+                assert_eq!(current.topic.as_deref(), Some("New Topic"));
+                assert_eq!(current.max_clients, Some(8));
+                assert_eq!(current.is_max_clients_unlimited, Some(false));
+                assert_eq!(current.description, None);
+            }
+            other => panic!("expected ChannelEdited, got {other:?}"),
+        }
+
+        // 3. reasonid=9 且无 invokerid 为 channelgetdescription 应答，保持 RawNotification。
+        assert!(matches!(
+            handle_notification(
+                "notifychanneledited",
+                &make_params(&[
+                    ("cid", "247"),
+                    ("reasonid", "9"),
+                    ("channel_description", "desc"),
+                ]),
+                1,
+                &mut view,
+            ),
+            NotificationResult::RawNotification { .. }
+        ));
+        // 携带 invokerid 时仍视为编辑。
+        assert!(matches!(
+            handle_notification(
+                "notifychanneledited",
+                &make_params(&[
+                    ("cid", "247"),
+                    ("reasonid", "9"),
+                    ("invokerid", "0"),
+                    ("channel_description", "desc"),
+                ]),
+                1,
+                &mut view,
+            ),
+            NotificationResult::ChannelEdited { .. }
+        ));
+        // cid=0 或缺失回落 RawNotification。
+        assert!(matches!(
+            handle_notification(
+                "notifychannelcreated",
+                &make_params(&[("cid", "0"), ("channel_name", "bad")]),
+                1,
+                &mut view,
+            ),
+            NotificationResult::RawNotification { .. }
+        ));
+    }
+
+    #[test]
+    fn chat_composing_and_chat_closed_parse_and_leave_roster_alone() {
+        let mut view = ViewStore::default();
+        handle_notification(
+            "notifycliententerview",
+            &make_params(&[("clid", "7"), ("ctid", "3"), ("client_nickname", "Alice")]),
+            1,
+            &mut view,
+        );
+        let before = view.client(7).unwrap();
+
+        match handle_notification(
+            "notifyclientchatcomposing",
+            &make_params(&[("clid", "414"), ("cluid", "3uqfDxx4tyjGikeopsVuxsmmiW8=")]),
+            1,
+            &mut view,
+        ) {
+            NotificationResult::ClientChatComposing { event } => {
+                assert_eq!(event.client_id, 414);
+                assert_eq!(event.uid, "3uqfDxx4tyjGikeopsVuxsmmiW8=");
+            }
+            other => panic!("expected ClientChatComposing, got {other:?}"),
+        }
+
+        match handle_notification(
+            "notifyclientchatclosed",
+            &make_params(&[("clid", "414"), ("cluid", "3uqfDxx4tyjGikeopsVuxsmmiW8=")]),
+            1,
+            &mut view,
+        ) {
+            NotificationResult::ClientChatClosed { event } => {
+                assert_eq!(event.client_id, 414);
+                assert_eq!(event.uid, "3uqfDxx4tyjGikeopsVuxsmmiW8=");
+            }
+            other => panic!("expected ClientChatClosed, got {other:?}"),
+        }
+
+        // clid 缺失或为 0 回落 RawNotification。
+        for name in ["notifyclientchatcomposing", "notifyclientchatclosed"] {
+            assert!(matches!(
+                handle_notification(name, &make_params(&[("cluid", "x")]), 1, &mut view),
+                NotificationResult::RawNotification { .. }
+            ));
+            assert!(matches!(
+                handle_notification(
+                    name,
+                    &make_params(&[("clid", "0"), ("cluid", "x")]),
+                    1,
+                    &mut view
+                ),
+                NotificationResult::RawNotification { .. }
+            ));
+        }
+
+        // 聊天状态通知不改动客户端名册。
+        assert_eq!(view.clients().len(), 1);
+        assert_eq!(view.client(7).unwrap(), before);
     }
 }

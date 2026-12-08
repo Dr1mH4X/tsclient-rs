@@ -8,6 +8,10 @@ use thiserror::Error;
 pub enum ErrorCode {
     CommandNotFound = 0x0100,
     ClientInvalidID = 0x0200,
+    ClientTooManyClonesConnected = 0x0209,
+    ClientIsFlooding = 0x020c,
+    ChannelInvalidPassword = 0x030d,
+    ServerInvalidPassword = 0x0404,
     DatabaseEmptyResult = 0x0501,
     FileInvalidName = 0x0800,
     FileInvalidPermissions = 0x0801,
@@ -24,6 +28,7 @@ pub enum ErrorCode {
     PermissionsClientInsufficient = 0x0a08,
     Permissions = 0x0a0c,
     ConnectFailedBanned = 0x0d01,
+    BanFlooding = 0x0d03,
     StreamNotFound = 0x1603,
     StreamNotParticipating = 0x1604,
     StreamAlreadyJoined = 0x1606,
@@ -41,6 +46,10 @@ impl ErrorCode {
         match code {
             0x0100 => Some(Self::CommandNotFound),
             0x0200 => Some(Self::ClientInvalidID),
+            0x0209 => Some(Self::ClientTooManyClonesConnected),
+            0x020c => Some(Self::ClientIsFlooding),
+            0x030d => Some(Self::ChannelInvalidPassword),
+            0x0404 => Some(Self::ServerInvalidPassword),
             0x0501 => Some(Self::DatabaseEmptyResult),
             0x0800 => Some(Self::FileInvalidName),
             0x0801 => Some(Self::FileInvalidPermissions),
@@ -57,6 +66,7 @@ impl ErrorCode {
             0x0a08 => Some(Self::PermissionsClientInsufficient),
             0x0a0c => Some(Self::Permissions),
             0x0d01 => Some(Self::ConnectFailedBanned),
+            0x0d03 => Some(Self::BanFlooding),
             0x1603 => Some(Self::StreamNotFound),
             0x1604 => Some(Self::StreamNotParticipating),
             0x1606 => Some(Self::StreamAlreadyJoined),
@@ -711,9 +721,27 @@ mod tests {
     #[test]
     fn client_and_removed_errors_match_wire_codes_and_display() {
         assert_eq!(ErrorCode::ClientInvalidID.code(), 512);
+        assert_eq!(ErrorCode::ClientTooManyClonesConnected.code(), 521);
+        assert_eq!(ErrorCode::ClientIsFlooding.code(), 524);
+        assert_eq!(ErrorCode::ChannelInvalidPassword.code(), 781);
+        assert_eq!(ErrorCode::ServerInvalidPassword.code(), 1028);
         assert_eq!(ErrorCode::DatabaseEmptyResult.code(), 1281);
         assert_eq!(ErrorCode::ConnectFailedBanned.code(), 3329);
+        assert_eq!(ErrorCode::BanFlooding.code(), 3331);
         assert_eq!(ErrorCode::from_id("512"), Some(ErrorCode::ClientInvalidID));
+        assert_eq!(
+            ErrorCode::from_id("521"),
+            Some(ErrorCode::ClientTooManyClonesConnected)
+        );
+        assert_eq!(ErrorCode::from_id("524"), Some(ErrorCode::ClientIsFlooding));
+        assert_eq!(
+            ErrorCode::from_id("781"),
+            Some(ErrorCode::ChannelInvalidPassword)
+        );
+        assert_eq!(
+            ErrorCode::from_id("1028"),
+            Some(ErrorCode::ServerInvalidPassword)
+        );
         assert_eq!(
             ErrorCode::from_id("1281"),
             Some(ErrorCode::DatabaseEmptyResult)
@@ -722,6 +750,7 @@ mod tests {
             ErrorCode::from_id("3329"),
             Some(ErrorCode::ConnectFailedBanned)
         );
+        assert_eq!(ErrorCode::from_id("3331"), Some(ErrorCode::BanFlooding));
 
         let kicked = RemovedError::new(5, "bye".into(), "Mod".into(), None);
         assert_eq!(

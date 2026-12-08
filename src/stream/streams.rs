@@ -1707,7 +1707,7 @@ impl Streams {
 
     fn register_client_hooks(client: &Client, inner: &Arc<StreamsInner>) {
         let weak = Arc::downgrade(inner);
-        client.on_connected(Arc::new(move || {
+        client.on_connected(Arc::new(move |_| {
             if let Some(streams) = weak.upgrade() {
                 streams.scan_view_clients(false);
             }

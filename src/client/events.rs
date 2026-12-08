@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-use crate::Error;
 use crate::events::build_event_chain;
-use crate::types::{Event, EventHandler, EventMiddleware, Logger, ViewChangedEvent};
+use crate::types::{
+    ConnectedEvent, DisconnectedEvent, Event, EventHandler, EventMiddleware, Logger,
+    ViewChangedEvent,
+};
 
 use super::{Client, ClientInner};
 
@@ -251,10 +253,13 @@ impl SerialRawNotificationHandler {
 }
 
 pub(super) enum LifecycleJob {
-    Connected(Vec<Arc<dyn Fn() + Send + Sync>>),
+    Connected {
+        handlers: Vec<EventHandler>,
+        event: ConnectedEvent,
+    },
     Disconnected {
         handlers: Vec<EventHandler>,
-        err: Option<Error>,
+        event: DisconnectedEvent,
         done: watch::Sender<bool>,
     },
 }
@@ -281,20 +286,20 @@ impl LifecycleDispatcher {
                     },
                 };
                 match job {
-                    LifecycleJob::Connected(handlers) => {
+                    LifecycleJob::Connected { handlers, event } => {
                         for h in handlers {
                             let _ = catch_unwind(AssertUnwindSafe(|| {
-                                h();
+                                h(Event::Connected(event));
                             }));
                         }
                     }
                     LifecycleJob::Disconnected {
                         handlers,
-                        err,
+                        event,
                         done,
                     } => {
                         for h in handlers {
-                            let e = err.clone();
+                            let e = event.clone();
                             let _ = catch_unwind(AssertUnwindSafe(|| {
                                 h(Event::Disconnected(e));
                             }));
@@ -338,10 +343,12 @@ pub(super) struct EventHandlers {
     pub(super) channel_password_changed: Vec<EventHandler>,
     pub(super) channel_subscribed: Vec<EventHandler>,
     pub(super) channel_unsubscribed: Vec<EventHandler>,
+    pub(super) client_chat_composing: Vec<EventHandler>,
+    pub(super) client_chat_closed: Vec<EventHandler>,
     pub(super) poked: Vec<EventHandler>,
     pub(super) own_permissions_changed: Vec<EventHandler>,
     pub(super) voice_data: Vec<SerialEventHandler>,
-    pub(super) connected: Vec<Arc<dyn Fn() + Send + Sync>>,
+    pub(super) connected: Vec<EventHandler>,
     pub(super) disconnected: Vec<EventHandler>,
     pub(super) kicked: Vec<EventHandler>,
     pub(super) plugin_command: Vec<SerialEventHandler>,
@@ -371,6 +378,8 @@ impl EventHandlers {
             channel_password_changed: Vec::new(),
             channel_subscribed: Vec::new(),
             channel_unsubscribed: Vec::new(),
+            client_chat_composing: Vec::new(),
+            client_chat_closed: Vec::new(),
             poked: Vec::new(),
             own_permissions_changed: Vec::new(),
             voice_data: Vec::new(),
@@ -401,17 +410,17 @@ impl ClientInner {
         self.lifecycle.as_mut()
     }
 
-    pub(super) fn emit_connected(&mut self) {
+    pub(super) fn emit_connected(&mut self, event: ConnectedEvent) {
         let handlers = self.event_handlers.connected.clone();
         if handlers.is_empty() {
             return;
         }
         if let Some(lifecycle) = self.ensure_lifecycle() {
-            lifecycle.dispatch(LifecycleJob::Connected(handlers));
+            lifecycle.dispatch(LifecycleJob::Connected { handlers, event });
         } else {
             for h in handlers {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
-                    h();
+                    h(Event::Connected(event));
                 }));
             }
         }
@@ -419,7 +428,7 @@ impl ClientInner {
 
     pub(super) fn emit_disconnected(
         &mut self,
-        err: Option<Error>,
+        event: DisconnectedEvent,
     ) -> Option<watch::Receiver<bool>> {
         let handlers = self.event_handlers.disconnected.clone();
         if handlers.is_empty() {
@@ -429,14 +438,14 @@ impl ClientInner {
         if let Some(lifecycle) = self.ensure_lifecycle() {
             lifecycle.dispatch(LifecycleJob::Disconnected {
                 handlers,
-                err,
+                event,
                 done: done_tx,
             });
             self.pending_disconnect_done = Some(done_rx.clone());
             Some(done_rx)
         } else {
             for h in handlers {
-                let e = err.clone();
+                let e = event.clone();
                 let _ = catch_unwind(AssertUnwindSafe(|| {
                     h(Event::Disconnected(e));
                 }));
@@ -584,6 +593,16 @@ impl ClientInner {
                 self.ordered_events
                     .enqueue(handlers, Event::ChannelUnsubscribed(evt))
             }
+            Event::ClientChatComposing(evt) => {
+                let handlers = self.event_handlers.client_chat_composing.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ClientChatComposing(evt))
+            }
+            Event::ClientChatClosed(evt) => {
+                let handlers = self.event_handlers.client_chat_closed.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ClientChatClosed(evt))
+            }
             Event::OwnPermissionsChanged => {
                 for handler in &self.event_handlers.own_permissions_changed {
                     let handler = Arc::clone(handler);
@@ -609,12 +628,12 @@ impl ClientInner {
                 }
                 None
             }
-            Event::Connected => {
-                self.emit_connected();
+            Event::Connected(event) => {
+                self.emit_connected(event);
                 None
             }
-            Event::Disconnected(err) => {
-                self.emit_disconnected(err);
+            Event::Disconnected(event) => {
+                self.emit_disconnected(event);
                 None
             }
             Event::Kicked(evt) => {
@@ -810,6 +829,16 @@ impl Client {
         self.push_ordered_handler(handler, |h| &mut h.channel_unsubscribed)
     }
 
+    /// 串行订阅 `notifyclientchatcomposing`（`Event::ClientChatComposing`）。
+    pub fn on_client_chat_composing(&self, handler: EventHandler) -> &Self {
+        self.push_ordered_handler(handler, |h| &mut h.client_chat_composing)
+    }
+
+    /// 串行订阅 `notifyclientchatclosed`（`Event::ClientChatClosed`）。
+    pub fn on_client_chat_closed(&self, handler: EventHandler) -> &Self {
+        self.push_ordered_handler(handler, |h| &mut h.client_chat_closed)
+    }
+
     fn push_ordered_handler(
         &self,
         handler: EventHandler,
@@ -840,7 +869,7 @@ impl Client {
         self
     }
 
-    pub fn on_connected(&self, handler: Arc<dyn Fn() + Send + Sync>) -> &Self {
+    pub fn on_connected(&self, handler: EventHandler) -> &Self {
         self.inner
             .lock()
             .unwrap()

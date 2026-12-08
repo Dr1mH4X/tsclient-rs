@@ -36,6 +36,7 @@ mod events;
 mod handshake;
 mod helpers;
 mod notifications;
+mod reconnect;
 mod server_info;
 mod throttle;
 mod transfer;
@@ -56,8 +57,9 @@ pub mod stream;
 
 pub use client::{Client, ClientStatus};
 pub use transport::{
-    MAX_DATAGRAM_SIZE, MAX_QUEUED_BYTES, MAX_REASSEMBLED_SIZE, MAX_VOICE_FRAME_SIZE, PacketLoss,
-    RoundTrip, TrafficClass, TrafficCounters, TrafficFigures, TrafficSnapshot,
+    MAX_DATAGRAM_SIZE, MAX_QUEUED_BYTES, MAX_REASSEMBLED_SIZE, MAX_VOICE_FRAME_SIZE,
+    MAX_WHISPER_CHANNELS, MAX_WHISPER_CLIENTS, PacketLoss, RoundTrip, TrafficClass,
+    TrafficCounters, TrafficFigures, TrafficSnapshot,
 };
 pub use types::ClientState;
 
@@ -67,20 +69,32 @@ pub use types::ClientState;
 pub use types::Event as EventMap;
 
 pub use types::{
-    AbortSignal, AddrResolver, ChannelCreatedEvent, ChannelDeletedEvent,
-    ChannelDescriptionChangedEvent, ChannelEditedEvent, ChannelInfo, ChannelMovedEvent,
-    ChannelPasswordChangedEvent, ChannelSubscribedEvent, ChannelUnsubscribedEvent, ClientChanges,
-    ClientChannelGroupChangedEvent, ClientEnterEvent, ClientFindOptions, ClientInfo,
-    ClientLeftViewEvent, ClientListOptions, ClientMatch, ClientMovedEvent, ClientOptions,
-    ClientServerGroupEvent, ClientUidInfo, ClientUpdatedEvent, CommandMiddleware,
-    ConsoleLogger as consoleLogger, EscapedString, Event, EventMiddleware, FileDownloadInfo,
-    FileTransferStatusInfo, FileUploadInfo, KickReason, KickedEvent, Logger,
+    AbortSignal, AddrResolver, ChannelChanges, ChannelCreatedEvent, ChannelDeletedEvent,
+    ChannelDescriptionChangedEvent, ChannelEditedEvent, ChannelGroup, ChannelInfo,
+    ChannelListOptions, ChannelMovedEvent, ChannelPasswordChangedEvent, ChannelSubscribedEvent,
+    ChannelUnsubscribedEvent, ClientChanges, ClientChannelGroupChangedEvent,
+    ClientChatClosedEvent, ClientChatComposingEvent, ClientEnterEvent, ClientFindOptions,
+    ClientInfo, ClientLeftViewEvent, ClientListOptions, ClientMatch, ClientMovedEvent,
+    ClientOptions, ClientServerGroupEvent, ClientUidInfo, ClientUpdatedEvent, CommandMiddleware,
+    ConnectedEvent, ConsoleLogger as consoleLogger, DisconnectedEvent, EscapedString, Event,
+    EventMiddleware, FileDownloadInfo, FileTransferStatusInfo, FileUploadInfo, GroupWhisperScope,
+    GroupWhisperTarget, GroupWhisperType, KickReason, KickedEvent, Logger,
     NoopLogger as noopLogger, Patch, PluginCommandEvent, PluginCommandTarget, PokeEvent,
-    ResolvedAddr, ServerEditedEvent, ServerInfo, TextMessage, ViewChangedEvent, ViewReadyEvent,
-    ViewStatus, VoiceData,
+    ReconnectOptions, ResolvedAddr, ServerEditedEvent, ServerGroup, ServerInfo, ShouldRetryFn,
+    TextMessage, ViewChangedEvent, ViewReadyEvent, ViewStatus, VoiceData, WhisperTargets,
 };
 
-pub use view::{apply_client_changes, apply_client_changes as applyClientChanges};
+pub use reconnect::{
+    DEFAULT_RECONNECT_FACTOR, DEFAULT_RECONNECT_INITIAL_DELAY_MS, DEFAULT_RECONNECT_JITTER,
+    DEFAULT_RECONNECT_MAX_ATTEMPTS, DEFAULT_RECONNECT_MAX_DELAY_MS, backoff_delay,
+    backoff_delay as backoffDelay, default_should_retry, default_should_retry as defaultShouldRetry,
+    validate_reconnect_options,
+};
+
+pub use view::{
+    apply_channel_changes, apply_channel_changes as applyChannelChanges, apply_client_changes,
+    apply_client_changes as applyClientChanges,
+};
 
 // ---- Errors ---------------------------------------------------------------------
 
@@ -115,7 +129,9 @@ pub use api::{
     get_client_uid_info_by_id as getClientUidInfoById, get_server_info,
     get_server_info as getServerInfo, get_server_variables,
     get_server_variables as getServerVariables, icon_file_name, icon_file_name as iconFileName,
-    list_channels as listChannels, list_clients, list_clients as listClients, poke,
+    list_channel_groups, list_channel_groups as listChannelGroups, list_channels,
+    list_channels as listChannels, list_clients, list_clients as listClients, list_server_groups,
+    list_server_groups as listServerGroups, poke,
     send_plugin_command, send_plugin_command as sendPluginCommand, send_raw_command,
     send_raw_command as sendRawCommand, send_text_message as sendTextMessage,
     subscribe_all_channels, subscribe_all_channels as subscribeAllChannels, subscribe_channel,
