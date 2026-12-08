@@ -48,7 +48,11 @@ pub fn crypto_init2(
             "the server's license is invalid: {e}"
         )))
     })?;
-    let key = licenses.derive_key();
+    let key = licenses.derive_key().map_err(|e| {
+        Error::Handshake(HandshakeError::new(format!(
+            "the server's license is invalid: {e}"
+        )))
+    })?;
 
     let shared_secret = get_shared_secret2(&key, private_key).map_err(|e| {
         Error::Handshake(HandshakeError::new(format!(

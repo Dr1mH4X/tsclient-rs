@@ -3480,6 +3480,22 @@ fn build_s2c_encrypted_datagram(
     out
 }
 
+/// Keep the fake server socket bound after the terminal handshake packet and
+/// drain whatever the client still sends.
+///
+/// Dropping the fake server socket right away closes the UDP port, so the
+/// client's ack for the last packet is answered by the kernel with ICMP
+/// port-unreachable. On Linux that surfaces as `ECONNREFUSED` (os error 111) on
+/// the client's *connected* UDP socket, and the client's read loop turns it into
+/// `Error::Teamspeak("socket recv error: ...")` — which races the real handshake
+/// error inside the inbound loop's `tokio::select!` and wins on a loaded runner.
+async fn drain_until_client_silent(server: &tokio::net::UdpSocket, buf: &mut [u8]) {
+    while tokio::time::timeout(Duration::from_millis(200), server.recv_from(buf))
+        .await
+        .is_ok()
+    {}
+}
+
 fn decrypt_c2s_command_datagram(server_crypt: &mut Crypt, datagram: &[u8]) -> (u16, String) {
     assert!(datagram.len() >= 13);
     let tag = &datagram[..8];
@@ -3592,7 +3608,8 @@ async fn send_voice_validates_connected_state_and_484_byte_frame_limit() {
     // Bind a real loopback UDP socket so PacketHandler has a live send_tx.
     let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let sink_addr = sink.local_addr().unwrap().to_string();
-    client.handler.lock().unwrap().connect(&sink_addr).await.unwrap();
+    let socket = PacketHandler::bind_socket(&sink_addr).await.unwrap();
+    client.handler.lock().unwrap().start_with_socket(socket);
     client.inner.lock().unwrap().status = ClientStatus::Connected;
 
     let oversize = vec![0xabu8; crate::transport::MAX_VOICE_FRAME_SIZE + 1];
@@ -3791,6 +3808,7 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
                 true,
             );
             server.send_to(&bad_iv, peer).await.unwrap();
+            drain_until_client_silent(&server, &mut buf).await;
         });
 
         let mut client = Client::new(
@@ -3803,7 +3821,10 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
             .await
             .expect("connect timed out");
         server_task.await.unwrap();
-        assert!(matches!(res, Err(Error::Handshake(_))));
+        assert!(
+            matches!(res, Err(Error::Handshake(_))),
+            "expected Handshake error, got {res:?}"
+        );
         assert_eq!(client.status(), ClientStatus::Disconnected);
     }
 
@@ -3827,6 +3848,7 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
                 true,
             );
             server.send_to(&err_pkt, peer).await.unwrap();
+            drain_until_client_silent(&server, &mut buf).await;
         });
 
         let mut client = Client::new(
@@ -3911,6 +3933,7 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
                 false,
             );
             server.send_to(&bad_initserver, peer).await.unwrap();
+            drain_until_client_silent(&server, &mut buf).await;
         });
 
         let mut client = Client::new(
@@ -4424,11 +4447,12 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
     );
     let sender = client.handler.lock().unwrap().create_packet_sender();
 
-    // 首次发送前，构建命令携带完整建连参数与一次性特权密钥。
+    // 首次发送 clientinit 携带完整建连参数与一次性特权密钥，且在收到 initserver 前不会提前清空 privilege_key。
     let first_cmd = {
         let mut inner = client.inner.lock().unwrap();
         let cmd = crate::handshake::build_client_init_command(&inner);
         crate::handshake::send_client_init(&mut inner, &sender);
+        assert_eq!(inner.client_init_options.privilege_key, "abc DEF+/=");
         cmd
     };
     let parsed_first = parse_command(&first_cmd).expect("valid first clientinit");
@@ -4454,7 +4478,15 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
         Some(custom_sign.as_str())
     );
 
-    // 首次发送后实例内 privilege_key 已清空，重连再次发送 clientinit 不再携带特权密钥，但保留 meta_data / version / platform。
+    // 收到 initserver 握手成功后才消费清空 privilege_key，后续重连不再携带特权密钥，但保留 meta_data / version / platform。
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.status = ClientStatus::Connecting;
+        inner.crypt.crypto_init_complete = true;
+        inner.handle_command_lines("initserver aclid=7", &sender);
+        assert_eq!(inner.status, ClientStatus::Connected);
+        assert!(inner.client_init_options.privilege_key.is_empty());
+    }
     let second_cmd = {
         let inner = client.inner.lock().unwrap();
         assert!(inner.client_init_options.privilege_key.is_empty());
@@ -4507,6 +4539,393 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
 }
 
 #[tokio::test]
+async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initserver_succeeds() {
+    use base64::Engine;
+
+    async fn accept_handshake_to_client_init(
+        server: &tokio::net::UdpSocket,
+        previous_peer: Option<std::net::SocketAddr>,
+    ) -> (std::net::SocketAddr, Crypt, String, u16) {
+        let server_id = crate::crypto::generate_identity(0);
+        let server_omega = server_id.public_key_base64().to_string();
+        let mut server_crypt = Crypt::new(server_id);
+        let mut buf = [0u8; 2048];
+
+        let peer = loop {
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            if previous_peer == Some(peer) {
+                continue;
+            }
+            if n >= 18 && (buf[12] & 0x0f) == PacketType::Init1 as u8 && buf[17] == 0x00 {
+                break peer;
+            }
+        };
+        let step3 = build_s2c_init1_step3_datagram(1);
+        server.send_to(&step3, peer).await.unwrap();
+
+        let n = loop {
+            let (n, p) = server.recv_from(&mut buf).await.unwrap();
+            if p == peer
+                && n > 13 + 301
+                && (buf[12] & 0x0f) == PacketType::Init1 as u8
+                && buf[17] == 0x04
+            {
+                break n;
+            }
+        };
+        let cmd_str = std::str::from_utf8(&buf[13 + 301..n]).unwrap();
+        let parsed = crate::command::parse_command(cmd_str).unwrap();
+        let alpha_b64 = parsed.params["alpha"].clone();
+        let client_omega_b64 = parsed.params["omega"].clone();
+        let alpha_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&alpha_b64)
+            .unwrap();
+        let beta_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 10]);
+
+        let iv_cmd = format!(
+            "clientinitiv alpha={alpha_b64} beta={beta_b64} omega={server_omega}"
+        );
+        let iv_pkt = build_s2c_encrypted_datagram(
+            &mut server_crypt,
+            PacketType::Command,
+            0,
+            0,
+            iv_cmd.as_bytes(),
+            true,
+        );
+        server.send_to(&iv_pkt, peer).await.unwrap();
+
+        server_crypt.alpha_tmp = alpha_bytes;
+        server_crypt
+            .init_crypto(&alpha_b64, &beta_b64, &client_omega_b64)
+            .unwrap();
+
+        let mut client_init_cmd = String::new();
+        let mut ack_seq: u16 = 0;
+        let mut in_fragment = false;
+        loop {
+            let (n, p) = server.recv_from(&mut buf).await.unwrap();
+            if p != peer || n < 13 || (buf[12] & 0x0f) != PacketType::Command as u8 {
+                continue;
+            }
+            let is_fragmented = (buf[12] & crate::transport::PacketFlags::Fragmented) != 0;
+            let (pid, chunk) = decrypt_c2s_command_datagram(&mut server_crypt, &buf[..n]);
+            let ack_pkt = build_s2c_encrypted_datagram(
+                &mut server_crypt,
+                PacketType::Ack,
+                ack_seq,
+                0,
+                &pid.to_be_bytes(),
+                false,
+            );
+            ack_seq = ack_seq.wrapping_add(1);
+            server.send_to(&ack_pkt, peer).await.unwrap();
+            client_init_cmd.push_str(&chunk);
+            if !is_fragmented && !in_fragment {
+                break;
+            } else if is_fragmented && !in_fragment {
+                in_fragment = true;
+            } else if is_fragmented && in_fragment {
+                break;
+            }
+        }
+        (peer, server_crypt, client_init_cmd, 1)
+    }
+
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap().to_string();
+    let (attempt3_ready_tx, attempt3_ready_rx) = oneshot::channel::<()>();
+    let (init_cmds_tx, init_cmds_rx) = oneshot::channel::<Vec<String>>();
+    let (test_done_tx, test_done_rx) = oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        let mut seen_init_cmds = Vec::new();
+
+        // 1. Pre-initserver server error: clientinit #1 must carry privilege_key.
+        let (peer1, mut crypt1, init1, seq1) = accept_handshake_to_client_init(&server, None).await;
+        seen_init_cmds.push(init1);
+        let err_pkt = build_s2c_encrypted_datagram(
+            &mut crypt1,
+            PacketType::Command,
+            seq1,
+            0,
+            b"error id=1028 msg=invalid\\sserver\\spassword",
+            false,
+        );
+        server.send_to(&err_pkt, peer1).await.unwrap();
+
+        // 2. Pre-initserver timeout: clientinit #2 still carries privilege_key; withhold initserver.
+        let (peer2, _crypt2, init2, _seq2) =
+            accept_handshake_to_client_init(&server, Some(peer1)).await;
+        seen_init_cmds.push(init2);
+
+        // 3. Successful handshake: clientinit #3 still carries privilege_key; send initserver.
+        let (peer3, mut crypt3, init3, seq3) =
+            accept_handshake_to_client_init(&server, Some(peer2)).await;
+        seen_init_cmds.push(init3);
+        let init_pkt3 = build_s2c_encrypted_datagram(
+            &mut crypt3,
+            PacketType::Command,
+            seq3,
+            0,
+            b"initserver aclid=7 virtualserver_version=3.13.7",
+            false,
+        );
+        server.send_to(&init_pkt3, peer3).await.unwrap();
+
+        // Wait until client finishes connect() and verifies Connected, then trigger server-stop reconnect.
+        let _ = attempt3_ready_rx.await;
+        let stop_pkt = build_s2c_encrypted_datagram(
+            &mut crypt3,
+            PacketType::Command,
+            seq3 + 1,
+            0,
+            b"notifyclientleftview clid=7 cfid=0 ctid=0 reasonid=11 reasonmsg=stop",
+            false,
+        );
+        server.send_to(&stop_pkt, peer3).await.unwrap();
+
+        // 4. Automatic reconnect after initserver succeeded: clientinit #4 must have empty token.
+        let (peer4, mut crypt4, init4, seq4) =
+            accept_handshake_to_client_init(&server, Some(peer3)).await;
+        seen_init_cmds.push(init4);
+        let init_pkt4 = build_s2c_encrypted_datagram(
+            &mut crypt4,
+            PacketType::Command,
+            seq4,
+            0,
+            b"initserver aclid=8 virtualserver_version=3.13.7",
+            false,
+        );
+        server.send_to(&init_pkt4, peer4).await.unwrap();
+
+        let _ = init_cmds_tx.send(seen_init_cmds);
+        // Keep the server UDP socket bound until client verifies Connected and disconnects.
+        let _ = test_done_rx.await;
+    });
+
+    let mut client = Client::new(
+        crate::crypto::generate_identity(0),
+        addr,
+        "Bot".to_string(),
+        ClientOptions {
+            privilege_key: Some("tok-123+/=".to_string()),
+            meta_data: Some("persist-meta".to_string()),
+            reconnect: Some(ReconnectOptions {
+                initial_delay_ms: 15,
+                max_delay_ms: 15,
+                factor: 1.0,
+                jitter: 0.0,
+                max_attempts: 2,
+                should_retry: None,
+            }),
+            ..ClientOptions::default()
+        },
+    );
+
+    // 1. First connect() fails before initserver -> privilege_key retained.
+    let err1 = tokio::time::timeout(Duration::from_secs(3), client.connect())
+        .await
+        .expect("attempt 1 timed out")
+        .expect_err("attempt 1 must fail with ServerError 1028");
+    assert!(matches!(err1, Error::ServerError { ref id, .. } if id == "1028"));
+    assert_eq!(
+        client.inner.lock().unwrap().client_init_options.privilege_key,
+        "tok-123+/="
+    );
+
+    // 2. Second connect attempt times out before initserver -> privilege_key still retained.
+    let err2 = tokio::time::timeout(
+        Duration::from_secs(3),
+        client
+            .connect_context()
+            .connect_once(false, Some(Duration::from_millis(120)), None),
+    )
+    .await
+    .expect("attempt 2 outer timeout")
+    .expect_err("attempt 2 must fail with ConnectionTimeout");
+    assert!(matches!(err2, Error::ConnectionTimeout));
+    assert_eq!(
+        client.inner.lock().unwrap().client_init_options.privilege_key,
+        "tok-123+/="
+    );
+
+    // 3. Third connect() receives initserver -> succeeds and consumes privilege_key.
+    tokio::time::timeout(Duration::from_secs(3), client.connect())
+        .await
+        .expect("attempt 3 timed out")
+        .expect("attempt 3 must succeed");
+    assert_eq!(client.status(), ClientStatus::Connected);
+    assert!(client
+        .inner
+        .lock()
+        .unwrap()
+        .client_init_options
+        .privilege_key
+        .is_empty());
+
+    // 4. Trigger drop -> automatic reconnect must send empty client_default_token.
+    let _ = attempt3_ready_tx.send(());
+    let seen = tokio::time::timeout(Duration::from_secs(3), init_cmds_rx)
+        .await
+        .expect("reconnect handshake timed out")
+        .unwrap();
+
+    for _ in 0..100 {
+        if client.status() == ClientStatus::Connected && client.session() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(client.status(), ClientStatus::Connected);
+    assert_eq!(client.session(), 2);
+
+    assert_eq!(seen.len(), 4);
+    for idx in 0..3 {
+        let parsed = parse_command(&seen[idx]).expect("valid clientinit");
+        assert_eq!(
+            parsed.params.get("client_default_token").map(String::as_str),
+            Some("tok-123+/="),
+            "attempt {} must still carry privilege_key",
+            idx + 1
+        );
+    }
+    let parsed4 = parse_command(&seen[3]).expect("valid reconnect clientinit");
+    assert_eq!(
+        parsed4.params.get("client_default_token").map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        parsed4.params.get("client_meta_data").map(String::as_str),
+        Some("persist-meta")
+    );
+
+    client.disconnect().await.unwrap();
+    let _ = test_done_tx.send(());
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn inbound_loop_prioritizes_terminal_packet_over_close_signal() {
+    // Repeat across many iterations: both packet_rx and close_rx are pre-loaded before polling;
+    // `biased;` must deterministically process the terminal packet ahead of close_rx.
+    for _ in 0..30 {
+        let client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "Bot".to_string(),
+            ClientOptions::default(),
+        );
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        let (packet_tx, packet_rx) = mpsc::unbounded_channel();
+        let (close_tx, close_rx) = mpsc::unbounded_channel();
+        let connect_rx = {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connecting;
+            inner.crypt.crypto_init_complete = true;
+            inner.packet_rx = packet_rx;
+            inner.close_rx = close_rx;
+            inner.register_connected_waker().1
+        };
+
+        packet_tx
+            .send(Packet {
+                type_flagged: PacketType::Command as u8,
+                id: 0,
+                client_id: 0,
+                generation_id: 0,
+                data: b"error id=1028 msg=invalid\\sserver\\spassword".to_vec(),
+                received_at: std::time::Instant::now(),
+            })
+            .unwrap();
+        close_tx
+            .send(Some(Error::Teamspeak("socket recv error: econnrefused".into())))
+            .unwrap();
+
+        let handle = Client::spawn_inbound_loop_parts(
+            Arc::clone(&client.inner),
+            Arc::clone(&client.final_event_handler),
+            sender,
+        );
+        handle.await.unwrap();
+
+        assert!(matches!(
+            connect_rx.await.unwrap(),
+            Err(Error::ServerError { ref id, .. }) if id == "1028"
+        ));
+    }
+
+    // Also verify Connected state: a terminal kick in packet_rx beats close_rx and delivers RemovedError + Kicked.
+    for _ in 0..30 {
+        let client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "Bot".to_string(),
+            ClientOptions::default(),
+        );
+        let (kicked_tx, mut kicked_rx) = mpsc::unbounded_channel();
+        let (disc_tx, mut disc_rx) = mpsc::unbounded_channel();
+        client.on_kicked(Arc::new(move |ev| {
+            if let Event::Kicked(k) = ev {
+                let _ = kicked_tx.send(k);
+            }
+        }));
+        client.on_disconnected(Arc::new(move |ev| {
+            if let Event::Disconnected(d) = ev {
+                let _ = disc_tx.send(d.error);
+            }
+        }));
+
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        let (packet_tx, packet_rx) = mpsc::unbounded_channel();
+        let (close_tx, close_rx) = mpsc::unbounded_channel();
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connected;
+            inner.crypt.crypto_init_complete = true;
+            inner.clid = 7;
+            inner.packet_rx = packet_rx;
+            inner.close_rx = close_rx;
+        }
+
+        packet_tx
+            .send(Packet {
+                type_flagged: PacketType::Command as u8,
+                id: 1,
+                client_id: 0,
+                generation_id: 0,
+                data: b"notifyclientleftview clid=7 cfid=1 ctid=0 reasonid=5 reasonmsg=kicked invokerid=2 invokername=Admin invokeruid=adm=".to_vec(),
+                received_at: std::time::Instant::now(),
+            })
+            .unwrap();
+        close_tx
+            .send(Some(Error::Teamspeak("socket recv error: econnreset".into())))
+            .unwrap();
+
+        let handle = Client::spawn_inbound_loop_parts(
+            Arc::clone(&client.inner),
+            Arc::clone(&client.final_event_handler),
+            sender,
+        );
+        handle.await.unwrap();
+
+        let kicked = tokio::time::timeout(Duration::from_secs(1), kicked_rx.recv())
+            .await
+            .expect("kicked event timeout")
+            .unwrap();
+        assert_eq!(kicked.reason_id, 5);
+        let disc_err = tokio::time::timeout(Duration::from_secs(1), disc_rx.recv())
+            .await
+            .expect("disconnected event timeout")
+            .unwrap();
+        assert!(matches!(
+            disc_err,
+            Some(Error::Removed(ref r)) if r.reason_id == 5 && r.reason_msg == "kicked"
+        ));
+    }
+}
+
+#[tokio::test]
 async fn client_and_handle_send_whisper_and_group_whisper_enforce_state_and_targets() {
     let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let sink_addr = sink.local_addr().unwrap().to_string();
@@ -4539,7 +4958,8 @@ async fn client_and_handle_send_whisper_and_group_whisper_enforce_state_and_targ
     ));
 
     // 2. Connect UDP socket and mark connected to inspect transmitted wire datagrams on loopback.
-    client.handler.lock().unwrap().connect(&sink_addr).await.unwrap();
+    let socket = PacketHandler::bind_socket(&sink_addr).await.unwrap();
+    client.handler.lock().unwrap().start_with_socket(socket);
     client.handler.lock().unwrap().set_client_id(0x0042);
     client.mark_connected();
 

@@ -751,14 +751,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output, tail);
-        let recorded = progress.lock().unwrap();
-        assert_eq!(
-            recorded.last().copied(),
-            Some(FileTransferProgress {
-                transferred_bytes: 6,
-                total_bytes: 6,
-            })
-        );
+        {
+            let recorded = progress.lock().unwrap();
+            assert_eq!(
+                recorded.last().copied(),
+                Some(FileTransferProgress {
+                    transferred_bytes: 6,
+                    total_bytes: 6,
+                })
+            );
+        }
         server.await.unwrap();
     }
 

@@ -43,6 +43,7 @@ impl Client {
 
             loop {
                 tokio::select! {
+                    biased;
                     Some(packet) = packet_rx.recv() => {
                         let (pending, ended) = {
                             let mut i = inner.lock().unwrap();

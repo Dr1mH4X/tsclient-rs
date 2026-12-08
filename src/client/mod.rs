@@ -633,7 +633,8 @@ impl Client {
             let _ = h.await;
         }
 
-        if let Some(handle) = self._bg_task.lock().unwrap().take() {
+        let bg_handle = self._bg_task.lock().unwrap().take();
+        if let Some(handle) = bg_handle {
             let _ = handle.await;
         }
 

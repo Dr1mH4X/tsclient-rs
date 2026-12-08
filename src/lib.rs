@@ -3,7 +3,6 @@
 #![allow(
     clippy::collapsible_if,
     clippy::too_many_arguments,
-    clippy::await_holding_lock,
     clippy::single_match,
     clippy::unnecessary_unwrap,
     clippy::manual_range_contains,

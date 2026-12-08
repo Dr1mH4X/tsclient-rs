@@ -165,14 +165,10 @@ fn build_client_ek_proof(inner: &ClientInner, public_key: &[u8], beta: &str) -> 
     base64_encode(&sig)
 }
 
-/// Build and send the `clientinit` command, consuming any one-time `privilege_key`.
+/// Build and send the `clientinit` command.
 pub fn send_client_init(inner: &mut ClientInner, sender: &PacketSender) {
     let cmd = build_client_init_command(inner);
     sender.send_packet(PacketType::Command, cmd.into_bytes(), 0);
-    // Privilege key is one-time: clear immediately after sending first clientinit so reconnects never resend it.
-    if !inner.client_init_options.privilege_key.is_empty() {
-        inner.client_init_options.privilege_key.clear();
-    }
 }
 
 pub(crate) fn build_client_init_command(inner: &ClientInner) -> String {
