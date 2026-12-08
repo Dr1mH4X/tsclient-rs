@@ -14,15 +14,13 @@ pub struct CommandResult {
 
 /// Tracks in-flight commands by return_code.
 ///
-/// The TS3/TS5 server sends a "welcome sequence" of unsolicited data immediately
-/// after the connection handshake (channellist, channelclientlist, etc.). This
-/// data arrives after we may have registered our first pending RC, which would
-/// contaminate our command responses.
+/// The TS3/TS5/TS6 server sends a "welcome sequence" of unsolicited data
+/// immediately after the connection handshake (`channellist`,
+/// `notifycliententerview`, etc.), terminated by `channellistfinished`.
 ///
-/// Solution: gate all row buffering on a `welcome_complete` flag. The flag is
-/// set when `notifycliententerview` for our own clid arrives — the last event
-/// the TS3/TS5 server sends in its welcome sequence. Any data arriving before
-/// that is silently discarded.
+/// Solution: gate all row buffering on a `welcome_complete` flag, set when
+/// `channellistfinished` arrives (aligned with `teamspeak-js`). Any data
+/// arriving before that is silently discarded.
 ///
 /// Row storage differs from `teamspeak-js/src/commands.ts`, which keeps one
 /// shared buffer: there a late or stale `error` line — one belonging to a

@@ -8,10 +8,11 @@ use md5::{Digest, Md5};
 
 use crate::Client;
 use crate::Error;
-use crate::command::{build_command_ordered, unescape};
-use crate::directory::{parse_avatar_hash, parse_bool, parse_channel, parse_channel_info};
+use crate::ErrorCode;
+use crate::command::build_command_ordered;
 use crate::helpers;
 use crate::types::*;
+use crate::view::{parse_channel, parse_channel_info, parse_client};
 
 /// Default timeout (ms) for commands that modify server state.
 pub(crate) const CMD_TIMEOUT_MS: u64 = 10_000;
@@ -219,44 +220,169 @@ pub async fn list_channels(client: &Client) -> Result<Vec<ChannelInfo>, Error> {
     Ok(data.iter().filter_map(parse_channel).collect())
 }
 
-/// List all clients currently connected to the server.
-pub async fn list_clients(client: &Client) -> Result<Vec<ClientInfo>, Error> {
-    let data = client
-        .exec_command_with_response("clientlist -uid -away -voice -groups", QUERY_TIMEOUT_MS)
-        .await?;
+/// 订阅单个频道以接收该频道内的客户端名册与变更通知（`channelsubscribe`）。
+pub async fn subscribe_channel(client: &Client, channel_id: u64) -> Result<(), Error> {
+    let cid = channel_id.to_string();
+    let cmd = build_command_ordered("channelsubscribe", &[("cid", cid.as_str())]);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+/// 取消订阅单个频道（`channelunsubscribe`）。
+pub async fn unsubscribe_channel(client: &Client, channel_id: u64) -> Result<(), Error> {
+    let cid = channel_id.to_string();
+    let cmd = build_command_ordered("channelunsubscribe", &[("cid", cid.as_str())]);
+    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+}
+
+/// 订阅服务器上全部频道（`channelsubscribeall`）。
+pub async fn subscribe_all_channels(client: &Client) -> Result<(), Error> {
+    client
+        .exec_command("channelsubscribeall", CMD_TIMEOUT_MS)
+        .await
+}
+
+/// 取消订阅除当前所在频道外的全部频道（`channelunsubscribeall`）。
+pub async fn unsubscribe_all_channels(client: &Client) -> Result<(), Error> {
+    client
+        .exec_command("channelunsubscribeall", CMD_TIMEOUT_MS)
+        .await
+}
+
+pub(crate) fn build_list_clients_command(options: ClientListOptions) -> String {
+    let mut parts: Vec<&str> = vec!["clientlist"];
+    if options.uid {
+        parts.push("-uid");
+    }
+    if options.away {
+        parts.push("-away");
+    }
+    if options.voice {
+        parts.push("-voice");
+    }
+    if options.groups {
+        parts.push("-groups");
+    }
+    if options.times {
+        parts.push("-times");
+    }
+    if options.info {
+        parts.push("-info");
+    }
+    if options.country {
+        parts.push("-country");
+    }
+    if options.ip {
+        parts.push("-ip");
+    }
+    if options.badges {
+        parts.push("-badges");
+    }
+    if options.icon {
+        parts.push("-icon");
+    }
+    parts.join(" ")
+}
+
+/// 列出当前在线客户端，按 [`ClientListOptions`] 控制服务端附加字段，共用 `view::parse_client` 解析。
+pub async fn list_clients(
+    client: &Client,
+    options: ClientListOptions,
+) -> Result<Vec<ClientInfo>, Error> {
+    let cmd = build_list_clients_command(options);
+    let data = match client
+        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    Ok(data.iter().filter_map(parse_client).collect())
+}
+
+pub(crate) fn build_find_clients_command(pattern: &str, options: ClientFindOptions) -> String {
+    let mut cmd = build_command_ordered("clientfind", &[("pattern", pattern)]);
+    if options.channel_id {
+        cmd.push_str(" -cid");
+    }
+    if options.channel_uid {
+        cmd.push_str(" -chuid");
+    }
+    cmd
+}
+
+/// 按昵称子串模糊查询在线客户端（`clientfind`）；无匹配（512 / 1281）返回空列表。
+pub async fn find_clients(
+    client: &Client,
+    pattern: &str,
+    options: ClientFindOptions,
+) -> Result<Vec<ClientMatch>, Error> {
+    let cmd = build_find_clients_command(pattern, options);
+    let data = match client
+        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err)
+            if err.is_server_error_code(ErrorCode::ClientInvalidID)
+                || err.is_server_error_code(ErrorCode::DatabaseEmptyResult) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
+    };
     Ok(data
         .into_iter()
-        .map(|item| {
-            let groups_str = item.get("client_servergroups").cloned().unwrap_or_default();
-            let server_groups = if groups_str.is_empty() {
-                Vec::new()
-            } else {
-                groups_str.split(',').map(|s| s.to_string()).collect()
-            };
-            ClientInfo {
-                id: helpers::parse_i10(item.get("clid").map(|s| s.as_str()).unwrap_or("0")),
-                nickname: unescape(
-                    item.get("client_nickname")
-                        .map(|s| s.as_str())
-                        .unwrap_or(""),
-                ),
-                uid: item
-                    .get("client_unique_identifier")
-                    .cloned()
-                    .unwrap_or_default(),
-                channel_id: helpers::parse_u64(item.get("cid").map(|s| s.as_str()).unwrap_or("0")),
-                r#type: helpers::parse_i10(
-                    item.get("client_type").map(|s| s.as_str()).unwrap_or("0"),
-                ),
-                server_groups,
-                away: parse_bool(item.get("client_away")),
-                away_message: item.get("client_away_message").cloned(),
-                input_muted: parse_bool(item.get("client_input_muted")),
-                output_muted: parse_bool(item.get("client_output_muted")),
-                channel_commander: parse_bool(item.get("client_is_channel_commander")),
-                is_streaming: parse_bool(item.get("client_is_streaming")),
-                avatar_hash: parse_avatar_hash(item.get("client_flag_avatar")),
-            }
+        .map(|row| ClientMatch {
+            id: helpers::parse_u16(row.get("clid").map(String::as_str).unwrap_or("")),
+            nickname: row.get("client_nickname").cloned().unwrap_or_default(),
+            channel_id: row.get("cid").map(|v| helpers::parse_u64(v)),
+            channel_uid: row.get("chuid").cloned(),
+        })
+        .collect())
+}
+
+/// 按 `clid` 跨频道点查在线客户端的 UID、昵称与 myTeamSpeak ID（`clientgetuidfromclid`）。
+pub async fn get_client_uid_info_by_id(client: &Client, clid: i32) -> Result<ClientUidInfo, Error> {
+    let clid_str = clid.to_string();
+    let cmd = build_command_ordered("clientgetuidfromclid", &[("clid", clid_str.as_str())]);
+    let data = client
+        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
+        .await?;
+    let row = data
+        .into_iter()
+        .find(|row| row.get("cluid").is_some_and(|uid| !uid.is_empty()))
+        .ok_or_else(|| {
+            Error::Teamspeak(format!("no data returned for clientgetuidfromclid {clid}"))
+        })?;
+    Ok(ClientUidInfo {
+        client_id: helpers::parse_u16(row.get("clid").map(String::as_str).unwrap_or("")),
+        uid: row.get("cluid").cloned().unwrap_or_default(),
+        nickname: row.get("nickname").cloned().unwrap_or_default(),
+        mytsid: row.get("mytsid").cloned().unwrap_or_default(),
+    })
+}
+
+/// 按 `uid` 跨频道查询该身份当前所有在线会话的 `clid` 与昵称（`clientgetids`）。
+pub async fn get_client_ids(client: &Client, uid: &str) -> Result<Vec<ClientMatch>, Error> {
+    let cmd = build_command_ordered("clientgetids", &[("cluid", uid)]);
+    let data = match client
+        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(data
+        .into_iter()
+        .map(|row| ClientMatch {
+            id: helpers::parse_u16(row.get("clid").map(String::as_str).unwrap_or("")),
+            nickname: row.get("name").cloned().unwrap_or_default(),
+            channel_id: None,
+            channel_uid: None,
         })
         .collect())
 }
@@ -598,5 +724,49 @@ mod icon_tests {
                 "unexpected error for {wrong_len:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn client_list_and_find_command_builders_format_flags() {
+        assert_eq!(
+            build_list_clients_command(ClientListOptions::default()),
+            "clientlist -uid"
+        );
+        assert_eq!(
+            build_list_clients_command(ClientListOptions {
+                uid: true,
+                away: true,
+                voice: true,
+                groups: true,
+                times: true,
+                info: true,
+                country: true,
+                ip: true,
+                badges: true,
+                icon: true,
+            }),
+            "clientlist -uid -away -voice -groups -times -info -country -ip -badges -icon"
+        );
+        assert_eq!(
+            build_list_clients_command(ClientListOptions {
+                uid: false,
+                ..ClientListOptions::default()
+            }),
+            "clientlist"
+        );
+        assert_eq!(
+            build_find_clients_command("Bob Ross", ClientFindOptions::default()),
+            "clientfind pattern=Bob\\sRoss"
+        );
+        assert_eq!(
+            build_find_clients_command(
+                "Bob",
+                ClientFindOptions {
+                    channel_id: true,
+                    channel_uid: true,
+                }
+            ),
+            "clientfind pattern=Bob -cid -chuid"
+        );
     }
 }

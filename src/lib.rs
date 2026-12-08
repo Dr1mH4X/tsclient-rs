@@ -31,7 +31,6 @@ mod command;
 mod commands;
 mod connection_info;
 mod crypto;
-mod directory;
 mod discovery;
 mod events;
 mod handshake;
@@ -41,6 +40,7 @@ mod server_info;
 mod throttle;
 mod transfer;
 mod transport;
+mod view;
 
 // Modules (accessible within crate, selectively re-exported below)
 mod errors;
@@ -68,13 +68,18 @@ pub use types::Event as EventMap;
 pub use types::{
     AbortSignal, AddrResolver, ChannelCreatedEvent, ChannelDeletedEvent,
     ChannelDescriptionChangedEvent, ChannelEditedEvent, ChannelInfo, ChannelMovedEvent,
-    ChannelPasswordChangedEvent, ChannelSubscribedEvent, ChannelUnsubscribedEvent, ClientInfo,
-    ClientLeftViewEvent, ClientMovedEvent, ClientOptions, CommandMiddleware,
-    ConsoleLogger as consoleLogger, DirectorySnapshot, EscapedString, Event, EventMiddleware,
-    FileDownloadInfo, FileTransferStatusInfo, FileUploadInfo, KickReason, Logger,
-    NoopLogger as noopLogger, PluginCommandEvent, PluginCommandTarget, PokeEvent, ResolvedAddr,
-    ServerEditedEvent, ServerInfo, TextMessage, VoiceData,
+    ChannelPasswordChangedEvent, ChannelSubscribedEvent, ChannelUnsubscribedEvent, ClientChanges,
+    ClientChannelGroupChangedEvent, ClientEnterEvent, ClientFindOptions, ClientInfo,
+    ClientLeftViewEvent, ClientListOptions, ClientMatch, ClientMovedEvent, ClientOptions,
+    ClientServerGroupEvent, ClientUidInfo, ClientUpdatedEvent, CommandMiddleware,
+    ConsoleLogger as consoleLogger, EscapedString, Event, EventMiddleware, FileDownloadInfo,
+    FileTransferStatusInfo, FileUploadInfo, KickReason, KickedEvent, Logger,
+    NoopLogger as noopLogger, Patch, PluginCommandEvent, PluginCommandTarget, PokeEvent,
+    ResolvedAddr, ServerEditedEvent, ServerInfo, TextMessage, ViewChangedEvent, ViewReadyEvent,
+    ViewStatus, VoiceData,
 };
+
+pub use view::{apply_client_changes, apply_client_changes as applyClientChanges};
 
 // ---- Errors ---------------------------------------------------------------------
 
@@ -83,7 +88,7 @@ pub use errors::Error;
 pub use errors::{
     AlreadyConnectedError, CommandTimeoutError, CryptoInitError, EAXTagMismatchError, ErrorCode,
     FakeSignatureMismatchError, FileTransferError, FileTransferTimeoutError, InvalidIdentityError,
-    ServerError, TeamspeakError,
+    NotConnectedError, RemovedError, ServerError, TeamspeakError,
 };
 
 pub use server_info::{STREAM_P2P_EXTENSION, parse_capability_extensions};
@@ -95,14 +100,20 @@ pub use api::{
     client_kick as clientKick, client_move as clientMove, client_update as clientUpdate,
     delete_avatar, delete_avatar as deleteAvatar, download_avatar,
     download_avatar as downloadAvatar, download_icon, download_icon as downloadIcon,
-    file_transfer_delete_file as fileTransferDeleteFile, get_channel_description,
-    get_channel_description as getChannelDescription, get_channel_info,
-    get_channel_info as getChannelInfo, get_client_info as getClientInfo, get_server_info,
+    file_transfer_delete_file as fileTransferDeleteFile, find_clients, find_clients as findClients,
+    get_channel_description, get_channel_description as getChannelDescription, get_channel_info,
+    get_channel_info as getChannelInfo, get_client_ids, get_client_ids as getClientIds,
+    get_client_info as getClientInfo, get_client_uid_info_by_id,
+    get_client_uid_info_by_id as getClientUidInfoById, get_server_info,
     get_server_info as getServerInfo, get_server_variables,
     get_server_variables as getServerVariables, icon_file_name, icon_file_name as iconFileName,
-    list_channels as listChannels, list_clients as listClients, poke, send_plugin_command,
-    send_plugin_command as sendPluginCommand, send_raw_command, send_raw_command as sendRawCommand,
-    send_text_message as sendTextMessage, upload_avatar, upload_avatar as uploadAvatar,
+    list_channels as listChannels, list_clients, list_clients as listClients, poke,
+    send_plugin_command, send_plugin_command as sendPluginCommand, send_raw_command,
+    send_raw_command as sendRawCommand, send_text_message as sendTextMessage,
+    subscribe_all_channels, subscribe_all_channels as subscribeAllChannels, subscribe_channel,
+    subscribe_channel as subscribeChannel, unsubscribe_all_channels,
+    unsubscribe_all_channels as unsubscribeAllChannels, unsubscribe_channel,
+    unsubscribe_channel as unsubscribeChannel, upload_avatar, upload_avatar as uploadAvatar,
 };
 
 pub use command::escape;

@@ -24,35 +24,41 @@ async fn main() -> Result<(), tsclient_rs::Error> {
     }));
 
     // Per-client state changes (mute, away, groups) arrive as events, so a
-    // consumer never has to poll the directory.
+    // consumer never has to poll the view.
     client.on_client_updated(Arc::new(|event| {
-        if let Event::ClientUpdated(info) = event {
-            if info.input_muted == Some(true) {
-                println!("{} muted their microphone", info.nickname);
+        if let Event::ClientUpdated(ev) = event {
+            if ev.changes.input_muted == Patch::Set(true) {
+                let name = ev
+                    .current
+                    .as_ref()
+                    .map(|c| c.nickname.as_str())
+                    .unwrap_or("unknown");
+                println!("{name} (clid={}) muted their microphone", ev.id);
             }
         }
     }));
 
     client.connect().await?;
     client.wait_connected(None).await?;
-    client.wait_directory_ready(None).await?;
+    client.wait_view_ready(None).await?;
     println!("Connected, CLID: {}", client.client_id());
 
-    // The welcome stream is available even when the server denies an explicit
+    // The welcome view is available even when the server denies an explicit
     // channellist or clientlist command to a guest.
-    let directory = client.directory_snapshot().expect("directory is ready");
+    let channels = client.channels();
+    let clients = client.clients();
     println!(
         "{} channels, {} visible clients",
-        directory.channels.len(),
-        directory.clients.len()
+        channels.len(),
+        clients.len()
     );
 
     // Live client state: `None` means the server has not reported the flag
     // yet, `Some(false)` means it reported the flag as off.
-    for client in &directory.clients {
-        match client.input_muted {
-            Some(true) => println!("{} has their microphone muted", client.nickname),
-            Some(false) => println!("{} can speak", client.nickname),
+    for entry in &clients {
+        match entry.input_muted {
+            Some(true) => println!("{} has their microphone muted", entry.nickname),
+            Some(false) => println!("{} can speak", entry.nickname),
             None => {}
         }
     }
@@ -154,8 +160,21 @@ let channel_info = getChannelInfo(&client, channel_id).await?;
 // Fetch only a channel's description via channelgetdescription
 let description = getChannelDescription(&client, channel_id).await?;
 
-// List all connected clients
-let clients = listClients(&client).await?;
+// Subscribe / unsubscribe channels explicitly (never auto-called on welcome)
+subscribeChannel(&client, channel_id).await?;
+unsubscribeChannel(&client, channel_id).await?;
+subscribeAllChannels(&client).await?;
+unsubscribeAllChannels(&client).await?;
+
+// List online clients with optional flags (default includes `-uid`)
+let clients = listClients(&client, ClientListOptions::default()).await?;
+
+// Search online clients by nickname substring
+let matches = findClients(&client, "Alice", ClientFindOptions::default()).await?;
+
+// Cross-channel lookup by clid or uid
+let uid_info = getClientUidInfoById(&client, clid).await?;
+let sessions = getClientIds(&client, &uid_info.uid).await?;
 
 // Get detailed client info
 let info = getClientInfo(&client, clid).await?;

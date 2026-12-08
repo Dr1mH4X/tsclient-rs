@@ -18,7 +18,7 @@ features = ["stream"]
 
 核心层无需 feature 即可读取直播状态：
 
-- `ClientInfo::is_streaming: Option<bool>` 在欢迎行、`clientlist`（`list_clients`）、`notifycliententerview` 与 `notifyclientupdated` 中解析 `client_is_streaming`。`None` 表示服务端未上报，`Some(false)` 才是明确的“未在直播”。
+- `ClientInfo::is_streaming: Option<bool>` 在 `clientlist`（`list_clients`）、`notifycliententerview` 与 `notifyclientupdated` 中解析 `client_is_streaming`。`None` 表示服务端未上报，`Some(false)` 才是明确的“未在直播”。
 - `ServerInfo::supports_stream_p2p()` 检查能力扩展；`ServerInfo::capability_extensions()` 返回去重后的扩展列表。
 
 ## Rust 可运行示例
@@ -92,7 +92,7 @@ while let Some(PublishedStreamEvent::Request(request)) = requests.recv().await {
 published.stop(0).await?;
 ```
 
-`Streams::new` 注册客户端事件回调。若挂载时客户端已连接且目录快照就绪，会立即扫描 `is_streaming == Some(true)` 的成员并发送 `requeststreaminfo`。
+`Streams::new` 注册客户端事件回调。若挂载时客户端已连接且视图已进入 `ViewStatus::Live`，会立即扫描 `is_streaming == Some(true)` 的成员并发送 `requeststreaminfo`。
 
 `PublishOptions` 的默认值：
 
@@ -171,10 +171,10 @@ if let Some(info) = streams.list().first() {
 
 自动发现覆盖以下入口：
 
-- `Streams::new` 挂载时的目录快照。
-- `DirectorySnapshot` 事件。
+- `Streams::new` 挂载时的当前视图名册（`ViewStatus::Live`）。
+- `ViewReady` 与 `ViewChanged` 事件（幂等扫描，避免重复查询）。
 - `ClientEnter` 与 `ClientUpdated`。自身 `clid` 被忽略；`is_streaming == Some(true)` 会取消待执行的清理并查询该客户端。
-- `NotificationOverflow` 会重新扫描完整目录快照。
+- `NotificationOverflow` 会重新扫描当前视图名册。
 
 ### 2 秒宽限期
 

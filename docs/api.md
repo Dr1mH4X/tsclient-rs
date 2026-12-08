@@ -7,8 +7,18 @@
 | `Client::new(identity, addr, name, opts?)` | Create a new client                      |
 | `client.connect()`                         | Initiate connection to the server        |
 | `client.wait_connected(signal?)`           | Block until the handshake completes      |
-| `client.wait_directory_ready(signal?)`     | Block until the welcome directory is complete |
-| `client.directory_ready()`                 | Whether the welcome directory is complete |
+| `client.wait_view_ready(signal?)`          | Block until `channellistfinished` completes the view (`ViewStatus::Live`) |
+| `client.view_status()`                     | Get view lifecycle state (`ViewStatus::{Empty, Loading, Live, Stale}`) |
+| `client.view_revision()`                   | Get monotonic view revision (`u64`, never resets across reconnects) |
+| `client.channels()`                        | Get channel tree in server preorder (`Vec<ChannelInfo>`) |
+| `client.channel(id)`                       | Look up a channel in the view (`Option<ChannelInfo>`) |
+| `client.children(parent_id)`               | Get direct child channels in server sibling order (`0` for top-level) |
+| `client.channel_path(id)`                  | Get channel path from root to `id` (`Vec<ChannelInfo>`) |
+| `client.clients()`                         | Get all known online clients in the view roster (`Vec<ClientInfo>`) |
+| `client.client(id)`                        | Look up a client by `clid` in the view roster (`Option<ClientInfo>`) |
+| `client.clients_in(channel_id)`            | Get all visible clients in a channel (`Vec<ClientInfo>`) |
+| `client.self_client()`                     | Get this client's roster entry (`Option<ClientInfo>`) |
+| `client.current_nickname()`                | Get effective nickname (synced with server renames on self enter/update) |
 | `client.server_info()`                     | Get cached virtual server snapshot (`Option<ServerInfo>`) |
 | `client.disconnect()`                      | Gracefully disconnect (awaits bg tasks)  |
 | `client.status()`                          | Get current `ClientStatus`               |
@@ -25,44 +35,42 @@
 | `client.on_connected(handler)`            | Fires when fully connected         |
 | `client.on_disconnected(handler)`         | Fires on disconnect                |
 | `client.on_text_message(handler)`         | Fires on text messages             |
-| `client.on_client_enter(handler)`         | Fires when a client joins          |
-| `client.on_client_leave(handler)`         | Fires when a client leaves         |
-| `client.on_client_moved(handler)`         | Fires when a client moves channels |
-| `client.on_client_updated(handler)`       | Fires when a known client's state changes |
-| `client.on_directory_snapshot(handler)`   | Fires with the live channel/client directory |
+| `client.on_client_enter(handler)`         | Fires on `notifycliententerview` (`Event::ClientEnter(ClientEnterEvent)`) |
+| `client.on_client_leave(handler)`         | Fires on `notifyclientleftview` (`Event::ClientLeave(ClientLeftViewEvent)`) |
+| `client.on_client_moved(handler)`         | Fires on `notifyclientmoved` (`Event::ClientMoved(ClientMovedEvent)`) |
+| `client.on_client_updated(handler)`       | Fires on `notifyclientupdated` (`Event::ClientUpdated(ClientUpdatedEvent)`) |
+| `client.on_client_server_group_added(handler)` | Fires on `notifyservergroupclientadded` (`Event::ClientServerGroupAdded(ClientServerGroupEvent)`) |
+| `client.on_client_server_group_removed(handler)` | Fires on `notifyservergroupclientdeleted` (`Event::ClientServerGroupRemoved(ClientServerGroupEvent)`) |
+| `client.on_client_channel_group_changed(handler)` | Fires on `notifyclientchannelgroupchanged` (`Event::ClientChannelGroupChanged(ClientChannelGroupChangedEvent)`) |
+| `client.on_view_ready(handler)`           | Fires once when `channellistfinished` completes the view (`Event::ViewReady(ViewReadyEvent)`) |
+| `client.on_view_changed(handler)`         | Fires when the live/stale view revision advances (`Event::ViewChanged(ViewChangedEvent)`); silent during `Loading` |
 | `client.on_server_info_updated(handler)`  | Fires serially when cached `ServerInfo` changes (`Event::ServerInfoUpdated`) |
 | `client.on_server_edited(handler)`        | Fires on `notifyserveredited` (`Event::ServerEdited`) |
-| `client.on_channel_created(handler)`      | Fires serially on `notifychannelcreated` (`Event::ChannelCreated`) |
-| `client.on_channel_edited(handler)`       | Fires serially on `notifychanneledited` (`Event::ChannelEdited`) |
-| `client.on_channel_moved(handler)`        | Fires serially on `notifychannelmoved` (`Event::ChannelMoved`) |
-| `client.on_channel_deleted(handler)`      | Fires serially on `notifychanneldeleted` (`Event::ChannelDeleted`) |
-| `client.on_channel_description_changed(handler)` | Fires serially on `notifychanneldescriptionchanged` (`Event::ChannelDescriptionChanged`) |
-| `client.on_channel_password_changed(handler)` | Fires serially on `notifychannelpasswordchanged` (`Event::ChannelPasswordChanged`) |
-| `client.on_channel_subscribed(handler)`   | Fires serially on `notifychannelsubscribed` (`Event::ChannelSubscribed`) |
-| `client.on_channel_unsubscribed(handler)` | Fires serially on `notifychannelunsubscribed` (`Event::ChannelUnsubscribed`); the channel's clients are dropped first |
-| `client.on_kicked(handler)`               | Fires when the bot is kicked       |
+| `client.on_channel_created(handler)`      | Fires on `notifychannelcreated` (`Event::ChannelCreated`) |
+| `client.on_channel_edited(handler)`       | Fires on `notifychanneledited` (`Event::ChannelEdited`) |
+| `client.on_channel_moved(handler)`        | Fires on `notifychannelmoved` (`Event::ChannelMoved`) |
+| `client.on_channel_deleted(handler)`      | Fires on `notifychanneldeleted` (`Event::ChannelDeleted`) |
+| `client.on_channel_description_changed(handler)` | Fires on `notifychanneldescriptionchanged` (`Event::ChannelDescriptionChanged`) |
+| `client.on_channel_password_changed(handler)` | Fires on `notifychannelpasswordchanged` (`Event::ChannelPasswordChanged`) |
+| `client.on_channel_subscribed(handler)`   | Fires on `notifychannelsubscribed` (`Event::ChannelSubscribed`) |
+| `client.on_channel_unsubscribed(handler)` | Fires on `notifychannelunsubscribed` (`Event::ChannelUnsubscribed`); the channel's clients (except self) are dropped first |
+| `client.on_kicked(handler)`               | Fires on self channel kick (`reason_id=4`), server kick (`reason_id=5`), or server ban (`reason_id=6`) (`Event::Kicked(KickedEvent)`) |
 | `client.on_poked(handler)`                | Fires when poked by a client       |
 | `client.on_voice_data(handler)`           | Fires serially with `Event::VoiceData(VoiceData)` (incl. `seq`, `whisper`, `received_at`, and 0-byte end-of-speech tail frames) |
 | `client.on_plugin_command(handler)`       | Fires on a plugin command (`send_plugin_command`) |
 | `client.on_raw_notification(handler)`     | Fires on unmodeled `notify*` messages (`Event::RawNotification`) |
 
-Directory snapshots are coalesced and delivered serially per handler. A slow
-handler retains only the newest pending state. The live directory cache is
-bounded in both entry count and total text storage. `DirectorySnapshot.truncated`
-is true when a row was rejected by those limits. `directory_snapshot()` returns
-`None` until the welcome stream finishes; use `wait_directory_ready()` first to
-wait for a complete snapshot.
+### View & Client Roster Lifecycle
 
-`ClientInfo` carries live client state alongside identity: `away`,
-`away_message`, `input_muted`, `output_muted`, `channel_commander`,
-`is_streaming` and `avatar_hash`. Each is `Option`-typed: `None` means the server has not reported
-the flag yet (or for `avatar_hash`, `client_flag_avatar` was absent or empty), which is distinct from a reported `Some(false)`. Mute, away, avatar, and
-streaming updates arrive through `notifyclientupdated`, are reflected in later
-snapshots, and dispatch `client_updated` events carrying the fresh record (without falling into `Event::RawNotification`).
-Welcome traffic is reconciled against live events: updates that arrive
-before a client's row are replayed once the row inserts the client, and
-clients an enterview introduced or a left view removed are never replaced
-or resurrected by a late row.
+The channel tree and visible client roster are maintained in a single `ViewStore` matching `teamspeak-js`:
+
+- **Lifecycle (`ViewStatus`)**: starts `Empty`, enters `Loading` on `connect()` (clearing any prior session), transitions to `Live` when `channellistfinished` arrives while connected (building the channel tree, emitting `Event::ViewReady`, and unblocking `wait_view_ready()`), and transitions to `Stale` on disconnect or server removal (retaining the last known channels and clients; `wait_view_ready()` returns `Err(Error::NotConnected)` or `Err(Error::Removed(RemovedError))`). `view_revision()` increases monotonically across mutations and reconnects.
+- **Loading silence**: `Event::ViewChanged` is silent during `Empty` and `Loading` (never fired before `ViewReady`); once `Live` or `Stale`, any view mutation emits `Event::ViewChanged` once per packet.
+- **7 roster mutation paths**: the client roster is updated only by `notifycliententerview`, `notifyclientmoved`, `notifyclientupdated` (unknown `clid` is never inserted, though the event is still emitted with `current: None`), `notifyclientchannelgroupchanged` (only when the client is currently in `channel_id`), `notifyclientleftview`, `notifychannelunsubscribed` (drops clients in that channel except self), and `connect()` (`reset`). `notifyservergroupclientadded` / `notifyservergroupclientdeleted` emit typed events only and never mutate roster `server_groups`.
+- **Self identity & removal**: self `clid` comes strictly from `initserver`'s `aclid` (`1..=u16::MAX`), and `current_nickname()` tracks server renames on self enter/update. Notifications with `clid == 0` are ignored by typed handlers and forwarded as `Event::RawNotification`. Self channel kicks (`reason_id == 4`) emit `Event::Kicked` from `ClientMoved` while staying connected; self server kicks (`reason_id == 5`) and bans (`reason_id == 6`, with `ban_duration_ms`) emit `Event::Kicked` from `ClientLeave`, and any self `ClientLeave` closes the connection with `Error::Removed(RemovedError)`.
+- **Ordered serial delivery**: all client events, channel events, `ViewReady`, `ViewChanged`, and `Kicked` share one ordered FIFO serial dispatcher (bounded at 4096 queued items). The view write lock is released before events are enqueued, so calling `client.clients()` / `client.client(id)` / `client.channels()` synchronously inside any event handler never deadlocks and always sees the post-update view.
+
+`ClientInfo` models the full JS `ClientEntry` field set (`id`, `nickname`, `channel_id`, `database_id`, `r#type`, plus 40 optional attributes including `uid`, `server_groups: Option<Vec<u64>>`, `away`, `away_message`, `input_muted`, `output_muted`, `channel_commander`, `talk_power`, `is_requesting_talk`, `talk_requested_at_ms`, `icon_id`, `avatar_hash`, `is_streaming`, etc.). `ClientChanges` uses the three-state `Patch<T>` (`Unchanged` / `Clear` / `Set(T)`) for clearable attributes (`client_icon_id=0`, `client_flag_avatar=`, `client_talk_request=0`, etc.), paired with `apply_client_changes(&info, &changes)`. `ClientUpdatedEvent` provides `id`, `changes`, `invoker_*`, and `current: Option<ClientInfo>`.
 
 Raw notifications (`Event::RawNotification`) are delivered serially per
 handler in strict FIFO dispatch order, ensuring sequential delivery of
@@ -75,16 +83,15 @@ Channel lifecycle notifications are typed events (mirroring JS `channelCreated`,
 `channelEdited`, `channelMoved`, `channelDeleted`, `channelDescriptionChanged`,
 `channelPasswordChanged`, `channelSubscribed`, `channelUnsubscribed`) and no
 longer fall into `Event::RawNotification`.
-They are dispatched after the live directory applied the change, so
-`directory_snapshot()` read from a handler already reflects it; each kind is
-delivered serially per handler (bounded at 1024 queued events, oldest dropped).
+They are dispatched after the live view applied the change, so
+`client.channels()` / `client.channel(id)` read from a handler already reflect it.
 `ChannelCreatedEvent.channel` is the record parsed from the notification and
 `changes` holds the raw `channel_*` properties; `ChannelEditedEvent.changes`
 carries only the properties the edit sent. The server's answer to
 `channelgetdescription` (`notifychanneledited` with reason 9 and no invoker) is
 not an edit: it stays on the raw catch-all. `ChannelDeletedEvent.previous` is
-the channel as the directory held it just before deletion, `None` before the
-directory is ready or when it did not hold the channel.
+the channel as the view held it just before deletion, `None` before the
+view is `Live` or when it did not hold the channel.
 
 The channel tree follows the JS `ChannelTree` rules exactly:
 
@@ -93,7 +100,7 @@ The channel tree follows the JS `ChannelTree` rules exactly:
   the predecessor each names (`channel_order`); a missing or repeated
   predecessor follows in arrival order, an unknown or self parent goes to the
   top level, and channels that are their own ancestors are hung at the top.
-- Channel events are applied only once the directory is ready; ones that
+- Channel events are applied only once the view is `Live`; ones that
   arrive during the welcome are dispatched but not applied.
 - A created channel starts from the server's defaults for a new channel
   (`channel_flag_password=0`, `channel_codec=4`, `channel_icon_id=0`, …) with
@@ -108,7 +115,7 @@ The channel tree follows the JS `ChannelTree` rules exactly:
 - A delete removes the channel and anything still below it.
 - `order` is always derived from position: the id of the previous sibling.
 - `notifychannelunsubscribed` drops every client in that channel except this
-  client from the directory (the server does not announce they left).
+  client from the view roster (the server does not announce they left).
 
 When the server ends an established session with error 3329 (banned), the
 `Disconnected` event carries that `Error::ServerError` as its cause instead of
@@ -126,8 +133,14 @@ When the server ends an established session with error 3329 (banned), the
 | `listChannels(client)`                                 | List all channels                          |
 | `getChannelInfo(client, channelId)` / `client.get_channel_info(channel_id)` | Get detailed channel configuration and description |
 | `getChannelDescription(client, channelId)` / `client.get_channel_description(channel_id)` | Fetch a channel's description via `channelgetdescription` |
-| `listClients(client)`                                  | List all connected clients                 |
-| `client.directory_snapshot()`                          | Read the complete channel/client directory |
+| `subscribeChannel(client, channelId)` / `client.subscribe_channel(channel_id)` | Subscribe to a single channel (`channelsubscribe`, errors returned verbatim) |
+| `unsubscribeChannel(client, channelId)` / `client.unsubscribe_channel(channel_id)` | Unsubscribe from a single channel (`channelunsubscribe`) |
+| `subscribeAllChannels(client)` / `client.subscribe_all_channels()` | Subscribe to all channels on the server (`channelsubscribeall`) |
+| `unsubscribeAllChannels(client)` / `client.unsubscribe_all_channels()` | Unsubscribe from all channels except current (`channelunsubscribeall`) |
+| `listClients(client, options)` / `client.list_clients(options)` | List online clients with `ClientListOptions` (default `-uid`) |
+| `findClients(client, pattern, options)` / `client.find_clients(pattern, options)` | Search online clients (`clientfind`, optional `-cid` / `-chuid`; 512/1281 -> empty) |
+| `getClientUidInfoById(client, clid)` / `client.get_client_uid_info_by_id(clid)` | Cross-channel lookup of UID, nickname, and myTS ID by `clid` (`clientgetuidfromclid`) |
+| `getClientIds(client, uid)` / `client.get_client_ids(uid)` | Cross-channel lookup of online `clid`s by UID (`clientgetids`; 1281 -> empty) |
 | `getClientInfo(client, clid)`                          | Get detailed client information            |
 | `getServerInfo(client)` / `client.get_server_info()`   | Query `serverinfo`, merge non-counter properties into cache, and return `ServerInfo` |
 | `getServerVariables(client)` / `client.get_server_variables()` | Query `servergetvariables`, merge non-counter properties, and return updated `ServerInfo` |
@@ -201,7 +214,7 @@ When the server ends an established session with error 3329 (banned), the
 
 启用 `features = ["open-protocol"]` 后导出 `tsclient_rs::open_protocol` 模块，提供两层接口（详见 [OpenProtocol Specification](open-protocol.md)）：
 
-- **异步托管层 `OpenProtocolHandle::attach(&client, config)`**：在 `connect()` 前后均可挂载，自动注册 `on_connected` / `on_directory_snapshot` / `on_client_enter` / `on_client_leave` / `on_client_moved` / `on_plugin_command` / `on_disconnected`，非阻塞派发 `announce`、`announce_ack` 与 `list_ack`，支持建连单次全服单向公告（`server_announce_on_join`）与跨频道低速背景探测（`auto_discover_peers`，收到对端 `announce` 自动从探测队列剔除，遇服务端 `524` 防洪错误立即熔断清空队列），并内置自回显过滤、防抖、冷却、全局令牌桶、单次重试与 TS3 转义线缆包长（`< 1024` 字节）裁剪；提供 `announce()`、`set_commands(...)`、`query_peer(clid, uid)`、`fetch_commands(clid, uid)`、`peer_identity(uid)`、`peer_commands(uid)`、`subscribe()`。
+- **异步托管层 `OpenProtocolHandle::attach(&client, config)`**：在 `connect()` 前后均可挂载，自动注册 `on_connected` / `on_view_ready` / `on_view_changed` / `on_client_enter` / `on_client_leave` / `on_client_moved` / `on_plugin_command` / `on_disconnected`（`on_view_changed` 扫描对端集合保持幂等，无关属性刷新不重复探测；发送者不在视图名册中的 `plugincmd` 仍零过滤正常处理），非阻塞派发 `announce`、`announce_ack` 与 `list_ack`，支持建连单次全服单向公告（`server_announce_on_join`）与跨频道低速背景探测（`auto_discover_peers`，收到对端 `announce` 自动从探测队列剔除，遇服务端 `524` 防洪错误立即熔断清空队列），并内置自回显过滤、防抖、冷却、全局令牌桶、单次重试与 TS3 转义线缆包长（`< 1024` 字节）裁剪；提供 `announce()`、`set_commands(...)`、`query_peer(clid, uid)`、`fetch_commands(clid, uid)`、`peer_identity(uid)`、`peer_commands(uid)`、`subscribe()`。
 - **无 IO 核心引擎 `OpenProtocolEngine`**：纯同步状态机，接收连接/换房/目录/进出/入站事件与定时器回调，返回 `EngineEffects`（出站指令、定时请求与变更事件），便于嵌入单线程 Actor 或自定义事件循环。
 
 ## TS6 屏幕共享控制面（可选 feature `stream` 及核心补齐）
@@ -210,7 +223,7 @@ When the server ends an established session with error 3329 (banned), the
 
 ### 核心层常驻能力（无需额外 feature）
 
-- **`ClientInfo.is_streaming: Option<bool>`**：在目录解析、欢迎行、`clientlist`（`list_clients`）、`notifycliententerview` 与 `notifyclientupdated` 中解析 `client_is_streaming`，区分字段缺失（`None`）与显式 `0`（`Some(false)`）。
+- **`ClientInfo.is_streaming: Option<bool>`**：在 `clientlist`（`list_clients`）、`notifycliententerview` 与 `notifyclientupdated` 中解析 `client_is_streaming`，区分字段缺失（`None`）与显式 `0`（`Some(false)`）。
 - **服务端能力扩展**：`ServerInfo.extensions` 保留去重后的 `virtualserver_capability_extensions` 列表；提供 `ServerInfo::capability_extensions()`、`ServerInfo::has_capability_extension(name)`、`ServerInfo::supports_stream_p2p()`，以及 `parse_capability_extensions` / `STREAM_P2P_EXTENSION`。
 - **关联响应与错误码**：`CommandTracker` 将 `setupstream` 与带匹配 `return_code` 的 `notifystreamstarted` 关联；`ErrorCode` 提供 `CommandNotFound (0x0100)`、`StreamNotFound (0x1603)`、`StreamNotParticipating (0x1604)`、`StreamAlreadyJoined (0x1606)`、`StreamJoinRequestRedacted (0x1607)`，并可通过 `ServerError::{code, error_code}` 与 `Error::{server_error_code, error_code, is_server_error_code}` 查询。
 
@@ -221,5 +234,5 @@ When the server ends an established session with error 3329 (banned), the
 - **入口与挂载**：`Streams::new(&client, StreamsOptions { remember_denied })` 独立挂载至 `Client`，提供 `supported()`、`list()`、`get(id)`、`refresh_client(client_id)`、`subscribe()`（`StreamsEvent::{Started, Updated, Stopped, ViewerJoined, ViewerLeft, Error, Warning}`）、`publish(PublishOptions)`、`watch(WatchTarget, WatchOptions)` 与 `dispose()`。
 - **句柄类型**：`PublishedStream`（`id`、`info`、`ended`、`viewers()`、`stop(reason)` 即使在非 5635 错误下也清理本地流状态、`subscribe()` 接收 `PublishedStreamEvent::{Request, Ended}`）、`JoinRequest`（`viewer()`、`message()`、`state()`、`accept(offer, message) -> ViewerPeer`、`deny(reason)`、`subscribe()`）、`ViewerPeer`（`send_offer`、`send_candidate`、`send_signal`、`close` 纯本地关闭、`kick(reason)` 发送 `removeclientfromstream` 并忽略非致命错误后关闭、`subscribe()` / `closed()` / `stream_id()` / `client_id()`）与 `StreamView`（`offer()`、`answer(sdp)`、`send_candidate`、`send_signal`、`leave`、`subscribe()` / `closed()`）。
 - **数据结构**：`StreamInfo`（`id`、`client_id`、`name`、`source`、`audio`、`bitrate`、`accessibility`、`transport`、`viewer_limit`、`viewers`）、`ViewerIdentity`、`IceCandidate`、`RawSignal`，以及 `PublishOptions` / `WatchOptions` / `StreamsOptions` / `WatchTarget`。对端信令经 `PeerEvent::{Offer, Answer, Candidate, Signal, Closed}` 派发；`StreamEndCause`、`PeerCloseCause` 与 `JoinRequestCloseCause` 分别标注流、信令对端与观看申请的关闭原因。
-- **协议校验与发现**：全部通过带 `return_code` 与限流重试的 `exec_command` 通道发送，发送前按转义后 UTF-8 字节检查 `MAX_COMMAND_LINE_BYTES = 9_150`；使用 `has_audio_section(sdp)` 在缺失 `m=audio` 时发出 `StreamWarningCode::OfferWithoutAudio` 警告；覆盖构造已连接扫描、`DirectorySnapshot`、`ClientEnter`/`ClientUpdated` 及 `NotificationOverflow` 自动发现。`client_is_streaming` 清除后进入 2s（`GONE_GRACE_MS = 2000`）宽限：收到 `notifystreamstopped` 按 `StreamEndCause::Server` 立即结束，超时未收到才按 `Gone` 清理；本端 `clid` 与本地正在发布的流不受 `Gone` 清理。`parse_signal` 宽松接受 `answer` / `sdp`、字符串或对象形式的 offer，以及数字或数字字符串形式的 `mid` / `mLine`，无法识别的载荷以 `RawSignal` 透传；发送 candidate 时省略为 `None` 的 `sdp_mid` / `sdp_m_line_index`。
+- **协议校验与发现**：全部通过带 `return_code` 与限流重试的 `exec_command` 通道发送，发送前按转义后 UTF-8 字节检查 `MAX_COMMAND_LINE_BYTES = 9_150`；使用 `has_audio_section(sdp)` 在缺失 `m=audio` 时发出 `StreamWarningCode::OfferWithoutAudio` 警告；覆盖构造已连接扫描、`ViewReady` / `ViewChanged`、`ClientEnter` / `ClientUpdated` 及 `NotificationOverflow` 自动发现。`client_is_streaming` 清除后进入 2s（`GONE_GRACE_MS = 2000`）宽限：收到 `notifystreamstopped` 按 `StreamEndCause::Server` 立即结束，超时未收到才按 `Gone` 清理；本端 `clid` 与本地正在发布的流不受 `Gone` 清理。`parse_signal` 宽松接受 `answer` / `sdp`、字符串或对象形式的 offer，以及数字或数字字符串形式的 `mid` / `mLine`，无法识别的载荷以 `RawSignal` 透传；发送 candidate 时省略为 `None` 的 `sdp_mid` / `sdp_m_line_index`。
 - **错误**：`StreamError::{Unsupported, JoinDenied, PayloadTooLarge, Ended, TransportUnsupported, NotConnected, Disposed, Aborted, InvalidOption, Client}`；`server_error_code()` 与 `is_server_error_code(ErrorCode)` 用于匹配服务端数字错误码。

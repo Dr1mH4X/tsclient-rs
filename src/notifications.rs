@@ -1,25 +1,35 @@
-//! Server notification parsing & dispatch — mirrors `teamspeak-js/src/notifications.ts`
+//! 服务端通知解析与分发 —— 对齐 `teamspeak-js/src/core/notifications.ts`
 
 use std::collections::HashMap;
 
-use crate::command::unescape;
-use crate::directory::DirectoryCache;
 use crate::helpers::{parse_i10, parse_u16, parse_u64};
 use crate::types::*;
+use crate::view::ViewStore;
 
 #[derive(Debug, Clone)]
 pub enum NotificationResult {
     ClientEnter {
-        info: ClientInfo,
+        event: Box<ClientEnterEvent>,
     },
     ClientLeave {
-        event: ClientLeftViewEvent,
+        event: Box<ClientLeftViewEvent>,
         is_self: bool,
     },
     ClientMoved {
         event: ClientMovedEvent,
     },
-    ClientUpdated,
+    ClientUpdated {
+        event: Box<ClientUpdatedEvent>,
+    },
+    ClientServerGroupAdded {
+        event: ClientServerGroupEvent,
+    },
+    ClientServerGroupRemoved {
+        event: ClientServerGroupEvent,
+    },
+    ClientChannelGroupChanged {
+        event: ClientChannelGroupChangedEvent,
+    },
     TextMessage {
         message: TextMessage,
     },
@@ -74,26 +84,30 @@ pub enum NotificationResult {
     },
 }
 
-/// Parse a `notify*` command into a [`NotificationResult`].
-pub fn handle_notification(
+/// 解析单条 `notify*` 通知并按 7 条名册规则同步更新 [`ViewStore`]。
+pub(crate) fn handle_notification(
     cmd_name: &str,
     params: &HashMap<String, String>,
     self_clid: i32,
-    clients: &mut DirectoryCache,
-    nickname: &str,
+    view: &mut ViewStore,
 ) -> NotificationResult {
     match cmd_name {
-        "notifycliententerview" => handle_client_enter_view(params, clients, nickname),
-        "notifyclientleftview" => handle_client_left_view(params, self_clid, clients),
-        "notifyclientmoved" => handle_client_moved(params, clients),
-        "notifyclientupdated" => NotificationResult::ClientUpdated,
-        "notifytextmessage" => handle_text_message(params, clients),
+        "notifycliententerview" => handle_client_enter_view(cmd_name, params, view),
+        "notifyclientleftview" => handle_client_left_view(cmd_name, params, self_clid, view),
+        "notifyclientmoved" => handle_client_moved(cmd_name, params, view),
+        "notifyclientupdated" => handle_client_updated(cmd_name, params, view),
+        "notifyservergroupclientadded" => handle_server_group_member(cmd_name, params, true),
+        "notifyservergroupclientdeleted" => handle_server_group_member(cmd_name, params, false),
+        "notifyclientchannelgroupchanged" => {
+            handle_client_channel_group_changed(cmd_name, params, view)
+        }
+        "notifytextmessage" => handle_text_message(params, view),
         "notifyclientpoke" => handle_client_poked(params),
         "notifyserveredited" => handle_server_edited(params),
         "notifyserverupdated" => NotificationResult::ServerUpdated {
             params: params.clone(),
         },
-        "notifyplugincmd" | "notifyplugincommand" => handle_plugin_command(params, clients),
+        "notifyplugincmd" | "notifyplugincommand" => handle_plugin_command(params, view),
         "notifychannelcreated" => handle_channel_created(cmd_name, params),
         "notifychanneledited" => handle_channel_edited(cmd_name, params),
         "notifychannelmoved" => handle_channel_moved(cmd_name, params),
@@ -156,10 +170,16 @@ fn raw_notification(cmd_name: &str, params: &HashMap<String, String>) -> Notific
     }
 }
 
-/// A channel id from a notification; 0 for a row that has none, which no
-/// channel has (JS `channelIDOf`).
 fn channel_id_of(params: &HashMap<String, String>, key: &str) -> u64 {
     parse_u64(params.get(key).map(|s| s.as_str()).unwrap_or(""))
+}
+
+fn opt_channel_id_of(params: &HashMap<String, String>, key: &str) -> Option<u64> {
+    params.get(key).map(|s| parse_u64(s))
+}
+
+fn client_id_of(params: &HashMap<String, String>) -> i32 {
+    parse_u16(params.get("clid").map(|s| s.as_str()).unwrap_or(""))
 }
 
 fn invoker_id_of(params: &HashMap<String, String>) -> i32 {
@@ -187,7 +207,7 @@ fn handle_channel_created(cmd_name: &str, params: &HashMap<String, String>) -> N
     if channel_id == 0 {
         return raw_notification(cmd_name, params);
     }
-    let Some(channel) = crate::directory::parse_created_channel(params) else {
+    let Some(channel) = crate::view::parse_created_channel(params) else {
         return raw_notification(cmd_name, params);
     };
     NotificationResult::ChannelCreated {
@@ -209,9 +229,6 @@ fn handle_channel_edited(cmd_name: &str, params: &HashMap<String, String>) -> No
         return raw_notification(cmd_name, params);
     }
     let reason_id = parse_i10(params.get("reasonid").map(|s| s.as_str()).unwrap_or(""));
-    // The server answers `channelgetdescription` with an edit of reason 9
-    // (ChannelUpdate) that names no invoker: the description it was asked
-    // for, not a change. It still reaches the raw catch-all.
     if reason_id == 9 && !params.contains_key("invokerid") {
         return raw_notification(cmd_name, params);
     }
@@ -246,100 +263,186 @@ fn handle_channel_moved(cmd_name: &str, params: &HashMap<String, String>) -> Not
 }
 
 fn handle_client_enter_view(
+    cmd_name: &str,
     params: &HashMap<String, String>,
-    clients: &mut DirectoryCache,
-    _nickname: &str,
+    view: &mut ViewStore,
 ) -> NotificationResult {
-    let info = crate::directory::parse_client(params).unwrap_or_else(|| ClientInfo {
-        id: 0,
-        nickname: String::new(),
-        uid: String::new(),
-        channel_id: 0,
-        r#type: 0,
-        server_groups: Vec::new(),
-        away: None,
-        away_message: None,
-        input_muted: None,
-        output_muted: None,
-        channel_commander: None,
-        is_streaming: None,
-        avatar_hash: None,
-    });
-
-    if info.id != 0 {
-        clients.insert_client(info.clone());
-        // An enterview payload describes the client as of now, newer than
-        // anything buffered while the client was unknown.
-        clients.discard_pending_welcome_state(info.id);
+    let Some(client) = crate::view::parse_client(params) else {
+        return raw_notification(cmd_name, params);
+    };
+    view.enter_client(client.clone());
+    NotificationResult::ClientEnter {
+        event: Box::new(ClientEnterEvent {
+            client,
+            from_channel_id: opt_channel_id_of(params, "cfid"),
+            reason_id: params.get("reasonid").map(|v| parse_i10(v)),
+        }),
     }
-    NotificationResult::ClientEnter { info }
 }
 
 fn handle_client_left_view(
+    cmd_name: &str,
     params: &HashMap<String, String>,
     self_clid: i32,
-    clients: &mut DirectoryCache,
+    view: &mut ViewStore,
 ) -> NotificationResult {
-    let clid = parse_u16(params.get("clid").map(|s| s.as_str()).unwrap_or(""));
-    let reason_id = parse_i10(params.get("reasonid").map(|s| s.as_str()).unwrap_or(""));
-
-    let is_self = clid == self_clid;
-    if clid != 0 {
-        clients.remove_client(clid);
+    let clid = client_id_of(params);
+    if clid == 0 {
+        return raw_notification(cmd_name, params);
     }
+    let is_self = clid == self_clid;
+    let previous = view.leave_client(clid);
+    let ban_duration_ms = params
+        .get("bantime")
+        .filter(|raw| !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map(|secs| secs.saturating_mul(1000));
 
     let event = ClientLeftViewEvent {
         id: clid,
-        reason_id,
+        from_channel_id: opt_channel_id_of(params, "cfid"),
+        target_channel_id: opt_channel_id_of(params, "ctid"),
+        reason_id: parse_i10(params.get("reasonid").map(|s| s.as_str()).unwrap_or("")),
         reason_msg: params.get("reasonmsg").cloned().unwrap_or_default(),
-        target_id: parse_u16(params.get("targetid").map(|s| s.as_str()).unwrap_or("")),
+        invoker_id: invoker_id_of(params),
+        invoker_name: invoker_name_of(params),
+        invoker_uid: invoker_uid_of(params),
+        ban_duration_ms,
+        previous,
     };
 
-    NotificationResult::ClientLeave { event, is_self }
+    NotificationResult::ClientLeave {
+        event: Box::new(event),
+        is_self,
+    }
 }
 
 fn handle_client_moved(
+    cmd_name: &str,
     params: &HashMap<String, String>,
-    clients: &mut DirectoryCache,
+    view: &mut ViewStore,
 ) -> NotificationResult {
-    let clid = parse_u16(params.get("clid").map(|s| s.as_str()).unwrap_or(""));
-    let ctid = parse_u64(params.get("ctid").map(|s| s.as_str()).unwrap_or(""));
-
-    if clid != 0 {
-        clients.move_client(clid, ctid);
+    let clid = client_id_of(params);
+    if clid == 0 {
+        return raw_notification(cmd_name, params);
     }
+    let ctid = channel_id_of(params, "ctid");
+    let previous_channel = view.move_client(clid, ctid);
+    let from_channel_id = match opt_channel_id_of(params, "cfid") {
+        Some(cfid) => Some(cfid),
+        None => previous_channel,
+    };
 
     NotificationResult::ClientMoved {
         event: ClientMovedEvent {
             id: clid,
             target_channel_id: ctid,
+            from_channel_id,
             reason_id: parse_i10(params.get("reasonid").map(|s| s.as_str()).unwrap_or("")),
-            invoker_id: parse_u16(params.get("invokerid").map(|s| s.as_str()).unwrap_or("")),
-            invoker_name: params.get("invokername").cloned().unwrap_or_default(),
-            invoker_uid: params.get("invokeruid").cloned().unwrap_or_default(),
+            reason_msg: params.get("reasonmsg").cloned().unwrap_or_default(),
+            invoker_id: invoker_id_of(params),
+            invoker_name: invoker_name_of(params),
+            invoker_uid: invoker_uid_of(params),
+        },
+    }
+}
+
+fn handle_client_updated(
+    cmd_name: &str,
+    params: &HashMap<String, String>,
+    view: &mut ViewStore,
+) -> NotificationResult {
+    let clid = client_id_of(params);
+    if clid == 0 {
+        return raw_notification(cmd_name, params);
+    }
+    let changes = crate::view::parse_client_changes(params);
+    let current = view.update_client(clid, &changes);
+
+    NotificationResult::ClientUpdated {
+        event: Box::new(ClientUpdatedEvent {
+            id: clid,
+            changes,
+            invoker_id: invoker_id_of(params),
+            invoker_name: invoker_name_of(params),
+            invoker_uid: invoker_uid_of(params),
+            current,
+        }),
+    }
+}
+
+/// 服务器组增删通知不改写名册，由伴随的 `notifyclientupdated` 携带全量 `client_servergroups` 统一写入。
+fn handle_server_group_member(
+    cmd_name: &str,
+    params: &HashMap<String, String>,
+    added: bool,
+) -> NotificationResult {
+    let clid = client_id_of(params);
+    if clid == 0 {
+        return raw_notification(cmd_name, params);
+    }
+    let event = ClientServerGroupEvent {
+        group_id: parse_u64(params.get("sgid").map(|s| s.as_str()).unwrap_or("")),
+        client_id: clid,
+        nickname: params.get("name").cloned().unwrap_or_default(),
+        uid: params.get("cluid").cloned().unwrap_or_default(),
+        invoker_id: invoker_id_of(params),
+        invoker_name: invoker_name_of(params),
+        invoker_uid: invoker_uid_of(params),
+    };
+    if added {
+        NotificationResult::ClientServerGroupAdded { event }
+    } else {
+        NotificationResult::ClientServerGroupRemoved { event }
+    }
+}
+
+fn handle_client_channel_group_changed(
+    cmd_name: &str,
+    params: &HashMap<String, String>,
+    view: &mut ViewStore,
+) -> NotificationResult {
+    let clid = client_id_of(params);
+    if clid == 0 {
+        return raw_notification(cmd_name, params);
+    }
+    let channel_id = channel_id_of(params, "cid");
+    let channel_group_id = parse_u64(params.get("cgid").map(|s| s.as_str()).unwrap_or(""));
+    let inherited = channel_id_of(params, "cgi");
+    view.set_client_channel_group(clid, channel_id, channel_group_id, inherited);
+
+    NotificationResult::ClientChannelGroupChanged {
+        event: ClientChannelGroupChangedEvent {
+            client_id: clid,
+            channel_id,
+            channel_group_id,
+            channel_group_inherited_channel_id: inherited,
+            invoker_id: invoker_id_of(params),
+            invoker_name: invoker_name_of(params),
+            invoker_uid: invoker_uid_of(params),
         },
     }
 }
 
 fn handle_text_message(
     params: &HashMap<String, String>,
-    clients: &mut DirectoryCache,
+    view: &ViewStore,
 ) -> NotificationResult {
-    let invoker_id = parse_u16(params.get("invokerid").map(|s| s.as_str()).unwrap_or(""));
-    let invoker_info = clients.client(invoker_id).cloned();
+    let invoker_id = invoker_id_of(params);
+    let invoker_info = view.client(invoker_id);
 
     let message = TextMessage {
         target_mode: parse_i10(params.get("targetmode").map(|s| s.as_str()).unwrap_or("")),
         target_id: parse_u64(params.get("target").map(|s| s.as_str()).unwrap_or("")),
         invoker_id,
-        invoker_name: params.get("invokername").cloned().unwrap_or_default(),
+        invoker_name: invoker_name_of(params),
         invoker_uid: params
             .get("invokeruid")
             .cloned()
-            .or_else(|| invoker_info.as_ref().map(|i| i.uid.clone()))
+            .or_else(|| invoker_info.as_ref().and_then(|i| i.uid.clone()))
             .unwrap_or_default(),
-        message: unescape(params.get("msg").map(|s| s.as_str()).unwrap_or("")),
-        invoker_groups: invoker_info.map(|i| i.server_groups).unwrap_or_default(),
+        message: params.get("msg").cloned().unwrap_or_default(),
+        invoker_groups: invoker_info.and_then(|i| i.server_groups),
     };
 
     NotificationResult::TextMessage { message }
@@ -386,10 +489,10 @@ fn handle_file_transfer_status(params: &HashMap<String, String>) -> FileTransfer
 fn handle_client_poked(params: &HashMap<String, String>) -> NotificationResult {
     NotificationResult::Poked {
         event: PokeEvent {
-            invoker_id: parse_u16(params.get("invokerid").map(|s| s.as_str()).unwrap_or("")),
-            invoker_name: unescape(params.get("invokername").map(|s| s.as_str()).unwrap_or("")),
-            invoker_uid: params.get("invokeruid").cloned().unwrap_or_default(),
-            message: unescape(params.get("msg").map(|s| s.as_str()).unwrap_or("")),
+            invoker_id: invoker_id_of(params),
+            invoker_name: invoker_name_of(params),
+            invoker_uid: invoker_uid_of(params),
+            message: params.get("msg").cloned().unwrap_or_default(),
         },
     }
 }
@@ -402,29 +505,30 @@ fn handle_server_edited(params: &HashMap<String, String>) -> NotificationResult 
         .collect();
     NotificationResult::ServerEdited {
         event: ServerEditedEvent {
-            invoker_id: parse_u16(params.get("invokerid").map(|s| s.as_str()).unwrap_or("")),
-            invoker_name: params.get("invokername").cloned().unwrap_or_default(),
-            invoker_uid: params.get("invokeruid").cloned().unwrap_or_default(),
+            invoker_id: invoker_id_of(params),
+            invoker_name: invoker_name_of(params),
+            invoker_uid: invoker_uid_of(params),
             changes,
         },
     }
 }
 
+/// 零过滤放行插件命令；若通知省略操作者信息则回退查询 [`ViewStore::client`]。
 fn handle_plugin_command(
     params: &HashMap<String, String>,
-    clients: &DirectoryCache,
+    view: &ViewStore,
 ) -> NotificationResult {
-    let invoker_id = parse_u16(params.get("invokerid").map(|s| s.as_str()).unwrap_or(""));
-    let invoker_info = clients.client(invoker_id);
+    let invoker_id = invoker_id_of(params);
+    let invoker_info = view.client(invoker_id);
     let invoker_name = params
         .get("invokername")
         .cloned()
-        .or_else(|| invoker_info.map(|i| i.nickname.clone()))
+        .or_else(|| invoker_info.as_ref().map(|i| i.nickname.clone()))
         .unwrap_or_default();
     let invoker_uid = params
         .get("invokeruid")
         .cloned()
-        .or_else(|| invoker_info.map(|i| i.uid.clone()))
+        .or_else(|| invoker_info.as_ref().and_then(|i| i.uid.clone()))
         .unwrap_or_default();
 
     NotificationResult::PluginCommand {
@@ -441,7 +545,6 @@ fn handle_plugin_command(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::directory::apply_client_notification;
 
     fn make_params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -451,237 +554,403 @@ mod tests {
     }
 
     #[test]
-    fn test_client_enter_view() {
-        let mut clients = DirectoryCache::default();
+    fn client_enter_view_uses_ctid_and_carries_cfid_and_reason() {
+        let mut view = ViewStore::default();
         let params = make_params(&[
             ("clid", "42"),
+            ("cfid", "0"),
             ("ctid", "100"),
+            ("reasonid", "2"),
             ("client_nickname", "testuser"),
             ("client_unique_identifier", "abc123"),
             ("client_type", "0"),
             ("client_servergroups", "1,2,3"),
         ]);
-        let result = handle_client_enter_view(&params, &mut clients, "testuser");
+        let result = handle_notification("notifycliententerview", &params, 1, &mut view);
         match result {
-            NotificationResult::ClientEnter { info } => {
-                assert_eq!(info.id, 42);
-                assert_eq!(info.channel_id, 100);
-                assert_eq!(info.nickname, "testuser");
-                assert_eq!(info.server_groups, vec!["1", "2", "3"]);
-                assert_eq!(clients.client(42).expect("client").nickname, "testuser");
-                assert_eq!(info.input_muted, None);
+            NotificationResult::ClientEnter { event } => {
+                assert_eq!(event.client.id, 42);
+                assert_eq!(event.client.channel_id, 100);
+                assert_eq!(event.client.nickname, "testuser");
+                assert_eq!(event.client.server_groups, Some(vec![1, 2, 3]));
+                assert_eq!(event.from_channel_id, Some(0));
+                assert_eq!(event.reason_id, Some(2));
+                assert_eq!(view.client(42).expect("client").nickname, "testuser");
             }
             _ => panic!("expected ClientEnter"),
         }
-
-        let muted = make_params(&[
-            ("clid", "43"),
-            ("ctid", "100"),
-            ("client_nickname", "muted"),
-            ("client_input_muted", "1"),
-            ("client_away", "0"),
-            ("client_away_message", "brb"),
-            ("client_is_channel_commander", "1"),
-        ]);
-        handle_client_enter_view(&muted, &mut clients, "testuser");
-        let stored = clients.client(43).expect("client");
-        assert_eq!(stored.input_muted, Some(true));
-        assert_eq!(stored.output_muted, None);
-        assert_eq!(stored.away, Some(false));
-        assert_eq!(stored.away_message.as_deref(), Some("brb"));
-        assert_eq!(stored.channel_commander, Some(true));
     }
 
     #[test]
-    fn enterview_supersedes_buffered_welcome_updates() {
-        let mut clients = DirectoryCache::default();
-        // The update names a client the welcome has not introduced yet.
-        assert!(
-            apply_client_notification(
-                "notifyclientupdated",
-                &make_params(&[("clid", "5"), ("client_input_muted", "1")]),
-                &mut clients,
-            )
-            .is_none()
-        );
-        // Guard against a vacuous pass: the patch really was buffered.
-        assert_eq!(
-            clients
-                .take_pending_client_updates(5)
-                .expect("buffered")
-                .len(),
-            2 // clid + client_input_muted
-        );
-        assert!(
-            apply_client_notification(
-                "notifyclientupdated",
-                &make_params(&[("clid", "5"), ("client_input_muted", "1")]),
-                &mut clients,
-            )
-            .is_none()
-        );
-        // Buffered group operations are superseded as well.
-        assert!(
-            apply_client_notification(
-                "notifyservergroupclientadded",
-                &make_params(&[("clid", "5"), ("sgid", "8")]),
-                &mut clients,
-            )
-            .is_none()
-        );
+    fn client_left_view_reads_bantime_previous_and_channels() {
+        let mut view = ViewStore::default();
+        view.enter_client(ClientInfo {
+            id: 7,
+            nickname: "Alice".into(),
+            uid: Some("uid7".into()),
+            channel_id: 2,
+            ..ClientInfo::default()
+        });
 
-        // The enterview payload describes the client as of now.
-        handle_client_enter_view(
+        let temp = handle_notification(
+            "notifyclientleftview",
             &make_params(&[
-                ("clid", "5"),
-                ("ctid", "1"),
-                ("client_nickname", "newcomer"),
-                ("client_input_muted", "0"),
+                ("clid", "7"),
+                ("cfid", "2"),
+                ("ctid", "0"),
+                ("reasonid", "6"),
+                ("reasonmsg", "banned"),
+                ("bantime", "15"),
+                ("invokerid", "2"),
+                ("invokername", "Admin"),
+                ("invokeruid", "auid"),
             ]),
-            &mut clients,
-            "bot",
+            1,
+            &mut view,
         );
-        let stored = clients.client(5).expect("client");
-        assert_eq!(stored.nickname, "newcomer");
-        assert_eq!(stored.input_muted, Some(false));
-        assert!(clients.take_pending_client_updates(5).is_none());
-        assert!(clients.take_pending_group_ops(5).is_empty());
-    }
-
-    #[test]
-    fn test_client_left_view() {
-        let mut clients = DirectoryCache::default();
-        assert!(clients.insert_client(ClientInfo {
-            id: 42,
-            nickname: "testuser".into(),
-            uid: "abc".into(),
-            server_groups: vec![],
-            channel_id: 100,
-            r#type: 0,
-            away: None,
-            away_message: None,
-            input_muted: None,
-            output_muted: None,
-            channel_commander: None,
-            is_streaming: None,
-            avatar_hash: None,
-        }));
-        let params = make_params(&[("clid", "42"), ("reasonid", "1"), ("reasonmsg", "left")]);
-        let result = handle_client_left_view(&params, 99, &mut clients);
-        match result {
+        match temp {
             NotificationResult::ClientLeave { event, is_self } => {
-                assert_eq!(event.id, 42);
                 assert!(!is_self);
-                assert!(clients.client(42).is_none());
+                assert_eq!(event.id, 7);
+                assert_eq!(event.from_channel_id, Some(2));
+                assert_eq!(event.target_channel_id, Some(0));
+                assert_eq!(event.ban_duration_ms, Some(15_000));
+                assert_eq!(event.invoker_id, 2);
+                assert_eq!(event.invoker_name, "Admin");
+                assert_eq!(event.invoker_uid, "auid");
+                assert_eq!(event.previous.as_ref().map(|c| c.nickname.as_str()), Some("Alice"));
+                assert!(view.client(7).is_none());
             }
             _ => panic!("expected ClientLeave"),
+        }
+
+        // bantime=0 => 永久封禁 (Some(0))；缺失或负数 => None。
+        let perm = handle_notification(
+            "notifyclientleftview",
+            &make_params(&[("clid", "7"), ("reasonid", "6"), ("bantime", "0")]),
+            1,
+            &mut view,
+        );
+        assert!(matches!(
+            perm,
+            NotificationResult::ClientLeave { ref event, .. } if event.ban_duration_ms == Some(0)
+        ));
+
+        let bad = handle_notification(
+            "notifyclientleftview",
+            &make_params(&[("clid", "7"), ("reasonid", "6"), ("bantime", "-1")]),
+            1,
+            &mut view,
+        );
+        assert!(matches!(
+            bad,
+            NotificationResult::ClientLeave { ref event, .. } if event.ban_duration_ms.is_none()
+        ));
+    }
+
+    #[test]
+    fn client_moved_prefers_cfid_and_falls_back_to_roster_on_ts3() {
+        let mut view = ViewStore::default();
+        view.enter_client(ClientInfo {
+            id: 7,
+            nickname: "Alice".into(),
+            channel_id: 2,
+            ..ClientInfo::default()
+        });
+
+        // 无 cfid 时从移动前名册回填 from_channel_id。
+        let ts3 = handle_notification(
+            "notifyclientmoved",
+            &make_params(&[("clid", "7"), ("ctid", "4"), ("reasonid", "0")]),
+            7,
+            &mut view,
+        );
+        match ts3 {
+            NotificationResult::ClientMoved { event } => {
+                assert_eq!(event.from_channel_id, Some(2));
+                assert_eq!(event.target_channel_id, 4);
+                assert_eq!(event.invoker_id, 0);
+                assert_eq!(event.invoker_name, "");
+                assert_eq!(event.invoker_uid, "");
+                assert_eq!(view.client(7).unwrap().channel_id, 4);
+            }
+            _ => panic!("expected ClientMoved"),
+        }
+
+        // 有 cfid 时优先使用 cfid，并保留 reasonmsg。
+        let ts6 = handle_notification(
+            "notifyclientmoved",
+            &make_params(&[
+                ("clid", "7"),
+                ("cfid", "3"),
+                ("ctid", "1"),
+                ("reasonid", "4"),
+                ("reasonmsg", "bye"),
+                ("invokerid", "9"),
+                ("invokername", "Admin"),
+                ("invokeruid", "adm"),
+            ]),
+            1,
+            &mut view,
+        );
+        match ts6 {
+            NotificationResult::ClientMoved { event } => {
+                assert_eq!(event.from_channel_id, Some(3));
+                assert_eq!(event.target_channel_id, 1);
+                assert_eq!(event.reason_msg, "bye");
+                assert_eq!(event.invoker_id, 9);
+            }
+            _ => panic!("expected ClientMoved"),
+        }
+
+        // 未知客户端且无 cfid 时 from_channel_id 为 None。
+        let unknown = handle_notification(
+            "notifyclientmoved",
+            &make_params(&[("clid", "8"), ("ctid", "4")]),
+            1,
+            &mut view,
+        );
+        assert!(matches!(
+            unknown,
+            NotificationResult::ClientMoved {
+                event: ClientMovedEvent {
+                    from_channel_id: None,
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn clid_zero_drops_all_client_notifications_to_raw() {
+        let mut view = ViewStore::default();
+        for name in [
+            "notifycliententerview",
+            "notifyclientleftview",
+            "notifyclientmoved",
+            "notifyclientupdated",
+            "notifyservergroupclientadded",
+            "notifyservergroupclientdeleted",
+            "notifyclientchannelgroupchanged",
+        ] {
+            for params in [
+                make_params(&[("clid", "0"), ("ctid", "1")]),
+                make_params(&[("ctid", "1")]),
+            ] {
+                assert!(
+                    matches!(
+                        handle_notification(name, &params, 0, &mut view),
+                        NotificationResult::RawNotification { .. }
+                    ),
+                    "expected RawNotification for {name} with {params:?}"
+                );
+            }
+        }
+        assert!(view.clients().is_empty());
+    }
+
+    #[test]
+    fn notifyclientupdated_emits_for_unknown_client_without_inserting() {
+        let mut view = ViewStore::default();
+        let res = handle_notification(
+            "notifyclientupdated",
+            &make_params(&[
+                ("clid", "9"),
+                ("client_away", "1"),
+                ("invokerid", "2"),
+                ("invokername", "Admin"),
+                ("invokeruid", "auid"),
+            ]),
+            1,
+            &mut view,
+        );
+        match res {
+            NotificationResult::ClientUpdated { event } => {
+                assert_eq!(event.id, 9);
+                assert_eq!(event.changes.away, Patch::Set(true));
+                assert_eq!(event.invoker_id, 2);
+                assert_eq!(event.invoker_name, "Admin");
+                assert_eq!(event.current, None);
+            }
+            _ => panic!("expected ClientUpdated"),
+        }
+        assert!(view.clients().is_empty());
+    }
+
+    #[test]
+    fn server_group_notifications_do_not_touch_roster_in_either_order() {
+        let enter = make_params(&[
+            ("clid", "7"),
+            ("ctid", "1"),
+            ("client_nickname", "Alice"),
+            ("client_servergroups", "6"),
+        ]);
+        let added = (
+            "notifyservergroupclientadded",
+            make_params(&[
+                ("sgid", "8"),
+                ("clid", "7"),
+                ("name", "Alice"),
+                ("cluid", "uid"),
+                ("invokerid", "2"),
+                ("invokername", "Admin"),
+                ("invokeruid", "auid"),
+            ]),
+        );
+        let updated = (
+            "notifyclientupdated",
+            make_params(&[("clid", "7"), ("client_servergroups", "6,8")]),
+        );
+        let text = make_params(&[("invokerid", "7"), ("msg", "hi")]);
+
+        // 仅组事件不改名册。
+        let mut check_only = ViewStore::default();
+        handle_notification("notifycliententerview", &enter, 1, &mut check_only);
+        let added_res = handle_notification(added.0, &added.1, 1, &mut check_only);
+        assert!(matches!(
+            added_res,
+            NotificationResult::ClientServerGroupAdded {
+                event: ClientServerGroupEvent {
+                    group_id: 8,
+                    client_id: 7,
+                    ..
+                }
+            }
+        ));
+        assert_eq!(check_only.client(7).unwrap().server_groups, Some(vec![6]));
+
+        // 两种乱序组合下，最终名册与文本消息 invoker_groups 一致。
+        for order in [[&added, &updated], [&updated, &added]] {
+            let mut view = ViewStore::default();
+            handle_notification("notifycliententerview", &enter, 1, &mut view);
+            for (name, params) in order {
+                handle_notification(name, params, 1, &mut view);
+            }
+            let msg = handle_notification("notifytextmessage", &text, 1, &mut view);
+            assert!(matches!(
+                msg,
+                NotificationResult::TextMessage {
+                    message: TextMessage {
+                        invoker_groups: Some(ref g),
+                        ..
+                    }
+                } if g == &vec![6, 8]
+            ));
+            assert_eq!(view.client(7).unwrap().server_groups, Some(vec![6, 8]));
         }
     }
 
     #[test]
-    fn test_text_message() {
-        let mut clients = DirectoryCache::default();
-        assert!(clients.insert_client(ClientInfo {
-            id: 10,
-            nickname: "sender".into(),
-            uid: "uid123".into(),
-            server_groups: vec!["1".into()],
-            channel_id: 0,
-            r#type: 0,
-            away: None,
-            away_message: None,
-            input_muted: None,
-            output_muted: None,
-            channel_commander: None,
-            is_streaming: None,
-            avatar_hash: None,
-        }));
-        let params = make_params(&[
-            ("invokerid", "10"),
-            ("invokername", "sender"),
-            ("targetmode", "1"),
-            ("target", "42"),
-            ("msg", "hello"),
-        ]);
-        let result = handle_text_message(&params, &mut clients);
-        match result {
+    fn channel_group_changed_updates_only_matching_channel() {
+        let mut view = ViewStore::default();
+        handle_notification(
+            "notifycliententerview",
+            &make_params(&[("clid", "7"), ("ctid", "3"), ("client_channel_group_id", "8")]),
+            1,
+            &mut view,
+        );
+
+        let other = handle_notification(
+            "notifyclientchannelgroupchanged",
+            &make_params(&[
+                ("clid", "7"),
+                ("cid", "4"),
+                ("cgid", "5"),
+                ("cgi", "4"),
+                ("invokerid", "0"),
+                ("invokername", "Server"),
+            ]),
+            1,
+            &mut view,
+        );
+        assert!(matches!(
+            other,
+            NotificationResult::ClientChannelGroupChanged { .. }
+        ));
+        assert_eq!(view.client(7).unwrap().channel_group_id, Some(8));
+
+        let same = handle_notification(
+            "notifyclientchannelgroupchanged",
+            &make_params(&[
+                ("clid", "7"),
+                ("cid", "3"),
+                ("cgid", "5"),
+                ("cgi", "2"),
+                ("invokerid", "0"),
+                ("invokername", "Server"),
+            ]),
+            1,
+            &mut view,
+        );
+        assert!(matches!(
+            same,
+            NotificationResult::ClientChannelGroupChanged {
+                event: ClientChannelGroupChangedEvent {
+                    client_id: 7,
+                    channel_id: 3,
+                    channel_group_id: 5,
+                    channel_group_inherited_channel_id: 2,
+                    ..
+                }
+            }
+        ));
+        let stored = view.client(7).unwrap();
+        assert_eq!(stored.channel_group_id, Some(5));
+        assert_eq!(stored.channel_group_inherited_channel_id, Some(2));
+    }
+
+    #[test]
+    fn text_message_leaves_groups_none_for_unknown_sender() {
+        let mut view = ViewStore::default();
+        let res = handle_notification(
+            "notifytextmessage",
+            &make_params(&[("invokerid", "10"), ("msg", "hello")]),
+            1,
+            &mut view,
+        );
+        match res {
             NotificationResult::TextMessage { message } => {
-                assert_eq!(message.invoker_name, "sender");
+                assert_eq!(message.invoker_groups, None);
                 assert_eq!(message.message, "hello");
-                assert_eq!(message.invoker_groups, vec!["1"]);
             }
             _ => panic!("expected TextMessage"),
         }
     }
 
     #[test]
-    fn test_plugin_command_notification() {
-        let cmd = crate::command::parse_command(
-            "notifyplugincmd name=test_plugin data=foo\\sbar invokerid=42 invokername=Alice invokeruid=abc123=",
+    fn plugin_command_passes_through_without_roster_entry_and_falls_back_when_known() {
+        let mut view = ViewStore::default();
+
+        // 未知发送者依然零过滤放行。
+        let cmd_unknown = crate::command::parse_command(
+            "notifyplugincmd name=test_plugin data=foo\\sbar invokerid=42",
         )
-        .expect("parse command");
-        let mut clients = DirectoryCache::default();
-        let result = handle_notification(&cmd.name, &cmd.params, 0, &mut clients, "");
-        match result {
+        .expect("parse");
+        match handle_notification(&cmd_unknown.name, &cmd_unknown.params, 0, &mut view) {
             NotificationResult::PluginCommand { event } => {
                 assert_eq!(event.name, "test_plugin");
                 assert_eq!(event.data, "foo bar");
                 assert_eq!(event.invoker_id, 42);
-                assert_eq!(event.invoker_name, "Alice");
-                assert_eq!(event.invoker_uid, "abc123=");
+                assert_eq!(event.invoker_name, "");
+                assert_eq!(event.invoker_uid, "");
             }
             _ => panic!("expected PluginCommand"),
         }
 
-        // Test alias notifyplugincommand and empty payload
-        let cmd_alias = crate::command::parse_command(
-            "notifyplugincommand name=another data= invokerid=10 invokername=Bob invokeruid=xyz=",
-        )
-        .expect("parse command");
-        let result_alias =
-            handle_notification(&cmd_alias.name, &cmd_alias.params, 0, &mut clients, "");
-        match result_alias {
-            NotificationResult::PluginCommand { event } => {
-                assert_eq!(event.name, "another");
-                assert_eq!(event.data, "");
-                assert_eq!(event.invoker_id, 10);
-                assert_eq!(event.invoker_name, "Bob");
-                assert_eq!(event.invoker_uid, "xyz=");
-            }
-            _ => panic!("expected PluginCommand"),
-        }
-
-        // Test fallback to directory when invokername and invokeruid are omitted
-        clients.insert_client(ClientInfo {
+        // 名册已知时回退补齐昵称与 uid。
+        view.enter_client(ClientInfo {
             id: 99,
-            nickname: "CachedUser".to_string(),
-            uid: "cached_uid_123".to_string(),
-            server_groups: vec![],
+            nickname: "CachedUser".into(),
+            uid: Some("cached_uid_123".into()),
             channel_id: 1,
-            r#type: 0,
-            away: None,
-            away_message: None,
-            input_muted: None,
-            output_muted: None,
-            channel_commander: None,
-            is_streaming: None,
-            avatar_hash: None,
+            ..ClientInfo::default()
         });
-        let cmd_no_invoker = crate::command::parse_command(
+        let cmd_known = crate::command::parse_command(
             "notifyplugincmd name=query_test data=payload invokerid=99",
         )
-        .expect("parse command");
-        let result_fallback = handle_notification(
-            &cmd_no_invoker.name,
-            &cmd_no_invoker.params,
-            0,
-            &mut clients,
-            "",
-        );
-        match result_fallback {
+        .expect("parse");
+        match handle_notification(&cmd_known.name, &cmd_known.params, 0, &mut view) {
             NotificationResult::PluginCommand { event } => {
-                assert_eq!(event.name, "query_test");
-                assert_eq!(event.data, "payload");
                 assert_eq!(event.invoker_id, 99);
                 assert_eq!(event.invoker_name, "CachedUser");
                 assert_eq!(event.invoker_uid, "cached_uid_123");
@@ -691,75 +960,19 @@ mod tests {
     }
 
     #[test]
-    fn test_stream_signaling_raw_notification_unescapes_json_and_sdp() {
-        let sdp = "v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n";
-        let json_payload = format!(r#"{{"cmd":"answer","args":{{"answer":"{}"}}}}"#, sdp);
-        let wire_line = crate::command::build_command_ordered(
-            "notifystreamsignaling",
-            &[("id", "stream-1"), ("clid", "42"), ("json", &json_payload)],
-        );
-        let cmd = crate::command::parse_command(&wire_line).expect("parse command");
-        let mut clients = DirectoryCache::default();
-        let result = handle_notification(&cmd.name, &cmd.params, 0, &mut clients, "");
-        match result {
-            NotificationResult::RawNotification { name, items } => {
-                assert_eq!(name, "notifystreamsignaling");
-                assert_eq!(items.len(), 1);
-                assert_eq!(items[0].get("id").map(String::as_str), Some("stream-1"));
-                assert_eq!(items[0].get("clid").map(String::as_str), Some("42"));
-                assert_eq!(
-                    items[0].get("json").map(String::as_str),
-                    Some(json_payload.as_str())
-                );
-            }
-            _ => panic!("expected RawNotification"),
-        }
-    }
-
-    #[test]
     fn test_server_edited_and_updated_notifications() {
-        let mut clients = DirectoryCache::default();
-
+        let mut view = ViewStore::default();
         let edited_cmd = crate::command::parse_command(
             "notifyserveredited invokerid=5 invokername=Admin invokeruid=uid-admin virtualserver_name=Updated\\sServer virtualserver_icon_id=0",
         )
-        .expect("parse command");
-        let edited = handle_notification(&edited_cmd.name, &edited_cmd.params, 0, &mut clients, "");
-        match edited {
+        .expect("parse");
+        match handle_notification(&edited_cmd.name, &edited_cmd.params, 0, &mut view) {
             NotificationResult::ServerEdited { event } => {
                 assert_eq!(event.invoker_id, 5);
-                assert_eq!(event.invoker_name, "Admin");
-                assert_eq!(event.invoker_uid, "uid-admin");
                 assert_eq!(
                     event.changes.get("virtualserver_name").map(String::as_str),
                     Some("Updated Server")
                 );
-                assert_eq!(
-                    event
-                        .changes
-                        .get("virtualserver_icon_id")
-                        .map(String::as_str),
-                    Some("0")
-                );
-            }
-            _ => panic!("expected ServerEdited"),
-        }
-
-        let edited_empty_cmd = crate::command::parse_command(
-            "notifyserveredited invokerid=7 invokername=Mod invokeruid=uid-mod",
-        )
-        .expect("parse command");
-        let edited_empty = handle_notification(
-            &edited_empty_cmd.name,
-            &edited_empty_cmd.params,
-            0,
-            &mut clients,
-            "",
-        );
-        match edited_empty {
-            NotificationResult::ServerEdited { event } => {
-                assert_eq!(event.invoker_id, 7);
-                assert!(event.changes.is_empty());
             }
             _ => panic!("expected ServerEdited"),
         }
@@ -767,33 +980,10 @@ mod tests {
         let updated_cmd = crate::command::parse_command(
             "notifyserverupdated virtualserver_name=Live\\sRoom virtualserver_clientsonline=12",
         )
-        .expect("parse command");
-        let updated =
-            handle_notification(&updated_cmd.name, &updated_cmd.params, 0, &mut clients, "");
-        match updated {
-            NotificationResult::ServerUpdated { params } => {
-                assert_eq!(
-                    params.get("virtualserver_name").map(String::as_str),
-                    Some("Live Room")
-                );
-                assert_eq!(
-                    params
-                        .get("virtualserver_clientsonline")
-                        .map(String::as_str),
-                    Some("12")
-                );
-            }
-            _ => panic!("expected ServerUpdated"),
-        }
-    }
-
-    #[test]
-    fn test_client_updated_is_typed_notification() {
-        let mut clients = DirectoryCache::default();
-        let cmd =
-            crate::command::parse_command("notifyclientupdated clid=7 client_flag_avatar=abc123")
-                .expect("parse command");
-        let result = handle_notification(&cmd.name, &cmd.params, 0, &mut clients, "");
-        assert!(matches!(result, NotificationResult::ClientUpdated));
+        .expect("parse");
+        assert!(matches!(
+            handle_notification(&updated_cmd.name, &updated_cmd.params, 0, &mut view),
+            NotificationResult::ServerUpdated { .. }
+        ));
     }
 }

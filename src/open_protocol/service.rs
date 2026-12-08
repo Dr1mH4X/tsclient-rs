@@ -5,7 +5,7 @@ use std::time::Instant;
 use tokio::sync::broadcast;
 
 use crate::client::{Client, ClientStatus, ClientWeak};
-use crate::types::Event;
+use crate::types::{Event, ViewStatus};
 
 use super::engine::OpenProtocolEngine;
 use super::types::{
@@ -16,6 +16,8 @@ use super::types::{
 struct ServiceState {
     epoch: u64,
     engine: OpenProtocolEngine,
+    /// 上一次同步给探测队列的 `(clid, uid, channel_id)` 快照，保证 `on_view_changed` 幂等。
+    last_synced_peers: Vec<(i32, String, u64)>,
 }
 
 /// 面向常规异步应用（Bot/客户端）的 OpenProtocol 一键挂载句柄。
@@ -35,6 +37,7 @@ impl OpenProtocolHandle {
             state: Mutex::new(ServiceState {
                 epoch: 0,
                 engine: OpenProtocolEngine::new(config, Instant::now()),
+                last_synced_peers: Vec::new(),
             }),
             events,
         });
@@ -160,45 +163,49 @@ impl OpenProtocolHandle {
             }
         }));
 
-        let weak_handle = Arc::downgrade(handle);
-        let client_ref = weak_client.clone();
-        client.on_directory_snapshot(Arc::new(move |event| {
-            let Event::DirectorySnapshot(snapshot) = event else {
-                return;
-            };
-            let Some(handle) = weak_handle.upgrade() else {
-                return;
-            };
-            let Some(client) = client_ref.upgrade() else {
-                return;
-            };
-            let clid = client.client_id();
-            if clid <= 0 {
-                return;
-            }
-            let channel_id = snapshot
-                .clients
-                .iter()
-                .find(|c| c.id == clid)
-                .map(|c| c.channel_id)
-                .unwrap_or_else(|| client.channel_id());
-            let peers: Vec<(i32, &str, u64)> = snapshot
-                .clients
-                .iter()
-                .map(|c| (c.id, c.uid.as_str(), c.channel_id))
-                .collect();
-            handle.handle_directory_snapshot(clid, channel_id, &peers);
-        }));
+        let sync_view = |client_ref: ClientWeak, weak_handle: std::sync::Weak<Self>| {
+            Arc::new(move |event: Event| {
+                if !matches!(event, Event::ViewReady(_) | Event::ViewChanged(_)) {
+                    return;
+                }
+                let Some(handle) = weak_handle.upgrade() else {
+                    return;
+                };
+                let Some(client) = client_ref.upgrade() else {
+                    return;
+                };
+                if client.view_status() != ViewStatus::Live {
+                    return;
+                }
+                let clid = client.client_id();
+                if clid <= 0 {
+                    return;
+                }
+                let clients = client.clients();
+                let channel_id = clients
+                    .iter()
+                    .find(|c| c.id == clid)
+                    .map(|c| c.channel_id)
+                    .unwrap_or_else(|| client.channel_id());
+                let projected: Vec<(i32, String, u64)> = clients
+                    .into_iter()
+                    .map(|c| (c.id, c.uid.unwrap_or_default(), c.channel_id))
+                    .collect();
+                handle.handle_view_clients(clid, channel_id, projected);
+            })
+        };
+        client.on_view_ready(sync_view(weak_client.clone(), Arc::downgrade(handle)));
+        client.on_view_changed(sync_view(weak_client.clone(), Arc::downgrade(handle)));
 
         let weak_handle = Arc::downgrade(handle);
         client.on_client_enter(Arc::new(move |event| {
-            let Event::ClientEnter(info) = event else {
+            let Event::ClientEnter(ev) = event else {
                 return;
             };
             let Some(handle) = weak_handle.upgrade() else {
                 return;
             };
-            handle.handle_peer_joined(info.id, &info.uid);
+            handle.handle_peer_joined(ev.client.id, ev.client.uid.as_deref().unwrap_or(""));
         }));
 
         let weak_handle = Arc::downgrade(handle);
@@ -245,12 +252,9 @@ impl OpenProtocolHandle {
             let client = client_ref.upgrade();
             let resolved_uid = if ev.invoker_uid.is_empty() {
                 client.as_ref().and_then(|c| {
-                    c.directory_snapshot().and_then(|snap| {
-                        snap.clients
-                            .into_iter()
-                            .find(|peer| peer.id == ev.invoker_id && !peer.uid.is_empty())
-                            .map(|peer| peer.uid)
-                    })
+                    c.client(ev.invoker_id)
+                        .and_then(|peer| peer.uid)
+                        .filter(|uid| !uid.is_empty())
                 })
             } else {
                 None
@@ -285,6 +289,7 @@ impl OpenProtocolHandle {
             }
             let mut guard = handle.state.lock().unwrap();
             guard.epoch = guard.epoch.wrapping_add(1);
+            guard.last_synced_peers.clear();
             guard.engine.reset(Instant::now());
         }));
     }
@@ -299,11 +304,11 @@ impl OpenProtocolHandle {
         self.dispatch_effects(epoch, effects);
     }
 
-    fn handle_directory_snapshot(
+    fn handle_view_clients(
         self: &Arc<Self>,
         clid: i32,
         channel_id: u64,
-        peers: &[(i32, &str, u64)],
+        projected: Vec<(i32, String, u64)>,
     ) {
         let (epoch, ready_effects, probe_effects) = {
             let mut guard = self.state.lock().unwrap();
@@ -316,7 +321,17 @@ impl OpenProtocolHandle {
             } else {
                 EngineEffects::default()
             };
-            let probe_effects = guard.engine.sync_directory_peers(peers, now);
+            let probe_effects = if guard.last_synced_peers == projected {
+                EngineEffects::default()
+            } else {
+                let peers: Vec<(i32, &str, u64)> = projected
+                    .iter()
+                    .map(|(id, uid, cid)| (*id, uid.as_str(), *cid))
+                    .collect();
+                let effects = guard.engine.sync_directory_peers(&peers, now);
+                guard.last_synced_peers = projected;
+                effects
+            };
             (epoch, ready_effects, probe_effects)
         };
         self.dispatch_effects(epoch, ready_effects);
@@ -632,5 +647,74 @@ mod tests {
         .await
         .expect("capability update announce");
         assert!(sent_cmds.lock().unwrap()[0].contains("chat:slash_commands"));
+    }
+
+    #[tokio::test]
+    async fn view_changed_peer_scan_is_idempotent_on_unrelated_updates_and_plugincmd_is_unfiltered()
+    {
+        let client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "FlSpeak".to_string(),
+            ClientOptions::default(),
+        );
+        let sent_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        client.install_open_protocol_test_transport(Arc::clone(&sent_cmds));
+
+        let config =
+            OpenProtocolConfig::new(PeerIdentity::new(ClientKind::FlSpeak, "FlSpeak", "0.1.14"));
+        let handle = OpenProtocolHandle::attach(&client, config);
+        let mut rx = handle.subscribe();
+
+        // 1. 欢迎流完成：发现同行客户端 clid=20，仅发送一次 announce。
+        client.inject_open_protocol_test_line(
+            7,
+            "initserver aclid=7\n\
+             notifycliententerview cfid=0 ctid=1 reasonid=0 clid=7 client_unique_identifier=self-uid client_nickname=FlSpeak\n\
+             notifycliententerview cfid=0 ctid=1 reasonid=0 clid=20 client_unique_identifier=peer20-uid client_nickname=Peer20\n\
+             channellistfinished",
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sent_cmds.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial peer sync announce");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let initial_count = sent_cmds.lock().unwrap().len();
+        assert!(initial_count >= 1);
+
+        // 2. 无关属性更新触发 ViewChanged，但同行集合不变 -> 幂等不重复探测。
+        sent_cmds.lock().unwrap().clear();
+        client.inject_open_protocol_test_line(
+            7,
+            "notifyclientupdated clid=20 client_away=1 client_nickname=Peer20Away",
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            sent_cmds.lock().unwrap().is_empty(),
+            "unrelated property refresh must not re-probe peers"
+        );
+
+        // 3. 发送者 clid=88 不在 ViewStore 名册中，plugincmd 仍零过滤正常接收与处理。
+        assert!(client.client(88).is_none());
+        client.inject_open_protocol_test_line(
+            7,
+            r#"notifyplugincmd name=tsclient:identity data={"v":1,"action":"announce_ack","client_type":"bot","app_name":"HiddenBot","app_version":"1.0.0"} invokerid=88 invokername=HiddenBot invokeruid=hidden-uid"#,
+        );
+        let evt = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("unfiltered plugincmd event timeout")
+            .expect("event received");
+        assert!(matches!(
+            evt,
+            OpenProtocolEvent::PeerIdentityUpdated {
+                ref peer_uid,
+                clid: 88,
+                ..
+            } if peer_uid == "hidden-uid"
+        ));
     }
 }

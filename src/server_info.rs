@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::directory::parse_icon_id;
+use crate::view::parse_icon_id;
 use crate::types::ServerInfo;
 
 const SERVER_PROPERTY_PREFIX: &str = "virtualserver_";

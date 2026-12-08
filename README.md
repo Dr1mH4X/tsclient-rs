@@ -2,7 +2,7 @@
 
 # tsclient-rs
 
-**A clean-room TeamSpeak 3 client protocol library written in Rust.**
+**A clean-room TeamSpeak client protocol library written in Rust.**
 
 Compatible with TeamSpeak 3, 5 & 6. Ported from [teamspeak-js](https://github.com/honeybbq/teamspeak-js).
 

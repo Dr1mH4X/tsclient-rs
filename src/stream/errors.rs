@@ -170,13 +170,15 @@ impl StreamError {
 }
 
 pub(crate) fn is_not_connected_client_error(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::Teamspeak(msg)
-            if msg == "not connected"
+    match err {
+        Error::NotConnected => true,
+        Error::Teamspeak(msg) => {
+            msg == "not connected"
                 || msg == "command channel closed"
                 || msg == "connection epoch changed before command send"
-    )
+        }
+        _ => false,
+    }
 }
 
 impl From<Error> for StreamError {

@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -17,10 +17,10 @@ use crate::command::parse_command;
 use crate::commands::{self, CommandTracker};
 use crate::connection_info::build_set_connection_info;
 use crate::crypto::{Crypt, Identity};
-use crate::directory as server_directory;
 use crate::discovery::Resolver;
+use crate::errors::RemovedError;
 use crate::events::{build_command_chain, build_event_chain};
-use crate::helpers::{is_auto_nickname_match, split_command_rows};
+use crate::helpers::split_command_rows;
 use crate::notifications::{NotificationResult, handle_notification};
 use crate::throttle::CommandThrottle;
 use crate::transfer::{self, FileTransferTracker, FtNotification};
@@ -30,6 +30,7 @@ use crate::transport::{
 pub use crate::types::AbortSignal;
 pub use crate::types::ClientStatus;
 use crate::types::*;
+use crate::view::{self, ViewStore};
 
 // ---- Internal helpers -----------------------------------------------------------
 
@@ -50,97 +51,93 @@ impl From<&ClientOptions> for ClientInitOptions {
     }
 }
 
-const DIRECTORY_PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
+/// 串行队列单句柄容量上限（用于 voice_data / server_info_updated）。
+const MAX_QUEUED_SERIAL_EVENTS: usize = 256;
 
-#[derive(Default)]
-struct DirectoryPublication {
-    dirty: bool,
-    next_publish: Option<tokio::time::Instant>,
-}
+/// 插件命令串行队列容量上限。
+const MAX_QUEUED_PLUGIN_COMMANDS: usize = 1024;
 
-impl DirectoryPublication {
-    fn mark(&mut self) {
-        self.dirty = true;
-    }
+/// 统一有序串行队列容量上限：所有客户端事件、频道事件、视图事件与被踢事件共享此队列，
+/// 严格按收包先后顺序依次派发，且回调执行时不持有任何内部锁。
+const MAX_QUEUED_ORDERED_EVENTS: usize = 4096;
 
-    fn deadline(&self) -> Option<tokio::time::Instant> {
-        self.dirty
-            .then(|| self.next_publish.unwrap_or_else(tokio::time::Instant::now))
-    }
+type OrderedEventItem = (Vec<EventHandler>, Event);
+type OrderedEventQueue = Arc<Mutex<VecDeque<OrderedEventItem>>>;
 
-    fn take_due(&mut self, now: tokio::time::Instant) -> bool {
-        if !self.dirty || self.next_publish.is_some_and(|next| now < next) {
-            return false;
-        }
-        self.dirty = false;
-        self.next_publish = Some(now + DIRECTORY_PUBLISH_INTERVAL);
-        true
-    }
-}
-
-struct OrderedDirectoryHandler {
-    handler: EventHandler,
-    pending: Arc<Mutex<Option<DirectorySnapshot>>>,
+struct OrderedEventDispatcher {
+    pending: OrderedEventQueue,
     wake: Arc<Notify>,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
-impl OrderedDirectoryHandler {
-    fn new(handler: EventHandler) -> Self {
+impl OrderedEventDispatcher {
+    fn new() -> Self {
         Self {
-            handler,
-            pending: Arc::new(Mutex::new(None)),
+            pending: Arc::new(Mutex::new(VecDeque::new())),
             wake: Arc::new(Notify::new()),
             shutdown: None,
         }
     }
 
-    fn enqueue(&mut self, snapshot: DirectorySnapshot) {
+    fn enqueue(
+        &mut self,
+        handlers: Vec<EventHandler>,
+        event: Event,
+    ) -> Option<(Vec<EventHandler>, Event)> {
+        if handlers.is_empty() {
+            return None;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Some((handlers, event));
+        }
         if self.shutdown.is_none() {
             self.start();
         }
         {
-            // Full snapshots are state: a slow handler keeps only the newest one.
-            *self.pending.lock().unwrap() = Some(snapshot);
+            let mut pending = self.pending.lock().unwrap();
+            if pending.len() >= MAX_QUEUED_ORDERED_EVENTS {
+                pending.pop_front();
+            }
+            pending.push_back((handlers, event));
         }
         self.wake.notify_one();
+        None
     }
 
     fn start(&mut self) {
-        let handler = Arc::clone(&self.handler);
         let pending = Arc::clone(&self.pending);
         let wake = Arc::clone(&self.wake);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
+                    biased;
                     _ = &mut shutdown_rx => break,
                     _ = wake.notified() => {}
                 }
-                let snapshot = { pending.lock().unwrap().take() };
-                if let Some(snapshot) = snapshot {
-                    let _ = catch_unwind(AssertUnwindSafe(|| {
-                        handler(Event::DirectorySnapshot(snapshot));
-                    }));
+                loop {
+                    if matches!(
+                        shutdown_rx.try_recv(),
+                        Ok(_) | Err(oneshot::error::TryRecvError::Closed)
+                    ) {
+                        return;
+                    }
+                    let next = pending.lock().unwrap().pop_front();
+                    let Some((handlers, event)) = next else {
+                        break;
+                    };
+                    for handler in handlers {
+                        let ev = event.clone();
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            handler(ev);
+                        }));
+                    }
                 }
             }
         });
         self.shutdown = Some(shutdown_tx);
     }
 }
-
-/// Cap on updates queued per handler; past it the oldest update is dropped.
-/// Each event carries the full record, so consumers still converge, and the
-/// coalesced `DirectorySnapshot` event carries the whole state regardless.
-const MAX_QUEUED_CLIENT_UPDATES: usize = 256;
-
-/// Cap on plugin commands queued per serial handler so bursts stay ordered
-/// without unbounded memory growth.
-const MAX_QUEUED_PLUGIN_COMMANDS: usize = 1024;
-
-/// Cap on channel lifecycle events queued per serial handler; each kind is
-/// delivered in dispatch order so create/move/delete cannot overtake each other.
-const MAX_QUEUED_CHANNEL_EVENTS: usize = 1024;
 
 /// Delivers state updates to one handler in dispatch order: a drain task
 /// pops a bounded FIFO, so an older record can never overtake a newer one
@@ -155,7 +152,7 @@ struct SerialEventHandler {
 
 impl SerialEventHandler {
     fn new(handler: EventHandler) -> Self {
-        Self::with_capacity(handler, MAX_QUEUED_CLIENT_UPDATES)
+        Self::with_capacity(handler, MAX_QUEUED_SERIAL_EVENTS)
     }
 
     fn with_capacity(handler: EventHandler, max_queued: usize) -> Self {
@@ -362,20 +359,24 @@ impl LifecycleDispatcher {
 struct EventHandlers {
     text_message: Vec<EventHandler>,
     client_enter: Vec<EventHandler>,
-    client_updated: Vec<SerialEventHandler>,
+    client_updated: Vec<EventHandler>,
     client_leave: Vec<EventHandler>,
     client_moved: Vec<EventHandler>,
-    directory_snapshot: Vec<OrderedDirectoryHandler>,
+    client_server_group_added: Vec<EventHandler>,
+    client_server_group_removed: Vec<EventHandler>,
+    client_channel_group_changed: Vec<EventHandler>,
+    view_ready: Vec<EventHandler>,
+    view_changed: Vec<EventHandler>,
     server_info_updated: Vec<SerialEventHandler>,
     server_edited: Vec<EventHandler>,
-    channel_created: Vec<SerialEventHandler>,
-    channel_edited: Vec<SerialEventHandler>,
-    channel_moved: Vec<SerialEventHandler>,
-    channel_deleted: Vec<SerialEventHandler>,
-    channel_description_changed: Vec<SerialEventHandler>,
-    channel_password_changed: Vec<SerialEventHandler>,
-    channel_subscribed: Vec<SerialEventHandler>,
-    channel_unsubscribed: Vec<SerialEventHandler>,
+    channel_created: Vec<EventHandler>,
+    channel_edited: Vec<EventHandler>,
+    channel_moved: Vec<EventHandler>,
+    channel_deleted: Vec<EventHandler>,
+    channel_description_changed: Vec<EventHandler>,
+    channel_password_changed: Vec<EventHandler>,
+    channel_subscribed: Vec<EventHandler>,
+    channel_unsubscribed: Vec<EventHandler>,
     poked: Vec<EventHandler>,
     own_permissions_changed: Vec<EventHandler>,
     voice_data: Vec<SerialEventHandler>,
@@ -394,7 +395,11 @@ impl EventHandlers {
             client_updated: Vec::new(),
             client_leave: Vec::new(),
             client_moved: Vec::new(),
-            directory_snapshot: Vec::new(),
+            client_server_group_added: Vec::new(),
+            client_server_group_removed: Vec::new(),
+            client_channel_group_changed: Vec::new(),
+            view_ready: Vec::new(),
+            view_changed: Vec::new(),
             server_info_updated: Vec::new(),
             server_edited: Vec::new(),
             channel_created: Vec::new(),
@@ -422,6 +427,9 @@ impl EventHandlers {
 pub(crate) struct ClientInner {
     pub(crate) crypt: Crypt,
     pub(crate) logger: Arc<dyn Logger>,
+    /// 建连请求使用的初始昵称（重连时保持不变）。
+    pub(crate) requested_nickname: String,
+    /// 当前会话生效的昵称（随本端 enter / update 同步服务端重命名）。
     pub(crate) nickname: String,
     pub(crate) clid: i32,
     pub(crate) identity: Identity,
@@ -432,14 +440,12 @@ pub(crate) struct ClientInner {
     pub(crate) cmd_track: CommandTracker,
     own_permissions: HashMap<u32, i32>,
     pub(crate) ft_track: FileTransferTracker,
-    pub(crate) directory: server_directory::DirectoryCache,
-    pub(crate) directory_ready: bool,
-    directory_publication: DirectoryPublication,
+    pub(crate) view: Arc<RwLock<ViewStore>>,
     server_properties: Option<HashMap<String, String>>,
     pub(crate) connected_wakers: Vec<(u64, oneshot::Sender<()>)>,
-    directory_wakers: Vec<(u64, oneshot::Sender<()>)>,
     next_waker_id: u64,
     event_handlers: EventHandlers,
+    ordered_events: OrderedEventDispatcher,
     lifecycle: Option<LifecycleDispatcher>,
     pending_disconnect_done: Option<watch::Receiver<bool>>,
     defer_events: bool,
@@ -474,12 +480,14 @@ impl ClientInner {
         self_weak: Weak<Mutex<ClientInner>>,
         throttle: Arc<tokio::sync::Mutex<CommandThrottle>>,
         final_cmd_handler: Arc<Mutex<CommandHandler>>,
+        view: Arc<RwLock<ViewStore>>,
     ) -> Self {
         let (_, packet_rx) = mpsc::unbounded_channel();
         let (_, close_rx) = mpsc::unbounded_channel();
         Self {
             crypt,
             logger,
+            requested_nickname: nickname.clone(),
             nickname,
             clid: 0,
             identity,
@@ -490,14 +498,12 @@ impl ClientInner {
             cmd_track: CommandTracker::new(),
             own_permissions: HashMap::new(),
             ft_track: FileTransferTracker::new(),
-            directory: server_directory::DirectoryCache::default(),
-            directory_ready: false,
-            directory_publication: DirectoryPublication::default(),
+            view,
             server_properties: None,
             connected_wakers: Vec::new(),
-            directory_wakers: Vec::new(),
             next_waker_id: 0,
             event_handlers: EventHandlers::new(),
+            ordered_events: OrderedEventDispatcher::new(),
             lifecycle: None,
             pending_disconnect_done: None,
             defer_events: false,
@@ -593,6 +599,7 @@ impl ClientInner {
             }
             self.handle_command_str(trimmed, sender);
         }
+        self.announce_view_changed();
     }
 
     fn handle_command_str(&mut self, s: &str, sender: &PacketSender) {
@@ -628,35 +635,26 @@ impl ClientInner {
                     }
                     self.dispatch_event(Event::OwnPermissionsChanged);
                 }
-                // The deleted channel's record goes with its event, so it is
-                // read before the directory drops it (JS `channelBeforeDeletion`).
-                let mut deleted_channel =
-                    if cmd.name == "notifychanneldeleted" && self.directory_ready {
+
+                // 写锁仅覆盖 ViewStore 状态变更，在进入事件派发队列前立即释放，防止回调同步读视图死锁。
+                let (result, deleted_channel) = {
+                    let mut view = self.view.write().unwrap();
+                    let deleted_channel = if cmd.name == "notifychanneldeleted" {
                         cmd.params
                             .get("cid")
                             .and_then(|id| id.parse::<u64>().ok())
-                            .and_then(|id| self.directory.channel(id).cloned())
+                            .and_then(|id| view.channel_before_deletion(id))
                     } else {
                         None
                     };
-                let was_truncated = self.directory.truncated();
-                let channel_changed = server_directory::apply_channel_notification(
-                    &cmd.name,
-                    &cmd.params,
-                    &mut self.directory,
-                );
-                let updated_client = server_directory::apply_client_notification(
-                    &cmd.name,
-                    &cmd.params,
-                    &mut self.directory,
-                );
-                let result = handle_notification(
-                    &cmd.name,
-                    &cmd.params,
-                    self.clid,
-                    &mut self.directory,
-                    &self.nickname,
-                );
+                    view::apply_channel_notification(&cmd.name, &cmd.params, &mut view);
+                    let result = handle_notification(&cmd.name, &cmd.params, self.clid, &mut view);
+                    if let NotificationResult::ChannelUnsubscribed { ref event } = result {
+                        view.drop_channel(event.channel_id);
+                    }
+                    (result, deleted_channel)
+                };
+
                 match result {
                     NotificationResult::RawNotification { name, items } => {
                         raw_notification
@@ -665,7 +663,7 @@ impl ClientInner {
                             .extend(items);
                     }
                     NotificationResult::ChannelDeleted { mut event } => {
-                        event.previous = deleted_channel.take();
+                        event.previous = deleted_channel;
                         self.process_notification_result(
                             NotificationResult::ChannelDeleted { event },
                             sender,
@@ -674,16 +672,6 @@ impl ClientInner {
                     other => {
                         self.process_notification_result(other, sender);
                     }
-                }
-                let client_changed = updated_client.is_some();
-                if let Some(info) = updated_client {
-                    self.dispatch_event(Event::ClientUpdated(info));
-                }
-                if channel_changed
-                    || client_changed
-                    || (!was_truncated && self.directory.truncated())
-                {
-                    self.mark_directory_changed();
                 }
                 continue;
             }
@@ -700,71 +688,19 @@ impl ClientInner {
                     crate::handshake::handle_init_server(self, sender, &cmd.params);
                 }
                 "channellist" => {
-                    if !self.directory_ready {
-                        if let Some(channel) = server_directory::parse_channel(&cmd.params) {
-                            self.directory.insert_channel(channel);
-                        }
-                    }
-                    self.cmd_track.buffer(cmd.params.clone());
-                }
-                "channelclientlist" => {
-                    let was_truncated = self.directory.truncated();
-                    if let Some(client) = server_directory::parse_client(&cmd.params) {
-                        let id = client.id;
-                        let mut changed = false;
-                        // A row is a snapshot from before it was sent: live
-                        // events own the state of clients they introduced or
-                        // removed, and a buffered welcome patch replays over a
-                        // fresh insert only.
-                        if !self.directory.client_departed(id)
-                            && self.directory.client(id).is_none()
-                        {
-                            changed = self.directory.insert_client(client);
-                            if let Some(params) = self.directory.take_pending_client_updates(id) {
-                                if let Some(info) = server_directory::apply_client_notification(
-                                    "notifyclientupdated",
-                                    &params,
-                                    &mut self.directory,
-                                ) {
-                                    changed = true;
-                                    self.dispatch_event(Event::ClientUpdated(info));
-                                }
-                            }
-                            for (sgid, add) in self.directory.take_pending_group_ops(id) {
-                                let name = if add {
-                                    "notifyservergroupclientadded"
-                                } else {
-                                    "notifyservergroupclientdeleted"
-                                };
-                                let op = HashMap::from([
-                                    ("clid".to_string(), id.to_string()),
-                                    ("sgid".to_string(), sgid),
-                                ]);
-                                if let Some(info) = server_directory::apply_client_notification(
-                                    name,
-                                    &op,
-                                    &mut self.directory,
-                                ) {
-                                    changed = true;
-                                    self.dispatch_event(Event::ClientUpdated(info));
-                                }
-                            }
-                        }
-                        if (changed || (!was_truncated && self.directory.truncated()))
-                            && self.directory_ready
-                        {
-                            self.mark_directory_changed();
-                        }
+                    if let Some(channel) = view::parse_channel(&cmd.params) {
+                        self.view.write().unwrap().collect_channel(channel);
                     }
                     self.cmd_track.buffer(cmd.params.clone());
                 }
                 "channellistfinished" => {
-                    self.directory.finish_welcome();
-                    self.directory_ready = true;
-                    for (_, waker) in self.directory_wakers.drain(..) {
-                        let _ = waker.send(());
+                    if self.status == ClientStatus::Connected {
+                        let ready_rev = self.view.write().unwrap().finish();
+                        if let Some(revision) = ready_rev {
+                            self.dispatch_event(Event::ViewReady(ViewReadyEvent { revision }));
+                        }
+                        self.cmd_track.signal_welcome_complete();
                     }
-                    self.mark_directory_changed();
                 }
                 "error" => {
                     self.handle_error(&cmd.params);
@@ -853,35 +789,69 @@ impl ClientInner {
 
     fn process_notification_result(&mut self, result: NotificationResult, sender: &PacketSender) {
         match result {
-            NotificationResult::ClientEnter { info } => {
-                let is_self =
-                    info.id != 0 && is_auto_nickname_match(&self.nickname, &info.nickname);
-                if is_self {
-                    self.clid = info.id;
-                    sender.set_client_id(info.id);
-                    self.cmd_track.signal_welcome_complete();
+            NotificationResult::ClientEnter { event } => {
+                if self.clid != 0 && event.client.id == self.clid {
+                    self.nickname = event.client.nickname.clone();
                 }
-                self.dispatch_event(Event::ClientEnter(info));
-                self.mark_directory_changed();
+                self.dispatch_event(Event::ClientEnter(event));
             }
             NotificationResult::ClientLeave { event, is_self } => {
                 self.dispatch_event(Event::ClientLeave(event.clone()));
-                if is_self && (event.reason_id == 4 || event.reason_id == 5) {
-                    for h in &self.event_handlers.kicked {
-                        let h = Arc::clone(h);
-                        let msg = event.reason_msg.clone();
-                        tokio::spawn(async move {
-                            h(Event::Kicked(msg));
-                        });
+                if is_self {
+                    if event.reason_id == 5 || event.reason_id == 6 {
+                        self.dispatch_event(Event::Kicked(KickedEvent {
+                            reason_id: event.reason_id,
+                            reason_msg: event.reason_msg.clone(),
+                            invoker_id: event.invoker_id,
+                            invoker_name: event.invoker_name.clone(),
+                            invoker_uid: event.invoker_uid.clone(),
+                            ban_duration_ms: (event.reason_id == 6)
+                                .then_some(event.ban_duration_ms)
+                                .flatten(),
+                        }));
                     }
+                    let cause = Error::Removed(RemovedError::new(
+                        event.reason_id,
+                        event.reason_msg.clone(),
+                        event.invoker_name.clone(),
+                        event.ban_duration_ms,
+                    ));
+                    self.handle_connection_closed(Some(cause));
+                    sender.close();
                 }
-                self.mark_directory_changed();
             }
             NotificationResult::ClientMoved { event } => {
-                self.dispatch_event(Event::ClientMoved(event));
-                self.mark_directory_changed();
+                let is_channel_kick =
+                    self.clid != 0 && event.id == self.clid && event.reason_id == 4;
+                self.dispatch_event(Event::ClientMoved(event.clone()));
+                if is_channel_kick {
+                    self.dispatch_event(Event::Kicked(KickedEvent {
+                        reason_id: event.reason_id,
+                        reason_msg: event.reason_msg,
+                        invoker_id: event.invoker_id,
+                        invoker_name: event.invoker_name,
+                        invoker_uid: event.invoker_uid,
+                        ban_duration_ms: None,
+                    }));
+                }
             }
-            NotificationResult::ClientUpdated => {}
+            NotificationResult::ClientUpdated { event } => {
+                if self.clid != 0 && event.id == self.clid {
+                    if let Some(ref nickname) = event.changes.nickname {
+                        self.nickname = nickname.clone();
+                    }
+                }
+                self.dispatch_event(Event::ClientUpdated(event));
+            }
+            NotificationResult::ClientServerGroupAdded { event } => {
+                self.dispatch_event(Event::ClientServerGroupAdded(event));
+            }
+            NotificationResult::ClientServerGroupRemoved { event } => {
+                self.dispatch_event(Event::ClientServerGroupRemoved(event));
+            }
+            NotificationResult::ClientChannelGroupChanged { event } => {
+                self.dispatch_event(Event::ClientChannelGroupChanged(event));
+            }
             NotificationResult::TextMessage { message } => {
                 self.dispatch_event(Event::TextMessage(message));
             }
@@ -935,13 +905,6 @@ impl ClientInner {
                 self.dispatch_event(Event::ChannelSubscribed(event));
             }
             NotificationResult::ChannelUnsubscribed { event } => {
-                // The server does not say the clients of the channel left.
-                if self
-                    .directory
-                    .drop_channel_clients(event.channel_id, self.clid)
-                {
-                    self.mark_directory_changed();
-                }
                 self.dispatch_event(Event::ChannelUnsubscribed(event));
             }
             NotificationResult::RawNotification { name, items } => {
@@ -950,29 +913,11 @@ impl ClientInner {
         }
     }
 
-    fn mark_directory_changed(&mut self) {
-        if self.directory_ready {
-            self.directory_publication.mark();
-        }
-    }
-
-    fn flush_directory_if_due(&mut self) {
-        if !self.directory_ready
-            || !self
-                .directory_publication
-                .take_due(tokio::time::Instant::now())
-        {
-            return;
-        }
-        let snapshot = self.directory.snapshot();
-        self.dispatch_event(Event::DirectorySnapshot(snapshot));
-    }
-
-    fn directory_deadline(&self) -> Option<tokio::time::Instant> {
-        if self.directory_ready {
-            self.directory_publication.deadline()
-        } else {
-            None
+    /// 视图版本推进时派发一次 `ViewChanged`；`Empty` / `Loading` 阶段静默不发。
+    fn announce_view_changed(&mut self) {
+        let revision = self.view.write().unwrap().announce();
+        if let Some(revision) = revision {
+            self.dispatch_event(Event::ViewChanged(ViewChangedEvent { revision }));
         }
     }
 
@@ -1039,11 +984,18 @@ impl ClientInner {
         let chain = build_event_chain(&self.event_middlewares, base);
         chain(event);
         if let Some(evt) = dispatched.lock().unwrap().take() {
-            self.deliver_event(evt);
+            if let Some((handlers, event)) = self.deliver_event(evt) {
+                for h in handlers {
+                    let ev = event.clone();
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        h(ev);
+                    }));
+                }
+            }
         }
     }
 
-    fn deliver_event(&mut self, evt: Event) {
+    fn deliver_event(&mut self, evt: Event) -> Option<(Vec<EventHandler>, Event)> {
         match evt {
             Event::TextMessage(msg) => {
                 for h in &self.event_handlers.text_message {
@@ -1053,48 +1005,58 @@ impl ClientInner {
                         h(Event::TextMessage(m));
                     });
                 }
+                None
             }
-            Event::ClientEnter(info) => {
-                for h in &self.event_handlers.client_enter {
-                    let h = Arc::clone(h);
-                    let i = info.clone();
-                    tokio::spawn(async move {
-                        h(Event::ClientEnter(i));
-                    });
-                }
+            Event::ClientEnter(event) => {
+                let handlers = self.event_handlers.client_enter.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ClientEnter(event))
             }
-            Event::ClientUpdated(info) => {
-                for handler in &mut self.event_handlers.client_updated {
-                    handler.enqueue(Event::ClientUpdated(info.clone()));
-                }
+            Event::ClientUpdated(event) => {
+                let handlers = self.event_handlers.client_updated.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ClientUpdated(event))
             }
-            Event::ClientLeave(evt) => {
-                for h in &self.event_handlers.client_leave {
-                    let h = Arc::clone(h);
-                    let e = evt.clone();
-                    tokio::spawn(async move {
-                        h(Event::ClientLeave(e));
-                    });
-                }
+            Event::ClientLeave(event) => {
+                let handlers = self.event_handlers.client_leave.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ClientLeave(event))
             }
-            Event::ClientMoved(evt) => {
-                for h in &self.event_handlers.client_moved {
-                    let h = Arc::clone(h);
-                    let e = evt.clone();
-                    tokio::spawn(async move {
-                        h(Event::ClientMoved(e));
-                    });
-                }
+            Event::ClientMoved(event) => {
+                let handlers = self.event_handlers.client_moved.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ClientMoved(event))
             }
-            Event::DirectorySnapshot(snapshot) => {
-                for handler in &mut self.event_handlers.directory_snapshot {
-                    handler.enqueue(snapshot.clone());
-                }
+            Event::ClientServerGroupAdded(event) => {
+                let handlers = self.event_handlers.client_server_group_added.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ClientServerGroupAdded(event))
+            }
+            Event::ClientServerGroupRemoved(event) => {
+                let handlers = self.event_handlers.client_server_group_removed.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ClientServerGroupRemoved(event))
+            }
+            Event::ClientChannelGroupChanged(event) => {
+                let handlers = self.event_handlers.client_channel_group_changed.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ClientChannelGroupChanged(event))
+            }
+            Event::ViewReady(event) => {
+                let handlers = self.event_handlers.view_ready.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ViewReady(event))
+            }
+            Event::ViewChanged(event) => {
+                let handlers = self.event_handlers.view_changed.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ViewChanged(event))
             }
             Event::ServerInfoUpdated(info) => {
                 for handler in &mut self.event_handlers.server_info_updated {
                     handler.enqueue(Event::ServerInfoUpdated(info.clone()));
                 }
+                None
             }
             Event::ServerEdited(evt) => {
                 for h in &self.event_handlers.server_edited {
@@ -1104,46 +1066,47 @@ impl ClientInner {
                         h(Event::ServerEdited(e));
                     });
                 }
+                None
             }
             Event::ChannelCreated(evt) => {
-                for handler in &mut self.event_handlers.channel_created {
-                    handler.enqueue(Event::ChannelCreated(evt.clone()));
-                }
+                let handlers = self.event_handlers.channel_created.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ChannelCreated(evt))
             }
             Event::ChannelEdited(evt) => {
-                for handler in &mut self.event_handlers.channel_edited {
-                    handler.enqueue(Event::ChannelEdited(evt.clone()));
-                }
+                let handlers = self.event_handlers.channel_edited.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ChannelEdited(evt))
             }
             Event::ChannelMoved(evt) => {
-                for handler in &mut self.event_handlers.channel_moved {
-                    handler.enqueue(Event::ChannelMoved(evt.clone()));
-                }
+                let handlers = self.event_handlers.channel_moved.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ChannelMoved(evt))
             }
             Event::ChannelDeleted(evt) => {
-                for handler in &mut self.event_handlers.channel_deleted {
-                    handler.enqueue(Event::ChannelDeleted(evt.clone()));
-                }
+                let handlers = self.event_handlers.channel_deleted.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ChannelDeleted(evt))
             }
             Event::ChannelDescriptionChanged(evt) => {
-                for handler in &mut self.event_handlers.channel_description_changed {
-                    handler.enqueue(Event::ChannelDescriptionChanged(evt.clone()));
-                }
+                let handlers = self.event_handlers.channel_description_changed.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ChannelDescriptionChanged(evt))
             }
             Event::ChannelPasswordChanged(evt) => {
-                for handler in &mut self.event_handlers.channel_password_changed {
-                    handler.enqueue(Event::ChannelPasswordChanged(evt.clone()));
-                }
+                let handlers = self.event_handlers.channel_password_changed.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ChannelPasswordChanged(evt))
             }
             Event::ChannelSubscribed(evt) => {
-                for handler in &mut self.event_handlers.channel_subscribed {
-                    handler.enqueue(Event::ChannelSubscribed(evt.clone()));
-                }
+                let handlers = self.event_handlers.channel_subscribed.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ChannelSubscribed(evt))
             }
             Event::ChannelUnsubscribed(evt) => {
-                for handler in &mut self.event_handlers.channel_unsubscribed {
-                    handler.enqueue(Event::ChannelUnsubscribed(evt.clone()));
-                }
+                let handlers = self.event_handlers.channel_unsubscribed.clone();
+                self.ordered_events
+                    .enqueue(handlers, Event::ChannelUnsubscribed(evt))
             }
             Event::OwnPermissionsChanged => {
                 for handler in &self.event_handlers.own_permissions_changed {
@@ -1152,6 +1115,7 @@ impl ClientInner {
                         handler(Event::OwnPermissionsChanged);
                     });
                 }
+                None
             }
             Event::Poked(evt) => {
                 for h in &self.event_handlers.poked {
@@ -1161,43 +1125,45 @@ impl ClientInner {
                         h(Event::Poked(e));
                     });
                 }
+                None
             }
             Event::VoiceData(data) => {
                 for handler in &mut self.event_handlers.voice_data {
                     handler.enqueue(Event::VoiceData(data.clone()));
                 }
+                None
             }
             Event::Connected => {
                 self.emit_connected();
+                None
             }
             Event::Disconnected(err) => {
                 self.emit_disconnected(err);
+                None
             }
-            Event::Kicked(msg) => {
-                for h in &self.event_handlers.kicked {
-                    let h = Arc::clone(h);
-                    let m = msg.clone();
-                    tokio::spawn(async move {
-                        h(Event::Kicked(m));
-                    });
-                }
+            Event::Kicked(evt) => {
+                let handlers = self.event_handlers.kicked.clone();
+                self.ordered_events.enqueue(handlers, Event::Kicked(evt))
             }
             Event::PluginCommand(evt) => {
                 for handler in &mut self.event_handlers.plugin_command {
                     handler.enqueue(Event::PluginCommand(evt.clone()));
                 }
+                None
             }
             Event::RawNotification { name, items } => {
                 let event = Event::RawNotification { name, items };
                 for handler in &mut self.event_handlers.raw_notification {
                     handler.enqueue(event.clone());
                 }
+                None
             }
             Event::NotificationOverflow { queue } => {
                 let event = Event::NotificationOverflow { queue };
                 for handler in &mut self.event_handlers.raw_notification {
                     handler.enqueue(event.clone());
                 }
+                None
             }
         }
     }
@@ -1208,7 +1174,11 @@ impl ClientInner {
         }
         self.status = ClientStatus::Disconnected;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
-        self.reset_directory_availability();
+        {
+            self.view.write().unwrap().end(err.clone());
+        }
+        self.announce_view_changed();
+        self.reset_session_metadata();
         self.emit_disconnected(err);
     }
 
@@ -1220,15 +1190,12 @@ impl ClientInner {
         self.emit_connected();
     }
 
-    fn reset_directory_availability(&mut self) {
-        self.directory_ready = false;
-        self.directory_wakers.clear();
+    fn reset_session_metadata(&mut self) {
         self.server_properties = None;
         if !self.own_permissions.is_empty() {
             self.own_permissions.clear();
             self.dispatch_event(Event::OwnPermissionsChanged);
         }
-        self.directory_publication = DirectoryPublication::default();
     }
 
     pub(crate) fn server_info(&self) -> Option<ServerInfo> {
@@ -1266,42 +1233,38 @@ impl ClientInner {
         }
     }
 
-    /// Register a oneshot waker for `wait_connected` (`directory = false`) or
-    /// `wait_directory_ready`. The id lets a cancelled wait take its entry
-    /// back out; see [`WakerGuard`].
-    fn register_waker(&mut self, directory: bool) -> (u64, oneshot::Receiver<()>) {
+    fn register_connected_waker(&mut self) -> (u64, oneshot::Receiver<()>) {
         let id = self.next_waker_id;
         self.next_waker_id += 1;
         let (tx, rx) = oneshot::channel();
-        if directory {
-            self.directory_wakers.push((id, tx));
-        } else {
-            self.connected_wakers.push((id, tx));
-        }
+        self.connected_wakers.push((id, tx));
         (id, rx)
     }
 }
 
-/// Cleans up a waiter registered by `wait_connected`/`wait_directory_ready`
-/// when the wait ends without the awaited state arriving — aborted, or its
-/// future dropped. Registered senders are only drained when the state arrives
-/// or the connection ends, so a cancelled wait must remove its own entry or
-/// the list grows by one per cancellation. After a real wakeup the id is
-/// already gone from the (drained) list, making the retain a no-op.
-struct WakerGuard {
+struct ConnectedWakerGuard {
     inner: Arc<Mutex<ClientInner>>,
     id: u64,
 }
 
-impl Drop for WakerGuard {
+impl Drop for ConnectedWakerGuard {
     fn drop(&mut self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner
+        self.inner
+            .lock()
+            .unwrap()
             .connected_wakers
             .retain(|(waker_id, _)| *waker_id != self.id);
-        inner
-            .directory_wakers
-            .retain(|(waker_id, _)| *waker_id != self.id);
+    }
+}
+
+struct ViewWaiterGuard {
+    view: Arc<RwLock<ViewStore>>,
+    id: u64,
+}
+
+impl Drop for ViewWaiterGuard {
+    fn drop(&mut self) {
+        self.view.write().unwrap().remove_waiter(self.id);
     }
 }
 
@@ -1315,6 +1278,7 @@ pub struct Client {
     throttle: Arc<tokio::sync::Mutex<CommandThrottle>>,
     final_cmd_handler: Arc<Mutex<CommandHandler>>,
     final_event_handler: Arc<Mutex<EventHandler>>,
+    view: Arc<RwLock<ViewStore>>,
     inner: Arc<Mutex<ClientInner>>,
     _bg_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -1338,6 +1302,7 @@ impl Client {
             &packet_sender,
         )));
         let throttle = Arc::new(tokio::sync::Mutex::new(CommandThrottle::new()));
+        let view = Arc::new(RwLock::new(ViewStore::default()));
 
         let (close_tx, _close_rx_dummy) = mpsc::unbounded_channel();
         let inner = Arc::new_cyclic(|weak| {
@@ -1354,6 +1319,7 @@ impl Client {
                 weak.clone(),
                 Arc::clone(&throttle),
                 Arc::clone(&final_cmd_handler),
+                Arc::clone(&view),
             ))
         });
 
@@ -1370,6 +1336,7 @@ impl Client {
             throttle,
             final_cmd_handler,
             final_event_handler,
+            view,
             inner,
             _bg_task: Mutex::new(None),
         }
@@ -1380,8 +1347,17 @@ impl Client {
         inner_weak: Weak<Mutex<ClientInner>>,
     ) -> EventHandler {
         let base: EventHandler = Arc::new(move |ev: Event| {
-            if let Some(inner) = inner_weak.upgrade() {
-                inner.lock().unwrap().deliver_event(ev);
+            let sync_delivery = inner_weak
+                .upgrade()
+                .and_then(|inner| inner.lock().unwrap().deliver_event(ev));
+            // 同步回退路径同样在释放 inner 锁后执行回调，避免死锁。
+            if let Some((handlers, event)) = sync_delivery {
+                for h in handlers {
+                    let ev = event.clone();
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        h(ev);
+                    }));
+                }
             }
         });
         build_event_chain(middlewares, base)
@@ -1432,13 +1408,68 @@ impl Client {
         self.inner.lock().unwrap().clid
     }
 
+    /// 返回当前会话生效的昵称（包含服务端重命名后的结果）。
+    pub fn current_nickname(&self) -> String {
+        self.inner.lock().unwrap().nickname.clone()
+    }
+
     pub fn channel_id(&self) -> u64 {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .directory
-            .client(inner.clid)
+        self.view
+            .read()
+            .unwrap()
+            .self_client()
             .map(|info| info.channel_id)
             .unwrap_or(0)
+    }
+
+    /// 视图当前生命周期状态（Empty / Loading / Live / Stale）。
+    pub fn view_status(&self) -> ViewStatus {
+        self.view.read().unwrap().status()
+    }
+
+    /// 视图单调递增版本号（跨重连不回退）。
+    pub fn view_revision(&self) -> u64 {
+        self.view.read().unwrap().revision()
+    }
+
+    /// 按服务端树形先序返回频道列表。
+    pub fn channels(&self) -> Vec<ChannelInfo> {
+        self.view.read().unwrap().channels()
+    }
+
+    /// 按频道 id 读取单个频道记录。
+    pub fn channel(&self, id: u64) -> Option<ChannelInfo> {
+        self.view.read().unwrap().channel(id)
+    }
+
+    /// 返回直接挂在 `parent_id` 下的子频道（`0` 为顶层频道），按服务端兄弟顺序排列。
+    pub fn children(&self, parent_id: u64) -> Vec<ChannelInfo> {
+        self.view.read().unwrap().children(parent_id)
+    }
+
+    /// 返回从根到 `id` 的频道路径（根在前，目标在后）；未知频道返回空列表。
+    pub fn channel_path(&self, id: u64) -> Vec<ChannelInfo> {
+        self.view.read().unwrap().path(id)
+    }
+
+    /// 返回视图名册中所有已知在线客户端（按 `id` 升序）。
+    pub fn clients(&self) -> Vec<ClientInfo> {
+        self.view.read().unwrap().clients()
+    }
+
+    /// 按 `clid` 读取名册中的客户端记录。
+    pub fn client(&self, id: i32) -> Option<ClientInfo> {
+        self.view.read().unwrap().client(id)
+    }
+
+    /// 返回指定频道内所有已知在线客户端（按 `id` 升序）。
+    pub fn clients_in(&self, channel_id: u64) -> Vec<ClientInfo> {
+        self.view.read().unwrap().clients_in(channel_id)
+    }
+
+    /// 返回本端在名册中的客户端记录。
+    pub fn self_client(&self) -> Option<ClientInfo> {
+        self.view.read().unwrap().self_client()
     }
 
     /// What this connection has carried so far, per direction and class.
@@ -1491,9 +1522,20 @@ impl Client {
         };
         self.logger
             .info(&format!("connecting to server: {target_addr}"), &[]);
-        {
+        let connect_result = {
             let handler = self.handler.lock().unwrap();
-            handler.connect(&target_addr).await?;
+            handler.connect(&target_addr).await
+        };
+        if let Err(err) = connect_result {
+            {
+                let mut inner = self.inner.lock().unwrap();
+                inner.status = ClientStatus::Disconnected;
+                inner.defer_events = true;
+                inner.view.write().unwrap().end(Some(err.clone()));
+                inner.announce_view_changed();
+            }
+            Self::flush_deferred_events(&self.inner, &self.final_event_handler);
+            return Err(err);
         }
 
         // Spawn background packet processing task
@@ -1514,34 +1556,25 @@ impl Client {
             };
 
             loop {
-                let directory_deadline = {
-                    let mut i = inner.lock().unwrap();
-                    i.defer_events = true;
-                    i.flush_directory_if_due();
-                    i.directory_deadline()
-                };
-                Self::flush_deferred_events(&inner, &final_event_handler);
                 tokio::select! {
                     Some(packet) = packet_rx.recv() => {
-                        let pending = {
+                        let (pending, ended) = {
                             let mut i = inner.lock().unwrap();
                             i.defer_events = true;
                             i.process_packet(&sender, packet);
-                            if i.pending_disconnect {
+                            let pending = if i.pending_disconnect {
                                 i.pending_disconnect = false;
                                 Some(i.pending_disconnect_error.take())
                             } else {
                                 None
-                            }
+                            };
+                            (pending, i.status == ClientStatus::Disconnected)
                         };
                         Self::flush_deferred_events(&inner, &final_event_handler);
+                        if ended {
+                            break;
+                        }
                         if let Some(cause) = pending {
-                            // Deferred disconnect — mirrors JS `disconnect()`:
-                            // 1. Check if already disconnected → skip
-                            // 2. Set status to Disconnected
-                            // 3. If was Connected, send `clientdisconnect` (best-effort)
-                            // 4. Close handler
-                            // 5. Call disconnected handlers with the server error
                             let was_connected = {
                                 let mut i = inner.lock().unwrap();
                                 if i.status == ClientStatus::Disconnected {
@@ -1551,7 +1584,9 @@ impl Client {
                                     i.status = ClientStatus::Disconnected;
                                     i.connection_epoch = i.connection_epoch.wrapping_add(1);
                                     i.defer_events = true;
-                                    i.reset_directory_availability();
+                                    i.view.write().unwrap().end(cause.clone());
+                                    i.announce_view_changed();
+                                    i.reset_session_metadata();
                                     Some(was_connected)
                                 }
                             };
@@ -1567,14 +1602,6 @@ impl Client {
                             inner.lock().unwrap().emit_disconnected(cause);
                             break;
                         }
-                    }
-                    _ = wait_for_directory_deadline(directory_deadline) => {
-                        {
-                            let mut i = inner.lock().unwrap();
-                            i.defer_events = true;
-                            i.flush_directory_if_due();
-                        }
-                        Self::flush_deferred_events(&inner, &final_event_handler);
                     }
                     Some(err) = close_rx.recv() => {
                         {
@@ -1604,7 +1631,9 @@ impl Client {
             inner.status = ClientStatus::Disconnected;
             inner.connection_epoch = inner.connection_epoch.wrapping_add(1);
             inner.defer_events = true;
-            inner.reset_directory_availability();
+            inner.view.write().unwrap().end(None);
+            inner.announce_view_changed();
+            inner.reset_session_metadata();
             was_connected
         };
         Self::flush_deferred_events(&self.inner, &self.final_event_handler);
@@ -1648,8 +1677,8 @@ impl Client {
             if inner.status == ClientStatus::Connected {
                 return Ok(());
             }
-            let (id, rx) = inner.register_waker(false);
-            let guard = WakerGuard {
+            let (id, rx) = inner.register_connected_waker();
+            let guard = ConnectedWakerGuard {
                 inner: Arc::clone(&self.inner),
                 id,
             };
@@ -1673,38 +1702,36 @@ impl Client {
         }
     }
 
-    /// Wait until the welcome stream has supplied the complete directory.
-    pub async fn wait_directory_ready(&self, signal: Option<&AbortSignal>) -> Result<(), Error> {
+    /// 等待欢迎流完成且视图进入 `ViewStatus::Live`（对应 JS `view.whenReady`）。
+    /// `Stale` 时返回连接结束原因；`Empty` 与 `Loading` 时等待直至就绪、断线或信号取消。
+    pub async fn wait_view_ready(&self, signal: Option<&AbortSignal>) -> Result<(), Error> {
+        if signal.is_some_and(AbortSignal::is_aborted) {
+            return Err(Error::Teamspeak("aborted".into()));
+        }
         let (mut rx, _guard) = {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.directory_ready {
-                return Ok(());
+            let mut view = self.view.write().unwrap();
+            match view.status() {
+                ViewStatus::Live => return Ok(()),
+                ViewStatus::Stale => return Err(view.ended_error()),
+                ViewStatus::Empty | ViewStatus::Loading => {
+                    let (id, rx) = view.register_waiter();
+                    let guard = ViewWaiterGuard {
+                        view: Arc::clone(&self.view),
+                        id,
+                    };
+                    (rx, guard)
+                }
             }
-            if inner.status == ClientStatus::Disconnected {
-                return Err(Error::Teamspeak("directory is not available".into()));
-            }
-            let (id, rx) = inner.register_waker(true);
-            let guard = WakerGuard {
-                inner: Arc::clone(&self.inner),
-                id,
-            };
-            (rx, guard)
         };
         match signal {
             Some(sig) => {
-                let canceled = Error::Teamspeak("directory wait cancelled".into());
                 let aborted = Error::Teamspeak("aborted".into());
                 tokio::select! {
-                    r = &mut rx => r.map_err(|_| canceled)?,
-                    _ = sig.wait_for_abort() => return Err(aborted),
+                    r = &mut rx => r.unwrap_or(Err(Error::NotConnected)),
+                    _ = sig.wait_for_abort() => Err(aborted),
                 }
-                Ok(())
             }
-            None => {
-                rx.await
-                    .map_err(|_| Error::Teamspeak("directory wait cancelled".into()))?;
-                Ok(())
-            }
+            None => rx.await.unwrap_or(Err(Error::NotConnected)),
         }
     }
 
@@ -1776,55 +1803,41 @@ impl Client {
     }
 
     pub fn on_client_enter(&self, handler: EventHandler) -> &Self {
-        self.inner
-            .lock()
-            .unwrap()
-            .event_handlers
-            .client_enter
-            .push(handler);
-        self
+        self.push_ordered_handler(handler, |h| &mut h.client_enter)
     }
 
     pub fn on_client_updated(&self, handler: EventHandler) -> &Self {
-        self.inner
-            .lock()
-            .unwrap()
-            .event_handlers
-            .client_updated
-            .push(SerialEventHandler::new(handler));
-        self
+        self.push_ordered_handler(handler, |h| &mut h.client_updated)
     }
 
     pub fn on_client_leave(&self, handler: EventHandler) -> &Self {
-        self.inner
-            .lock()
-            .unwrap()
-            .event_handlers
-            .client_leave
-            .push(handler);
-        self
+        self.push_ordered_handler(handler, |h| &mut h.client_leave)
     }
 
     pub fn on_client_moved(&self, handler: EventHandler) -> &Self {
-        self.inner
-            .lock()
-            .unwrap()
-            .event_handlers
-            .client_moved
-            .push(handler);
-        self
+        self.push_ordered_handler(handler, |h| &mut h.client_moved)
     }
 
-    /// Receive coalesced directory snapshots serially. A slow handler may miss
-    /// older snapshots, but the newest pending state is retained.
-    pub fn on_directory_snapshot(&self, handler: EventHandler) -> &Self {
-        self.inner
-            .lock()
-            .unwrap()
-            .event_handlers
-            .directory_snapshot
-            .push(OrderedDirectoryHandler::new(handler));
-        self
+    pub fn on_client_server_group_added(&self, handler: EventHandler) -> &Self {
+        self.push_ordered_handler(handler, |h| &mut h.client_server_group_added)
+    }
+
+    pub fn on_client_server_group_removed(&self, handler: EventHandler) -> &Self {
+        self.push_ordered_handler(handler, |h| &mut h.client_server_group_removed)
+    }
+
+    pub fn on_client_channel_group_changed(&self, handler: EventHandler) -> &Self {
+        self.push_ordered_handler(handler, |h| &mut h.client_channel_group_changed)
+    }
+
+    /// 订阅视图就绪事件（`channellistfinished` 构建频道树后触发一次）。
+    pub fn on_view_ready(&self, handler: EventHandler) -> &Self {
+        self.push_ordered_handler(handler, |h| &mut h.view_ready)
+    }
+
+    /// 订阅视图变更事件（`Loading` 阶段静默，仅在 `Live` / `Stale` 推进版本后触发）。
+    pub fn on_view_changed(&self, handler: EventHandler) -> &Self {
+        self.push_ordered_handler(handler, |h| &mut h.view_changed)
     }
 
     /// 串行订阅虚拟服务器信息快照更新（涵盖 `initserver`、`notifyserveredited`、`notifyserverupdated` 及 `serverinfo` 回写）。
@@ -1851,55 +1864,52 @@ impl Client {
 
     /// 串行订阅 `notifychannelcreated`（`Event::ChannelCreated`）。
     pub fn on_channel_created(&self, handler: EventHandler) -> &Self {
-        self.push_channel_handler(handler, |h| &mut h.channel_created)
+        self.push_ordered_handler(handler, |h| &mut h.channel_created)
     }
 
     /// 串行订阅 `notifychanneledited`（`Event::ChannelEdited`）；`channelgetdescription`
     /// 的应答不算编辑，不会触发。
     pub fn on_channel_edited(&self, handler: EventHandler) -> &Self {
-        self.push_channel_handler(handler, |h| &mut h.channel_edited)
+        self.push_ordered_handler(handler, |h| &mut h.channel_edited)
     }
 
     /// 串行订阅 `notifychannelmoved`（`Event::ChannelMoved`）。
     pub fn on_channel_moved(&self, handler: EventHandler) -> &Self {
-        self.push_channel_handler(handler, |h| &mut h.channel_moved)
+        self.push_ordered_handler(handler, |h| &mut h.channel_moved)
     }
 
     /// 串行订阅 `notifychanneldeleted`（`Event::ChannelDeleted`）。
     pub fn on_channel_deleted(&self, handler: EventHandler) -> &Self {
-        self.push_channel_handler(handler, |h| &mut h.channel_deleted)
+        self.push_ordered_handler(handler, |h| &mut h.channel_deleted)
     }
 
     /// 串行订阅 `notifychanneldescriptionchanged`（`Event::ChannelDescriptionChanged`）。
     pub fn on_channel_description_changed(&self, handler: EventHandler) -> &Self {
-        self.push_channel_handler(handler, |h| &mut h.channel_description_changed)
+        self.push_ordered_handler(handler, |h| &mut h.channel_description_changed)
     }
 
     /// 串行订阅 `notifychannelpasswordchanged`（`Event::ChannelPasswordChanged`）。
     pub fn on_channel_password_changed(&self, handler: EventHandler) -> &Self {
-        self.push_channel_handler(handler, |h| &mut h.channel_password_changed)
+        self.push_ordered_handler(handler, |h| &mut h.channel_password_changed)
     }
 
     /// 串行订阅 `notifychannelsubscribed`（`Event::ChannelSubscribed`）。
     pub fn on_channel_subscribed(&self, handler: EventHandler) -> &Self {
-        self.push_channel_handler(handler, |h| &mut h.channel_subscribed)
+        self.push_ordered_handler(handler, |h| &mut h.channel_subscribed)
     }
 
-    /// 串行订阅 `notifychannelunsubscribed`（`Event::ChannelUnsubscribed`）；派发前目录已移除该频道内除自身外的客户端。
+    /// 串行订阅 `notifychannelunsubscribed`（`Event::ChannelUnsubscribed`）；派发前视图已移除该频道内除自身外的客户端。
     pub fn on_channel_unsubscribed(&self, handler: EventHandler) -> &Self {
-        self.push_channel_handler(handler, |h| &mut h.channel_unsubscribed)
+        self.push_ordered_handler(handler, |h| &mut h.channel_unsubscribed)
     }
 
-    fn push_channel_handler(
+    fn push_ordered_handler(
         &self,
         handler: EventHandler,
-        slot: impl FnOnce(&mut EventHandlers) -> &mut Vec<SerialEventHandler>,
+        slot: impl FnOnce(&mut EventHandlers) -> &mut Vec<EventHandler>,
     ) -> &Self {
         let mut inner = self.inner.lock().unwrap();
-        slot(&mut inner.event_handlers).push(SerialEventHandler::with_capacity(
-            handler,
-            MAX_QUEUED_CHANNEL_EVENTS,
-        ));
+        slot(&mut inner.event_handlers).push(handler);
         self
     }
 
@@ -1944,13 +1954,7 @@ impl Client {
     }
 
     pub fn on_kicked(&self, handler: EventHandler) -> &Self {
-        self.inner
-            .lock()
-            .unwrap()
-            .event_handlers
-            .kicked
-            .push(handler);
-        self
+        self.push_ordered_handler(handler, |h| &mut h.kicked)
     }
 
     pub fn on_plugin_command(&self, handler: EventHandler) -> &Self {
@@ -1975,17 +1979,6 @@ impl Client {
             .raw_notification
             .push(SerialRawNotificationHandler::new(handler, logger));
         self
-    }
-
-    pub fn directory_ready(&self) -> bool {
-        self.inner.lock().unwrap().directory_ready
-    }
-
-    /// The bounded channel tree and clients after the welcome stream completed.
-    /// Returns `None` while the directory is still loading or disconnected.
-    pub fn directory_snapshot(&self) -> Option<DirectorySnapshot> {
-        let inner = self.inner.lock().unwrap();
-        inner.directory_ready.then(|| inner.directory.snapshot())
     }
 
     /// 读取当前本地缓存的虚拟服务器信息快照；未连接或尚未收到 `initserver` 时返回 `None`。
@@ -2038,6 +2031,42 @@ impl Client {
     /// 主动查询 `servergetvariables`，刷新本地非计数器缓存并返回合并后的 [`ServerInfo`]。
     pub async fn get_server_variables(&self) -> Result<ServerInfo, Error> {
         crate::api::get_server_variables(self).await
+    }
+
+    pub async fn subscribe_channel(&self, channel_id: u64) -> Result<(), Error> {
+        crate::api::subscribe_channel(self, channel_id).await
+    }
+
+    pub async fn unsubscribe_channel(&self, channel_id: u64) -> Result<(), Error> {
+        crate::api::unsubscribe_channel(self, channel_id).await
+    }
+
+    pub async fn subscribe_all_channels(&self) -> Result<(), Error> {
+        crate::api::subscribe_all_channels(self).await
+    }
+
+    pub async fn unsubscribe_all_channels(&self) -> Result<(), Error> {
+        crate::api::unsubscribe_all_channels(self).await
+    }
+
+    pub async fn list_clients(&self, options: ClientListOptions) -> Result<Vec<ClientInfo>, Error> {
+        crate::api::list_clients(self, options).await
+    }
+
+    pub async fn find_clients(
+        &self,
+        pattern: &str,
+        options: ClientFindOptions,
+    ) -> Result<Vec<ClientMatch>, Error> {
+        crate::api::find_clients(self, pattern, options).await
+    }
+
+    pub async fn get_client_uid_info_by_id(&self, clid: i32) -> Result<ClientUidInfo, Error> {
+        crate::api::get_client_uid_info_by_id(self, clid).await
+    }
+
+    pub async fn get_client_ids(&self, uid: &str) -> Result<Vec<ClientMatch>, Error> {
+        crate::api::get_client_ids(self, uid).await
     }
 
     pub(crate) fn apply_server_info_response(&self, row: &HashMap<String, String>) {
@@ -2238,8 +2267,9 @@ impl Client {
             inner.crypt = new_crypt;
             inner.cmd_track.reset();
             inner.ft_track.reset();
-            inner.directory.clear();
-            inner.reset_directory_availability();
+            inner.view.write().unwrap().reset();
+            inner.reset_session_metadata();
+            inner.nickname = inner.requested_nickname.clone();
             inner.clid = 0;
             inner.packet_rx = packet_rx;
             inner.close_rx = close_rx;
@@ -2253,6 +2283,7 @@ impl Client {
     pub(crate) fn weak_handle(&self) -> ClientWeak {
         ClientWeak {
             inner: Arc::downgrade(&self.inner),
+            view: Arc::downgrade(&self.view),
             throttle: Arc::downgrade(&self.throttle),
             final_cmd_handler: Arc::downgrade(&self.final_cmd_handler),
             logger: Arc::downgrade(&self.logger),
@@ -2287,9 +2318,13 @@ impl Client {
         let sender = self.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = self.inner.lock().unwrap();
+            if inner.view.read().unwrap().status() == ViewStatus::Empty {
+                inner.view.write().unwrap().reset();
+            }
             inner.clid = clid;
+            inner.view.write().unwrap().set_self_id(clid);
             inner.defer_events = true;
-            inner.handle_command_str(line, &sender);
+            inner.handle_command_lines(line, &sender);
         }
         Self::flush_deferred_events(&self.inner, &self.final_event_handler);
     }
@@ -2310,9 +2345,13 @@ impl Client {
         let sender = self.handler.lock().unwrap().create_packet_sender();
         {
             let mut inner = self.inner.lock().unwrap();
+            if inner.view.read().unwrap().status() == ViewStatus::Empty {
+                inner.view.write().unwrap().reset();
+            }
             inner.clid = clid;
+            inner.view.write().unwrap().set_self_id(clid);
             inner.defer_events = true;
-            inner.handle_command_str(line, &sender);
+            inner.handle_command_lines(line, &sender);
         }
         Self::flush_deferred_events(&self.inner, &self.final_event_handler);
     }
@@ -2321,7 +2360,11 @@ impl Client {
     pub(crate) fn set_stream_test_connected(&self, clid: i32) {
         {
             let mut inner = self.inner.lock().unwrap();
+            if inner.view.read().unwrap().status() == ViewStatus::Empty {
+                inner.view.write().unwrap().reset();
+            }
             inner.clid = clid;
+            inner.view.write().unwrap().set_self_id(clid);
             inner.status = ClientStatus::Connected;
             inner.cmd_track.signal_welcome_complete();
             inner.defer_events = true;
@@ -2363,6 +2406,7 @@ impl Client {
 #[derive(Clone)]
 pub(crate) struct ClientWeak {
     inner: std::sync::Weak<Mutex<ClientInner>>,
+    view: std::sync::Weak<RwLock<ViewStore>>,
     throttle: std::sync::Weak<tokio::sync::Mutex<CommandThrottle>>,
     final_cmd_handler: std::sync::Weak<Mutex<CommandHandler>>,
     logger: std::sync::Weak<dyn Logger>,
@@ -2373,6 +2417,7 @@ impl ClientWeak {
     pub(crate) fn upgrade(&self) -> Option<ClientHandle> {
         Some(ClientHandle {
             inner: self.inner.upgrade()?,
+            view: self.view.upgrade()?,
             throttle: self.throttle.upgrade()?,
             final_cmd_handler: self.final_cmd_handler.upgrade()?,
             logger: self.logger.upgrade()?,
@@ -2383,6 +2428,7 @@ impl ClientWeak {
 #[cfg(any(feature = "open-protocol", feature = "stream"))]
 pub(crate) struct ClientHandle {
     inner: Arc<Mutex<ClientInner>>,
+    view: Arc<RwLock<ViewStore>>,
     throttle: Arc<tokio::sync::Mutex<CommandThrottle>>,
     final_cmd_handler: Arc<Mutex<CommandHandler>>,
     logger: Arc<dyn Logger>,
@@ -2405,27 +2451,29 @@ impl ClientHandle {
 
     #[cfg(feature = "open-protocol")]
     pub(crate) fn channel_id(&self) -> u64 {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .directory
-            .client(inner.clid)
+        self.view
+            .read()
+            .unwrap()
+            .self_client()
             .map(|info| info.channel_id)
             .unwrap_or(0)
     }
 
-    pub(crate) fn directory_snapshot(&self) -> Option<DirectorySnapshot> {
-        let inner = self.inner.lock().unwrap();
-        inner.directory_ready.then(|| inner.directory.snapshot())
+    pub(crate) fn view_status(&self) -> ViewStatus {
+        self.view.read().unwrap().status()
+    }
+
+    pub(crate) fn clients(&self) -> Vec<ClientInfo> {
+        self.view.read().unwrap().clients()
+    }
+
+    pub(crate) fn client(&self, clid: i32) -> Option<ClientInfo> {
+        self.view.read().unwrap().client(clid)
     }
 
     #[cfg(feature = "stream")]
     pub(crate) fn server_info(&self) -> Option<ServerInfo> {
         self.inner.lock().unwrap().server_info()
-    }
-
-    #[cfg(feature = "stream")]
-    pub(crate) fn client_info(&self, clid: i32) -> Option<ClientInfo> {
-        self.inner.lock().unwrap().directory.client(clid).cloned()
     }
 
     #[cfg(feature = "open-protocol")]
@@ -2610,35 +2658,28 @@ async fn resolve_addr_impl(addr: &str, resolver: &dyn AddrResolver) -> String {
     }
 }
 
-async fn wait_for_directory_deadline(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
-        None => std::future::pending().await,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
 
-    fn snapshot(channel_id: u64) -> DirectorySnapshot {
-        DirectorySnapshot {
-            channels: vec![ChannelInfo {
-                id: channel_id,
-                parent_id: 0,
-                order: 0,
-                name: channel_id.to_string(),
-                description: String::new(),
-                password_protected: None,
-                max_clients: None,
-                max_clients_limited: None,
-                codec: None,
-                icon_id: None,
-            }],
-            clients: Vec::new(),
-            truncated: false,
+    fn client_updated_event(id: i32) -> ClientUpdatedEvent {
+        ClientUpdatedEvent {
+            id,
+            changes: ClientChanges {
+                nickname: Some(format!("client-{id}")),
+                ..ClientChanges::default()
+            },
+            invoker_id: 0,
+            invoker_name: String::new(),
+            invoker_uid: String::new(),
+            current: Some(ClientInfo {
+                id,
+                nickname: format!("client-{id}"),
+                channel_id: 1,
+                ..ClientInfo::default()
+            }),
         }
     }
 
@@ -2691,20 +2732,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_updates_are_coalesced_to_the_publish_interval() {
-        let start = tokio::time::Instant::now();
-        let mut publication = DirectoryPublication::default();
-        publication.mark();
-        assert!(publication.deadline().is_some());
-        assert!(publication.take_due(start));
-
-        publication.mark();
-        assert!(!publication.take_due(start + Duration::from_millis(50)));
-        assert!(publication.take_due(start + DIRECTORY_PUBLISH_INTERVAL));
-    }
-
-    #[test]
-    fn late_client_rows_and_updates_mark_the_live_directory() {
+    fn live_view_ignores_channellist_and_tracks_enter_and_update() {
         let client = Client::new(
             crate::crypto::generate_identity(0),
             "127.0.0.1:9987".to_string(),
@@ -2712,73 +2740,93 @@ mod tests {
             ClientOptions::default(),
         );
         let sender = client.handler.lock().unwrap().create_packet_sender();
-        let mut inner = client.inner.lock().unwrap();
-        inner.directory_ready = true;
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connected;
+            let mut view = inner.view.write().unwrap();
+            view.reset();
+            view.collect_channel(ChannelInfo {
+                id: 7,
+                parent_id: 0,
+                order: 0,
+                name: "Live".to_string(),
+                description: String::new(),
+                password_protected: None,
+                max_clients: None,
+                max_clients_limited: None,
+                codec: None,
+                icon_id: None,
+            });
+            view.finish();
+        }
 
-        inner.handle_command_str(
-            "channelclientlist clid=7 cid=42 client_nickname=Alice \
+        let rev_after_live = client.view_revision();
+        client.inner.lock().unwrap().handle_command_str(
+            "notifycliententerview cfid=0 ctid=42 reasonid=0 clid=7 client_nickname=Alice \
              client_unique_identifier=uid client_type=0",
             &sender,
         );
-        assert_eq!(inner.directory.client(7).expect("client").nickname, "Alice");
-        assert!(inner.directory_publication.dirty);
-
-        inner.directory_publication.dirty = false;
-        inner.handle_command_str("notifyclientupdated clid=7 client_nickname=Alicia", &sender);
-        assert_eq!(
-            inner.directory.client(7).expect("client").nickname,
-            "Alicia"
-        );
-        assert!(inner.directory_publication.dirty);
-
-        assert!(inner.directory.insert_channel(ChannelInfo {
-            id: 7,
-            parent_id: 0,
-            order: 0,
-            name: "Live".to_string(),
-            description: String::new(),
-            password_protected: None,
-            max_clients: None,
-            max_clients_limited: None,
-            codec: None,
-            icon_id: None,
-        }));
-        inner.directory_publication.dirty = false;
-        inner.handle_command_str(
-            "channellist cid=7 pid=0 channel_order=0 channel_name=Stale",
-            &sender,
-        );
-        assert_eq!(inner.directory.snapshot().channels[0].name, "Live");
-        assert!(!inner.directory_publication.dirty);
-    }
-
-    #[tokio::test]
-    async fn directory_snapshot_waits_for_the_welcome_to_finish() {
-        let client = Arc::new(Client::new(
-            crate::crypto::generate_identity(0),
-            "127.0.0.1:9987".to_string(),
-            "bot".to_string(),
-            ClientOptions::default(),
-        ));
-        let sender = client.handler.lock().unwrap().create_packet_sender();
-        client.inner.lock().unwrap().status = ClientStatus::Connecting;
-
-        assert!(!client.directory_ready());
-        assert!(client.directory_snapshot().is_none());
-
-        let waiter_client = Arc::clone(&client);
-        let waiter = tokio::spawn(async move { waiter_client.wait_directory_ready(None).await });
-        tokio::task::yield_now().await;
+        assert_eq!(client.client(7).expect("client").nickname, "Alice");
+        let rev_after_enter = client.view_revision();
+        assert!(rev_after_enter > rev_after_live);
 
         client
             .inner
             .lock()
             .unwrap()
-            .handle_command_str("channellistfinished", &sender);
-        waiter.await.expect("waiter task").expect("directory ready");
+            .handle_command_str("notifyclientupdated clid=7 client_nickname=Alicia", &sender);
+        assert_eq!(client.client(7).expect("client").nickname, "Alicia");
+        let rev_after_update = client.view_revision();
+        assert!(rev_after_update > rev_after_enter);
 
-        assert!(client.directory_ready());
-        assert!(client.directory_snapshot().is_some());
+        // Live 状态收到的 channellist 行必须忽略，不篡改已有频道树也不推进 revision。
+        client.inner.lock().unwrap().handle_command_str(
+            "channellist cid=7 pid=0 channel_order=0 channel_name=Stale",
+            &sender,
+        );
+        assert_eq!(client.channel(7).expect("channel").name, "Live");
+        assert_eq!(client.view_revision(), rev_after_update);
+    }
+
+    #[tokio::test]
+    async fn view_waits_for_the_welcome_to_finish() {
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        );
+        assert_eq!(client.view_status(), ViewStatus::Empty);
+        assert!(client.channels().is_empty());
+
+        client.reset_for_connect();
+        assert_eq!(client.view_status(), ViewStatus::Loading);
+        let client = Arc::new(client);
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        client.inner.lock().unwrap().status = ClientStatus::Connected;
+
+        let waiter_client = Arc::clone(&client);
+        let waiter = tokio::spawn(async move { waiter_client.wait_view_ready(None).await });
+        tokio::task::yield_now().await;
+
+        client.inner.lock().unwrap().handle_command_lines(
+            "channellist cid=1 pid=0 channel_order=0 channel_name=Lobby",
+            &sender,
+        );
+        // 欢迎完成前频道树不暴露且仍为 Loading。
+        assert_eq!(client.view_status(), ViewStatus::Loading);
+        assert!(client.channels().is_empty());
+
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .handle_command_lines("channellistfinished", &sender);
+        waiter.await.expect("waiter task").expect("view ready");
+
+        assert_eq!(client.view_status(), ViewStatus::Live);
+        assert_eq!(client.channels().len(), 1);
+        assert_eq!(client.channels()[0].name, "Lobby");
     }
 
     #[tokio::test]
@@ -2790,21 +2838,24 @@ mod tests {
             ClientOptions::default(),
         ));
         client.inner.lock().unwrap().status = ClientStatus::Connecting;
-        let directory_wakers = || client.inner.lock().unwrap().directory_wakers.len();
+        let view_waiters = || client.view.read().unwrap().waiter_count();
 
         let signal = AbortSignal::new();
-        let mut fut = Box::pin(client.wait_directory_ready(Some(&signal)));
+        let mut fut = Box::pin(client.wait_view_ready(Some(&signal)));
         poll_once(fut.as_mut()).await;
-        assert_eq!(directory_wakers(), 1);
+        assert_eq!(view_waiters(), 1);
         signal.abort();
         fut.await.expect_err("aborted");
-        assert_eq!(directory_wakers(), 0);
+        assert_eq!(view_waiters(), 0);
+        // 已取消的信号立即拒绝，且不改动 Empty 状态。
+        client.wait_view_ready(Some(&signal)).await.expect_err("already aborted");
+        assert_eq!(client.view_status(), ViewStatus::Empty);
 
-        let mut fut = Box::pin(client.wait_directory_ready(None));
+        let mut fut = Box::pin(client.wait_view_ready(None));
         poll_once(fut.as_mut()).await;
-        assert_eq!(directory_wakers(), 1);
+        assert_eq!(view_waiters(), 1);
         drop(fut);
-        assert_eq!(directory_wakers(), 0);
+        assert_eq!(view_waiters(), 0);
 
         let mut fut = Box::pin(client.wait_connected(None));
         poll_once(fut.as_mut()).await;
@@ -2824,220 +2875,115 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn welcome_updates_replay_when_the_client_row_arrives() {
-        let client = Arc::new(Client::new(
+    async fn client_updates_and_group_events_follow_view_store_rules() {
+        let mut client = Client::new(
             crate::crypto::generate_identity(0),
             "127.0.0.1:9987".to_string(),
             "bot".to_string(),
             ClientOptions::default(),
-        ));
+        );
+        client.reset_for_connect();
+        let client = Arc::new(client);
         let sender = client.handler.lock().unwrap().create_packet_sender();
-        client.inner.lock().unwrap().status = ClientStatus::Connecting;
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connected;
+            inner.view.write().unwrap().finish();
+        }
+        client.inner.lock().unwrap().handle_command_lines(
+            "notifycliententerview cfid=0 ctid=3 reasonid=0 clid=7 client_nickname=Alice client_servergroups=6",
+            &sender,
+        );
 
-        let updated_seen = Arc::new(Mutex::new(Vec::new()));
-        let (ev_tx, ev_rx) = oneshot::channel();
-        let ev_tx = Arc::new(Mutex::new(Some(ev_tx)));
-        let handler_seen = Arc::clone(&updated_seen);
+        let (updated_tx, mut updated_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sg_tx, mut sg_rx) = tokio::sync::mpsc::unbounded_channel();
         client.on_client_updated(Arc::new(move |event| {
-            if let Event::ClientUpdated(info) = event {
-                handler_seen.lock().unwrap().push(info);
+            if let Event::ClientUpdated(ev) = event {
+                let _ = updated_tx.send(ev);
             }
-            if let Some(done) = ev_tx.lock().unwrap().take() {
-                let _ = done.send(());
+        }));
+        client.on_client_server_group_added(Arc::new(move |event| {
+            if let Event::ClientServerGroupAdded(ev) = event {
+                let _ = sg_tx.send(ev);
             }
         }));
 
-        // The update names a client the welcome has not introduced yet.
-        client.inner.lock().unwrap().handle_command_str(
-            "notifyclientupdated clid=7 client_input_muted=1 client_away=1 client_away_message=brb",
-            &sender,
-        );
-        assert!(client.inner.lock().unwrap().directory.client(7).is_none());
-
-        // The row is the batch snapshot from before the update was sent.
-        client.inner.lock().unwrap().handle_command_str(
-            "channelclientlist clid=7 cid=3 client_nickname=Alice client_input_muted=0",
-            &sender,
-        );
-        let stored = client
-            .inner
-            .lock()
-            .unwrap()
-            .directory
-            .client(7)
-            .expect("client")
-            .clone();
-        assert_eq!(stored.nickname, "Alice");
-        assert_eq!(stored.channel_id, 3);
-        assert_eq!(stored.input_muted, Some(true));
-        assert_eq!(stored.away, Some(true));
-        assert_eq!(stored.away_message.as_deref(), Some("brb"));
-
-        // The replayed patch dispatches the merged state as an event.
-        tokio::time::timeout(Duration::from_secs(1), ev_rx)
-            .await
-            .expect("replayed client updated event")
-            .ok();
-        assert_eq!(updated_seen.lock().unwrap().len(), 1);
-        assert_eq!(updated_seen.lock().unwrap()[0], stored);
-    }
-
-    #[tokio::test]
-    async fn welcome_rows_yield_to_enterview_leftview_and_decode_escapes() {
-        let client = Arc::new(Client::new(
-            crate::crypto::generate_identity(0),
-            "127.0.0.1:9987".to_string(),
-            "bot".to_string(),
-            ClientOptions::default(),
-        ));
-        let sender = client.handler.lock().unwrap().create_packet_sender();
-        client.inner.lock().unwrap().status = ClientStatus::Connecting;
-        let mut inner = client.inner.lock().unwrap();
-
-        // An enterview introduces the client with state newer than the row
-        // that follows it; the row must not replace the entry.
-        inner.handle_command_str(
-            "notifycliententerview clid=7 ctid=3 client_nickname=Fresh client_input_muted=1",
-            &sender,
-        );
-        inner.handle_command_str(
-            "channelclientlist clid=7 cid=9 client_nickname=Stale client_input_muted=0",
-            &sender,
-        );
-        let stored = inner.directory.client(7).expect("client").clone();
-        assert_eq!(stored.nickname, "Fresh");
-        assert_eq!(stored.channel_id, 3);
-        assert_eq!(stored.input_muted, Some(true));
-
-        // A client seen leaving must not be resurrected by its welcome row.
-        inner.handle_command_str("notifyclientleftview clid=8 reasonid=1", &sender);
-        inner.handle_command_str(
-            "channelclientlist clid=8 cid=4 client_nickname=Ghost",
-            &sender,
-        );
-        assert!(inner.directory.client(8).is_none());
-
-        // Wire escapes are decoded by parse_command before rows reach the
-        // cache; the away message needs no second unescape.
-        inner.handle_command_str(
-            "channelclientlist clid=9 cid=1 client_nickname=Esc client_away_message=brb\\saway",
-            &sender,
-        );
-        assert_eq!(
-            inner
-                .directory
-                .client(9)
-                .expect("client")
-                .away_message
-                .as_deref(),
-            Some("brb away")
-        );
-    }
-
-    #[tokio::test]
-    async fn client_updates_dispatch_events() {
-        let client = Arc::new(Client::new(
-            crate::crypto::generate_identity(0),
-            "127.0.0.1:9987".to_string(),
-            "bot".to_string(),
-            ClientOptions::default(),
-        ));
-        let sender = client.handler.lock().unwrap().create_packet_sender();
-        client.inner.lock().unwrap().status = ClientStatus::Connecting;
-        client.inner.lock().unwrap().handle_command_str(
-            "channelclientlist clid=7 cid=3 client_nickname=Alice",
-            &sender,
-        );
-
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let (done_tx, done_rx) = oneshot::channel();
-        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
-        let handler_seen = Arc::clone(&seen);
-        client.on_client_updated(Arc::new(move |event| {
-            if let Event::ClientUpdated(info) = event {
-                handler_seen.lock().unwrap().push(info);
-            }
-            if let Some(done) = done_tx.lock().unwrap().take() {
-                let _ = done.send(());
-            }
-        }));
-
+        // 1. 已知客户端更新：更新名册并派发带 current 的事件。
         client
             .inner
             .lock()
             .unwrap()
-            .handle_command_str("notifyclientupdated clid=7 client_input_muted=1", &sender);
-        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .handle_command_lines("notifyclientupdated clid=7 client_input_muted=1", &sender);
+        let ev1 = tokio::time::timeout(Duration::from_secs(1), updated_rx.recv())
             .await
             .expect("client updated event")
-            .ok();
-        {
-            let seen = seen.lock().unwrap();
-            assert_eq!(seen.len(), 1);
-            assert_eq!(seen[0].id, 7);
-            assert_eq!(seen[0].nickname, "Alice");
-            assert_eq!(seen[0].input_muted, Some(true));
-        }
+            .unwrap();
+        assert_eq!(ev1.id, 7);
+        assert_eq!(ev1.changes.input_muted, Patch::Set(true));
+        let cur = ev1.current.expect("merged current");
+        assert_eq!(cur.nickname, "Alice");
+        assert_eq!(cur.input_muted, Some(true));
 
-        // A server group change updates the record and dispatches too.
+        // 2. notifyservergroupclientadded 只派发强类型事件，不改写名册 server_groups。
+        let rev_before_sg = client.view_revision();
+        client.inner.lock().unwrap().handle_command_lines(
+            "notifyservergroupclientadded clid=7 sgid=8 name=Alice cluid=u7=",
+            &sender,
+        );
+        let sg = tokio::time::timeout(Duration::from_secs(1), sg_rx.recv())
+            .await
+            .expect("server group event")
+            .unwrap();
+        assert_eq!(sg.client_id, 7);
+        assert_eq!(sg.group_id, 8);
+        assert_eq!(client.client(7).unwrap().server_groups.as_deref(), Some(&[6][..]));
+        assert_eq!(client.view_revision(), rev_before_sg);
+
+        // 3. 未知客户端更新：不插入名册、不推进 revision，但照常派发 current=None 的事件。
+        let rev_before_unknown = client.view_revision();
         client
             .inner
             .lock()
             .unwrap()
-            .handle_command_str("notifyservergroupclientadded clid=7 sgid=8", &sender);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while seen.lock().unwrap().len() < 2 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "server group event missing"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(seen.lock().unwrap()[1].server_groups, vec!["8"]);
-
-        // Updates for unknown clients dispatch nothing.
-        client
-            .inner
-            .lock()
-            .unwrap()
-            .handle_command_str("notifyclientupdated clid=99 client_input_muted=1", &sender);
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(seen.lock().unwrap().len(), 2);
+            .handle_command_lines("notifyclientupdated clid=99 client_input_muted=1", &sender);
+        let ev_unknown = tokio::time::timeout(Duration::from_secs(1), updated_rx.recv())
+            .await
+            .expect("unknown client updated event")
+            .unwrap();
+        assert_eq!(ev_unknown.id, 99);
+        assert_eq!(ev_unknown.changes.input_muted, Patch::Set(true));
+        assert!(ev_unknown.current.is_none());
+        assert!(client.client(99).is_none());
+        assert_eq!(client.view_revision(), rev_before_unknown);
     }
 
     #[tokio::test]
     async fn notifyclientupdated_updates_avatar_hash_and_skips_raw_notification() {
-        let client = Arc::new(Client::new(
+        let mut client = Client::new(
             crate::crypto::generate_identity(0),
             "127.0.0.1:9987".to_string(),
             "bot".to_string(),
             ClientOptions::default(),
-        ));
+        );
+        client.reset_for_connect();
+        let client = Arc::new(client);
         let sender = client.handler.lock().unwrap().create_packet_sender();
-        client.inner.lock().unwrap().status = ClientStatus::Connecting;
-        client.inner.lock().unwrap().handle_command_str(
-            "channelclientlist clid=7 cid=3 client_nickname=Alice client_flag_avatar=",
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connected;
+            inner.view.write().unwrap().finish();
+        }
+        client.inner.lock().unwrap().handle_command_lines(
+            "notifycliententerview cfid=0 ctid=3 reasonid=0 clid=7 client_nickname=Alice client_flag_avatar=",
             &sender,
         );
-        assert_eq!(
-            client
-                .inner
-                .lock()
-                .unwrap()
-                .directory
-                .client(7)
-                .unwrap()
-                .avatar_hash,
-            None
-        );
+        assert_eq!(client.client(7).unwrap().avatar_hash, None);
 
         let (updated_tx, mut updated_rx) = tokio::sync::mpsc::unbounded_channel();
         let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel();
         client.on_client_updated(Arc::new(move |event| {
-            if let Event::ClientUpdated(info) = event {
-                let _ = updated_tx.send(info);
+            if let Event::ClientUpdated(ev) = event {
+                let _ = updated_tx.send(ev);
             }
         }));
         client.on_raw_notification(Arc::new(move |event| {
@@ -3047,7 +2993,7 @@ mod tests {
         }));
 
         // 1. 新增 avatar_hash
-        client.inner.lock().unwrap().handle_command_str(
+        client.inner.lock().unwrap().handle_command_lines(
             "notifyclientupdated clid=7 client_flag_avatar=hash_one",
             &sender,
         );
@@ -3055,23 +3001,26 @@ mod tests {
             .await
             .expect("avatar added event timeout")
             .unwrap();
-        assert_eq!(ev1.avatar_hash.as_deref(), Some("hash_one"));
+        assert_eq!(ev1.changes.avatar_hash, Patch::Set("hash_one".to_string()));
+        assert_eq!(ev1.current.unwrap().avatar_hash.as_deref(), Some("hash_one"));
 
-        // 2. 不带 client_flag_avatar 仅改昵称 -> 保留原有 avatar_hash
+        // 2. 不带 client_flag_avatar 仅改昵称 -> Patch::Unchanged，保留原有 avatar_hash
         client
             .inner
             .lock()
             .unwrap()
-            .handle_command_str("notifyclientupdated clid=7 client_nickname=Alice2", &sender);
+            .handle_command_lines("notifyclientupdated clid=7 client_nickname=Alice2", &sender);
         let ev2 = tokio::time::timeout(Duration::from_secs(1), updated_rx.recv())
             .await
             .expect("nickname update event timeout")
             .unwrap();
-        assert_eq!(ev2.nickname, "Alice2");
-        assert_eq!(ev2.avatar_hash.as_deref(), Some("hash_one"));
+        assert_eq!(ev2.changes.avatar_hash, Patch::Unchanged);
+        let cur2 = ev2.current.unwrap();
+        assert_eq!(cur2.nickname, "Alice2");
+        assert_eq!(cur2.avatar_hash.as_deref(), Some("hash_one"));
 
         // 3. 变更 avatar_hash
-        client.inner.lock().unwrap().handle_command_str(
+        client.inner.lock().unwrap().handle_command_lines(
             "notifyclientupdated clid=7 client_flag_avatar=hash_two",
             &sender,
         );
@@ -3079,59 +3028,113 @@ mod tests {
             .await
             .expect("avatar changed event timeout")
             .unwrap();
-        assert_eq!(ev3.avatar_hash.as_deref(), Some("hash_two"));
+        assert_eq!(ev3.changes.avatar_hash, Patch::Set("hash_two".to_string()));
+        assert_eq!(ev3.current.unwrap().avatar_hash.as_deref(), Some("hash_two"));
 
-        // 4. 空值 client_flag_avatar= 显式清空为 None
+        // 4. 空值 client_flag_avatar= 产出 Patch::Clear 并显式清空为 None
         client
             .inner
             .lock()
             .unwrap()
-            .handle_command_str("notifyclientupdated clid=7 client_flag_avatar=", &sender);
+            .handle_command_lines("notifyclientupdated clid=7 client_flag_avatar=", &sender);
         let ev4 = tokio::time::timeout(Duration::from_secs(1), updated_rx.recv())
             .await
             .expect("avatar cleared event timeout")
             .unwrap();
-        assert_eq!(ev4.avatar_hash, None);
+        assert_eq!(ev4.changes.avatar_hash, Patch::Clear);
+        assert_eq!(ev4.current.unwrap().avatar_hash, None);
+        assert_eq!(client.client(7).unwrap().avatar_hash, None);
 
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(raw_rx.try_recv().is_err());
     }
 
     #[tokio::test]
-    async fn welcome_group_ops_replay_when_the_client_row_arrives() {
-        let client = Arc::new(Client::new(
+    async fn server_group_notifications_in_either_order_agree_with_invoker_groups() {
+        let mut client = Client::new(
             crate::crypto::generate_identity(0),
             "127.0.0.1:9987".to_string(),
             "bot".to_string(),
             ClientOptions::default(),
-        ));
+        );
+        client.reset_for_connect();
+        let client = Arc::new(client);
         let sender = client.handler.lock().unwrap().create_packet_sender();
-        client.inner.lock().unwrap().status = ClientStatus::Connecting;
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connected;
+            inner.view.write().unwrap().finish();
+        }
 
-        // A group change names a client the welcome has not introduced yet.
-        client
-            .inner
-            .lock()
+        let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sg_tx, mut sg_rx) = tokio::sync::mpsc::unbounded_channel();
+        client.on_text_message(Arc::new(move |ev| {
+            if let Event::TextMessage(msg) = ev {
+                let _ = msg_tx.send(msg.invoker_groups);
+            }
+        }));
+        let sg_tx2 = sg_tx.clone();
+        client.on_client_server_group_added(Arc::new(move |ev| {
+            if let Event::ClientServerGroupAdded(g) = ev {
+                let _ = sg_tx.send(("add", g.group_id));
+            }
+        }));
+        client.on_client_server_group_removed(Arc::new(move |ev| {
+            if let Event::ClientServerGroupRemoved(g) = ev {
+                let _ = sg_tx2.send(("del", g.group_id));
+            }
+        }));
+
+        let text = "notifytextmessage targetmode=2 msg=hi invokerid=30 invokername=n30 invokeruid=uid30";
+        client.inner.lock().unwrap().handle_command_lines(
+            &format!(
+                "notifycliententerview cfid=0 ctid=2 reasonid=0 clid=30 client_unique_identifier=uid30 client_nickname=n30 client_servergroups=8\n{text}"
+            ),
+            &sender,
+        );
+        let g0 = tokio::time::timeout(Duration::from_secs(1), msg_rx.recv())
+            .await
             .unwrap()
-            .handle_command_str("notifyservergroupclientadded clid=7 sgid=8", &sender);
-        assert!(client.inner.lock().unwrap().directory.client(7).is_none());
+            .unwrap();
+        assert_eq!(g0.as_deref(), Some(&[8][..]));
 
-        // The row arrives without the group membership.
-        client.inner.lock().unwrap().handle_command_str(
-            "channelclientlist clid=7 cid=3 client_nickname=Alice client_servergroups=6",
+        // 顺序 A：先 notifyservergroupclientadded，再 notifyclientupdated
+        client.inner.lock().unwrap().handle_command_lines(
+            &format!(
+                "notifyservergroupclientadded sgid=6 clid=30 name=n30 cluid=uid30\n\
+                 notifyclientupdated clid=30 client_servergroups=6,8\n{text}"
+            ),
             &sender,
         );
         assert_eq!(
-            client
-                .inner
-                .lock()
-                .unwrap()
-                .directory
-                .client(7)
-                .expect("client")
-                .server_groups,
-            vec!["6", "8"]
+            tokio::time::timeout(Duration::from_secs(1), sg_rx.recv()).await.unwrap().unwrap(),
+            ("add", 6)
         );
+        let g1 = tokio::time::timeout(Duration::from_secs(1), msg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(g1.as_deref(), Some(&[6, 8][..]));
+        assert_eq!(client.client(30).unwrap().server_groups.as_deref(), Some(&[6, 8][..]));
+
+        // 顺序 B：先 notifyclientupdated，再 notifyservergroupclientdeleted
+        client.inner.lock().unwrap().handle_command_lines(
+            &format!(
+                "notifyclientupdated clid=30 client_servergroups=8\n\
+                 notifyservergroupclientdeleted sgid=6 clid=30 name=n30 cluid=uid30\n{text}"
+            ),
+            &sender,
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), sg_rx.recv()).await.unwrap().unwrap(),
+            ("del", 6)
+        );
+        let g2 = tokio::time::timeout(Duration::from_secs(1), msg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(g2.as_deref(), Some(&[8][..]));
+        assert_eq!(client.client(30).unwrap().server_groups.as_deref(), Some(&[8][..]));
     }
 
     #[tokio::test]
@@ -3150,32 +3153,13 @@ mod tests {
             &sender,
         );
 
-        let inner = client.inner.lock().unwrap();
-        assert_eq!(inner.directory.client(110).expect("110").channel_id, 20);
-        assert_eq!(inner.directory.client(111).expect("111").channel_id, 20);
-        assert_eq!(inner.directory.client(112).expect("112").channel_id, 20);
-    }
-
-    fn client_info(id: i32) -> ClientInfo {
-        ClientInfo {
-            id,
-            nickname: format!("client-{id}"),
-            uid: String::new(),
-            channel_id: 1,
-            r#type: 0,
-            server_groups: Vec::new(),
-            away: None,
-            away_message: None,
-            input_muted: None,
-            output_muted: None,
-            channel_commander: None,
-            is_streaming: None,
-            avatar_hash: None,
-        }
+        assert_eq!(client.client(110).expect("110").channel_id, 20);
+        assert_eq!(client.client(111).expect("111").channel_id, 20);
+        assert_eq!(client.client(112).expect("112").channel_id, 20);
     }
 
     #[tokio::test]
-    async fn client_updated_handlers_run_in_dispatch_order() {
+    async fn serial_event_handlers_run_in_dispatch_order() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (done_tx, done_rx) = oneshot::channel();
         let done_tx = Arc::new(Mutex::new(Some(done_tx)));
@@ -3184,11 +3168,11 @@ mod tests {
             let seen = Arc::clone(&seen);
             let done_tx = Arc::clone(&done_tx);
             Arc::new(move |event| {
-                let Event::ClientUpdated(info) = event else {
+                let Event::ClientUpdated(ev) = event else {
                     return;
                 };
                 std::thread::sleep(Duration::from_millis(2));
-                seen.lock().unwrap().push(info.id);
+                seen.lock().unwrap().push(ev.id);
                 if seen.lock().unwrap().len() == 3 {
                     if let Some(done) = done_tx.lock().unwrap().take() {
                         let _ = done.send(());
@@ -3199,18 +3183,18 @@ mod tests {
 
         let mut serial = SerialEventHandler::new(handler);
         for id in 1..=3 {
-            serial.enqueue(Event::ClientUpdated(client_info(id)));
+            serial.enqueue(Event::ClientUpdated(Box::new(client_updated_event(id))));
         }
 
         tokio::time::timeout(Duration::from_secs(1), done_rx)
             .await
-            .expect("client updated handlers did not finish")
+            .expect("serial handlers did not finish")
             .ok();
         assert_eq!(*seen.lock().unwrap(), vec![1, 2, 3]);
     }
 
     #[tokio::test]
-    async fn slow_handlers_drop_the_oldest_queued_updates() {
+    async fn slow_serial_handlers_drop_the_oldest_queued_updates() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (done_tx, done_rx) = oneshot::channel();
         let done_tx = Arc::new(Mutex::new(Some(done_tx)));
@@ -3219,12 +3203,12 @@ mod tests {
             let seen = Arc::clone(&seen);
             let done_tx = Arc::clone(&done_tx);
             Arc::new(move |event| {
-                let Event::ClientUpdated(info) = event else {
+                let Event::ClientUpdated(ev) = event else {
                     return;
                 };
                 std::thread::sleep(Duration::from_millis(1));
-                seen.lock().unwrap().push(info.id);
-                if seen.lock().unwrap().len() == MAX_QUEUED_CLIENT_UPDATES {
+                seen.lock().unwrap().push(ev.id);
+                if seen.lock().unwrap().len() == MAX_QUEUED_SERIAL_EVENTS {
                     if let Some(done) = done_tx.lock().unwrap().take() {
                         let _ = done.send(());
                     }
@@ -3233,8 +3217,8 @@ mod tests {
         };
 
         let mut serial = SerialEventHandler::new(handler);
-        for id in 0..(MAX_QUEUED_CLIENT_UPDATES as i32 + 44) {
-            serial.enqueue(Event::ClientUpdated(client_info(id)));
+        for id in 0..(MAX_QUEUED_SERIAL_EVENTS as i32 + 44) {
+            serial.enqueue(Event::ClientUpdated(Box::new(client_updated_event(id))));
         }
 
         tokio::time::timeout(Duration::from_secs(10), done_rx)
@@ -3242,85 +3226,847 @@ mod tests {
             .expect("bounded queue did not drain")
             .ok();
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), MAX_QUEUED_CLIENT_UPDATES);
+        assert_eq!(seen.len(), MAX_QUEUED_SERIAL_EVENTS);
         assert_eq!(seen[0], 44);
-        assert_eq!(*seen.last().unwrap(), MAX_QUEUED_CLIENT_UPDATES as i32 + 43);
+        assert_eq!(
+            *seen.last().unwrap(),
+            MAX_QUEUED_SERIAL_EVENTS as i32 + 43
+        );
     }
 
     #[tokio::test]
-    async fn directory_snapshot_handlers_run_serially_with_the_newest_state() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let active = Arc::new(AtomicBool::new(false));
-        let overlapped = Arc::new(AtomicBool::new(false));
+    async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadlock() {
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        );
+        client.reset_for_connect();
+        let client = Arc::new(client);
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connected;
+            inner.clid = 1;
+            inner.view.write().unwrap().set_self_id(1);
+            inner.view.write().unwrap().collect_channel(ChannelInfo {
+                id: 1,
+                parent_id: 0,
+                order: 0,
+                name: "Lobby".into(),
+                description: String::new(),
+                password_protected: None,
+                max_clients: None,
+                max_clients_limited: None,
+                codec: None,
+                icon_id: None,
+            });
+            inner.view.write().unwrap().finish();
+        }
+
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let panic_once = Arc::new(AtomicUsize::new(0));
         let (done_tx, done_rx) = oneshot::channel();
         let done_tx = Arc::new(Mutex::new(Some(done_tx)));
 
-        let handler: EventHandler = {
-            let seen = Arc::clone(&seen);
-            let active = Arc::clone(&active);
-            let overlapped = Arc::clone(&overlapped);
-            let done_tx = Arc::clone(&done_tx);
-            Arc::new(move |event| {
-                if active.swap(true, Ordering::SeqCst) {
-                    overlapped.store(true, Ordering::SeqCst);
-                }
-                let Event::DirectorySnapshot(snapshot) = event else {
-                    return;
-                };
-                std::thread::sleep(Duration::from_millis(2));
-                seen.lock().unwrap().push(snapshot.channels[0].id);
-                active.store(false, Ordering::SeqCst);
-                if seen.lock().unwrap().len() == 1 {
-                    if let Some(done) = done_tx.lock().unwrap().take() {
-                        let _ = done.send(());
+        // 每个回调内部同步调用 client.clients() / client.channels() / client.view_status()，验证无死锁。
+        {
+            let log = Arc::clone(&log);
+            let probe = Arc::clone(&client);
+            let panic_once = Arc::clone(&panic_once);
+            client.on_channel_created(Arc::new(move |ev| {
+                if let Event::ChannelCreated(c) = ev {
+                    let count = probe.channels().len();
+                    log.lock().unwrap().push(format!("ch_created:{}:{count}", c.channel_id));
+                    if panic_once.fetch_add(1, Ordering::SeqCst) == 0 {
+                        panic!("intentional panic inside ordered dispatcher");
                     }
                 }
-            })
-        };
-
-        let mut handler = OrderedDirectoryHandler::new(handler);
-        for channel_id in 1..=3 {
-            handler.enqueue(snapshot(channel_id));
+            }));
+        }
+        {
+            let log = Arc::clone(&log);
+            let probe = Arc::clone(&client);
+            client.on_client_enter(Arc::new(move |ev| {
+                if let Event::ClientEnter(e) = ev {
+                    let present = probe.client(e.client.id).is_some();
+                    log.lock().unwrap().push(format!("enter:{}:{present}", e.client.id));
+                }
+            }));
+        }
+        {
+            let log = Arc::clone(&log);
+            let probe = Arc::clone(&client);
+            client.on_client_moved(Arc::new(move |ev| {
+                if let Event::ClientMoved(m) = ev {
+                    let _ = probe.clients();
+                    log.lock().unwrap().push(format!(
+                        "move:{}:{}->{}",
+                        m.id,
+                        m.from_channel_id.unwrap_or(0),
+                        m.target_channel_id
+                    ));
+                }
+            }));
+        }
+        {
+            let log = Arc::clone(&log);
+            let probe = Arc::clone(&client);
+            client.on_client_updated(Arc::new(move |ev| {
+                if let Event::ClientUpdated(u) = ev {
+                    let _ = probe.self_client();
+                    let _ = probe.view_status();
+                    log.lock().unwrap().push(format!("update:{}", u.id));
+                }
+            }));
+        }
+        {
+            let log = Arc::clone(&log);
+            let probe = Arc::clone(&client);
+            client.on_client_leave(Arc::new(move |ev| {
+                if let Event::ClientLeave(l) = ev {
+                    let present = probe.client(l.id).is_some();
+                    log.lock().unwrap().push(format!("leave:{}:{present}", l.id));
+                }
+            }));
+        }
+        {
+            let log = Arc::clone(&log);
+            let done_tx = Arc::clone(&done_tx);
+            client.on_view_changed(Arc::new(move |ev| {
+                if let Event::ViewChanged(v) = ev {
+                    log.lock().unwrap().push(format!("view_changed:{}", v.revision));
+                    if let Some(tx) = done_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }));
         }
 
-        tokio::time::timeout(Duration::from_secs(1), done_rx)
+        // 在同一个收包批次内交错写入频道与客户端事件。
+        client.inner.lock().unwrap().handle_command_lines(
+            "notifychannelcreated cid=2 cpid=0 channel_order=1 channel_name=Room\\s2 invokerid=1\n\
+             notifycliententerview cfid=0 ctid=1 reasonid=0 clid=30 client_nickname=Bob\n\
+             notifyclientmoved clid=30 ctid=2 reasonid=0\n\
+             notifyclientupdated clid=30 client_nickname=Bobby\n\
+             notifyclientleftview clid=30 cfid=2 ctid=0 reasonid=8",
+            &sender,
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
             .await
-            .expect("directory handlers did not finish")
-            .expect("directory handler");
-        assert!(!overlapped.load(Ordering::SeqCst));
-        assert_eq!(*seen.lock().unwrap(), vec![3]);
+            .expect("ordered queue did not finish after panic")
+            .expect("done channel");
+
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0], "ch_created:2:2");
+        assert!(entries[1].starts_with("enter:30:"));
+        assert_eq!(entries[2], "move:30:1->2");
+        assert_eq!(entries[3], "update:30");
+        assert_eq!(entries[4], "leave:30:false");
+        assert!(entries[5].starts_with("view_changed:"));
     }
 
     #[tokio::test]
-    async fn directory_snapshot_handler_survives_a_panic() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (done_tx, done_rx) = oneshot::channel();
-        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
-        let handler: EventHandler = {
-            let calls = Arc::clone(&calls);
-            let done_tx = Arc::clone(&done_tx);
-            Arc::new(move |_| {
-                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    panic!("directory handler panic");
-                }
-                if let Some(done) = done_tx.lock().unwrap().take() {
-                    let _ = done.send(());
-                }
-            })
-        };
+    async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "watcher".to_string(),
+            ClientOptions::default(),
+        );
+        assert_eq!(client.view_status(), ViewStatus::Empty);
+        assert_eq!(client.view_revision(), 0);
+        assert!(client.self_client().is_none());
 
-        let mut handler = OrderedDirectoryHandler::new(handler);
-        handler.enqueue(snapshot(1));
-        while calls.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
-        handler.enqueue(snapshot(2));
+        client.reset_for_connect();
+        assert_eq!(client.view_status(), ViewStatus::Loading);
 
-        tokio::time::timeout(Duration::from_secs(1), done_rx)
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx_ready = events_tx.clone();
+        client.on_view_ready(Arc::new(move |ev| {
+            if let Event::ViewReady(v) = ev {
+                let _ = tx_ready.send(("ready", v.revision));
+            }
+        }));
+        client.on_view_changed(Arc::new(move |ev| {
+            if let Event::ViewChanged(v) = ev {
+                let _ = events_tx.send(("changed", v.revision));
+            }
+        }));
+
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        // initserver -> Connected，建立 aclid=12。
+        client.inner.lock().unwrap().handle_command_lines(
+            "initserver aclid=12 acn=watcher virtualserver_name=Demo",
+            &sender,
+        );
+        assert_eq!(client.status(), ClientStatus::Connected);
+        assert_eq!(client.client_id(), 12);
+
+        // 欢迎流期间推送无序频道与 enterview：频道树不暴露，ViewChanged 必须保持静默。
+        client.inner.lock().unwrap().handle_command_lines(
+            "channellist cid=2 pid=0 channel_order=1 channel_name=Alpha\n\
+             channellist cid=1 pid=0 channel_order=0 channel_name=Lobby\n\
+             channellist cid=6 pid=2 channel_order=5 channel_name=Alpha-2\n\
+             channellist cid=5 pid=2 channel_order=0 channel_name=Alpha-1\n\
+             notifycliententerview cfid=0 ctid=2 reasonid=0 clid=12 client_unique_identifier=selfuid client_nickname=watcher\n\
+             notifycliententerview cfid=0 ctid=2 reasonid=0 clid=13 client_unique_identifier=peeruid client_nickname=peer",
+            &sender,
+        );
+        assert_eq!(client.view_status(), ViewStatus::Loading);
+        assert!(client.channels().is_empty());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            events_rx.try_recv().is_err(),
+            "ViewChanged must stay silent during Loading"
+        );
+
+        // channellistfinished -> finish() -> ViewReady -> welcome_complete。
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .handle_command_lines("channellistfinished", &sender);
+
+        let (kind, ready_rev) = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
             .await
-            .expect("directory handler stopped after panic")
-            .expect("directory handler");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+            .expect("ViewReady timeout")
+            .unwrap();
+        assert_eq!(kind, "ready");
+        assert_eq!(client.view_status(), ViewStatus::Live);
+        assert_eq!(client.view_revision(), ready_rev);
+        assert_eq!(
+            client.channels().iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![1, 2, 5, 6]
+        );
+        assert_eq!(
+            client.children(0).iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            client.children(2).iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![5, 6]
+        );
+        assert_eq!(
+            client.channel_path(6).iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![2, 6]
+        );
+        assert_eq!(client.self_client().unwrap().id, 12);
+        assert_eq!(client.channel_id(), 2);
+        assert_eq!(client.clients_in(2).len(), 2);
+
+        // Live 阶段变更派发 ViewChanged 且 revision 单调递增。
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .handle_command_lines("notifyclientupdated clid=13 client_nickname=peer2", &sender);
+        let (kind, live_rev) = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .expect("live ViewChanged timeout")
+            .unwrap();
+        assert_eq!(kind, "changed");
+        assert!(live_rev > ready_rev);
+
+        // 断线切入 Stale，保留最后一份数据，wait_view_ready 返回 NotConnected。
+        client.inner.lock().unwrap().handle_connection_closed(None);
+        let (kind, stale_rev) = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .expect("stale ViewChanged timeout")
+            .unwrap();
+        assert_eq!(kind, "changed");
+        assert!(stale_rev > live_rev);
+        assert_eq!(client.view_status(), ViewStatus::Stale);
+        assert_eq!(client.channels().len(), 4);
+        assert_eq!(client.clients().len(), 2);
+        assert_eq!(client.self_client().unwrap().id, 12);
+        assert!(matches!(
+            client.wait_view_ready(None).await,
+            Err(Error::NotConnected)
+        ));
+
+        // 重连触发 reset_for_connect：清空旧数据并回到 Loading，revision 继续递增。
+        client.reset_for_connect();
+        assert_eq!(client.view_status(), ViewStatus::Loading);
+        assert!(client.view_revision() > stale_rev);
+        assert!(client.channels().is_empty());
+        assert!(client.clients().is_empty());
+        assert!(client.self_client().is_none());
+
+        client.inner.lock().unwrap().handle_command_lines(
+            "initserver aclid=25 acn=watcher virtualserver_name=Demo2\n\
+             channellist cid=1 pid=0 channel_order=0 channel_name=NewLobby\n\
+             notifycliententerview cfid=0 ctid=1 reasonid=0 clid=25 client_nickname=watcher\n\
+             channellistfinished",
+            &sender,
+        );
+        let (kind, second_ready_rev) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+                .await
+                .expect("second ViewReady timeout")
+                .unwrap();
+        assert_eq!(kind, "ready");
+        assert!(second_ready_rev > stale_rev);
+        assert_eq!(client.self_client().unwrap().id, 25);
+        assert_eq!(client.channels()[0].name, "NewLobby");
+    }
+
+    #[tokio::test]
+    async fn channellistfinished_is_ignored_before_connected_and_duplicate_is_noop() {
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "watcher".to_string(),
+            ClientOptions::default(),
+        );
+        client.reset_for_connect();
+        let client = Arc::new(client);
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        client.inner.lock().unwrap().status = ClientStatus::Connecting;
+
+        let ready_count = Arc::new(AtomicUsize::new(0));
+        let ready_count_cb = Arc::clone(&ready_count);
+        client.on_view_ready(Arc::new(move |_| {
+            ready_count_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Connecting 阶段（initserver 尚未完成）收到 channellistfinished 必须忽略。
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .handle_command_lines("channellistfinished", &sender);
+        assert_eq!(client.view_status(), ViewStatus::Loading);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(ready_count.load(Ordering::SeqCst), 0);
+
+        // 连接建立后首次 channellistfinished 触发一次 ViewReady，第二次忽略。
+        client.inner.lock().unwrap().handle_command_lines(
+            "initserver aclid=3 acn=watcher\nchannellistfinished\nchannellistfinished",
+            &sender,
+        );
+        assert_eq!(client.view_status(), ViewStatus::Live);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(ready_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn self_identification_uses_only_aclid_and_syncs_nickname_on_enter_and_update() {
+        // 1. 缺失或非法 aclid 不得回退到 clid 字段。
+        let no_aclid = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        );
+        let sender0 = no_aclid.handler.lock().unwrap().create_packet_sender();
+        no_aclid
+            .inner
+            .lock()
+            .unwrap()
+            .handle_command_lines("initserver clid=99 virtualserver_name=NoAclid", &sender0);
+        assert_eq!(no_aclid.client_id(), 0);
+
+        // 2. 合法 aclid=7：其他客户端使用 bot1 昵称绝不能覆盖本端 clid；本端 enter/update 同步昵称。
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        );
+        client.reset_for_connect();
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .handle_command_lines("initserver aclid=7 virtualserver_name=Srv", &sender);
+        assert_eq!(client.client_id(), 7);
+        assert_eq!(client.current_nickname(), "bot");
+
+        client.inner.lock().unwrap().handle_command_lines(
+            "notifycliententerview cfid=0 ctid=2 reasonid=0 clid=8 client_nickname=bot1",
+            &sender,
+        );
+        assert_eq!(client.client_id(), 7);
+        assert_eq!(client.current_nickname(), "bot");
+
+        client.inner.lock().unwrap().handle_command_lines(
+            "notifycliententerview cfid=0 ctid=3 reasonid=0 clid=7 client_nickname=bot2",
+            &sender,
+        );
+        assert_eq!(client.client_id(), 7);
+        assert_eq!(client.channel_id(), 3);
+        assert_eq!(client.current_nickname(), "bot2");
+
+        client.inner.lock().unwrap().handle_command_lines(
+            "notifyclientupdated clid=7 client_nickname=bot_renamed",
+            &sender,
+        );
+        assert_eq!(client.current_nickname(), "bot_renamed");
+        assert_eq!(client.self_client().unwrap().nickname, "bot_renamed");
+    }
+
+    #[tokio::test]
+    async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
+        // A. 频道踢（reasonid=4）在 ClientMoved 触发 Kicked，不断开连接；随后服务器踢（reasonid=5）在 ClientLeave 触发 Kicked 并断开。
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        );
+        client.reset_for_connect();
+        let client = Arc::new(client);
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+
+        let (kicked_tx, mut kicked_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (disc_tx, mut disc_rx) = tokio::sync::mpsc::unbounded_channel();
+        client.on_kicked(Arc::new(move |ev| {
+            if let Event::Kicked(k) = ev {
+                let _ = kicked_tx.send(k);
+            }
+        }));
+        client.on_disconnected(Arc::new(move |ev| {
+            if let Event::Disconnected(err) = ev {
+                let _ = disc_tx.send(err);
+            }
+        }));
+
+        client.inner.lock().unwrap().handle_command_lines(
+            "initserver aclid=7\n\
+             notifycliententerview cfid=0 ctid=2 reasonid=0 clid=7 client_nickname=bot\n\
+             channellistfinished",
+            &sender,
+        );
+
+        // 频道踢（reasonid=4）
+        client.inner.lock().unwrap().handle_command_lines(
+            "notifyclientmoved clid=7 cfid=2 ctid=1 reasonid=4 reasonmsg=moved\\sout invokerid=2 invokername=Mod invokeruid=mod=",
+            &sender,
+        );
+        let ch_kick = tokio::time::timeout(Duration::from_secs(1), kicked_rx.recv())
+            .await
+            .expect("channel kick timeout")
+            .unwrap();
+        assert_eq!(ch_kick.reason_id, 4);
+        assert_eq!(ch_kick.reason_msg, "moved out");
+        assert_eq!(ch_kick.invoker_id, 2);
+        assert_eq!(ch_kick.invoker_name, "Mod");
+        assert_eq!(ch_kick.invoker_uid, "mod=");
+        assert_eq!(ch_kick.ban_duration_ms, None);
+        assert_eq!(client.status(), ClientStatus::Connected);
+        assert_eq!(client.channel_id(), 1);
+        assert!(disc_rx.try_recv().is_err());
+
+        // 服务器踢（reasonid=5）
+        client.inner.lock().unwrap().handle_command_lines(
+            "notifyclientleftview clid=7 cfid=1 ctid=0 reasonid=5 reasonmsg=kicked\\sout invokerid=2 invokername=Mod invokeruid=mod=",
+            &sender,
+        );
+        let srv_kick = tokio::time::timeout(Duration::from_secs(1), kicked_rx.recv())
+            .await
+            .expect("server kick timeout")
+            .unwrap();
+        assert_eq!(srv_kick.reason_id, 5);
+        assert_eq!(srv_kick.reason_msg, "kicked out");
+        assert_eq!(srv_kick.ban_duration_ms, None);
+        let disc_err = tokio::time::timeout(Duration::from_secs(1), disc_rx.recv())
+            .await
+            .expect("server kick disconnect timeout")
+            .unwrap();
+        assert!(matches!(
+            disc_err,
+            Some(Error::Removed(ref r)) if r.reason_id == 5 && r.reason_msg == "kicked out"
+        ));
+        assert_eq!(client.status(), ClientStatus::Disconnected);
+        assert_eq!(client.view_status(), ViewStatus::Stale);
+
+        // B. 封禁（reasonid=6）带 bantime，触发 Kicked 并断开，同时拒绝挂起的 wait_view_ready。
+        let mut banned_client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        );
+        banned_client.reset_for_connect();
+        let banned_client = Arc::new(banned_client);
+        let ban_sender = banned_client.handler.lock().unwrap().create_packet_sender();
+        let (ban_kicked_tx, mut ban_kicked_rx) = tokio::sync::mpsc::unbounded_channel();
+        banned_client.on_kicked(Arc::new(move |ev| {
+            if let Event::Kicked(k) = ev {
+                let _ = ban_kicked_tx.send(k);
+            }
+        }));
+        banned_client.inner.lock().unwrap().handle_command_lines(
+            "initserver aclid=9\nnotifycliententerview cfid=0 ctid=1 reasonid=0 clid=9 client_nickname=bot",
+            &ban_sender,
+        );
+        let waiter_client = Arc::clone(&banned_client);
+        let waiter = tokio::spawn(async move { waiter_client.wait_view_ready(None).await });
+        tokio::task::yield_now().await;
+
+        banned_client.inner.lock().unwrap().handle_command_lines(
+            "notifyclientleftview clid=9 cfid=1 ctid=0 reasonid=6 reasonmsg=banned bantime=600 invokerid=2 invokername=Admin invokeruid=adm=",
+            &ban_sender,
+        );
+        let ban_ev = tokio::time::timeout(Duration::from_secs(1), ban_kicked_rx.recv())
+            .await
+            .expect("ban kicked timeout")
+            .unwrap();
+        assert_eq!(ban_ev.reason_id, 6);
+        assert_eq!(ban_ev.ban_duration_ms, Some(600_000));
+
+        let wait_err = waiter.await.unwrap().expect_err("wait_view_ready rejected");
+        assert!(matches!(
+            wait_err,
+            Error::Removed(ref r) if r.reason_id == 6 && r.ban_duration_ms == Some(600_000)
+        ));
+        assert_eq!(banned_client.status(), ClientStatus::Disconnected);
+        assert_eq!(banned_client.view_status(), ViewStatus::Stale);
+    }
+
+    #[tokio::test]
+    async fn clid_zero_icon_clear_and_channel_group_changed_semantics() {
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        );
+        client.reset_for_connect();
+        let client = Arc::new(client);
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        {
+            let mut inner = client.inner.lock().unwrap();
+            inner.status = ClientStatus::Connected;
+            inner.view.write().unwrap().finish();
+        }
+
+        let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (upd_tx, mut upd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cg_tx, mut cg_rx) = tokio::sync::mpsc::unbounded_channel();
+        client.on_raw_notification(Arc::new(move |ev| {
+            if let Event::RawNotification { name, .. } = ev {
+                let _ = raw_tx.send(name);
+            }
+        }));
+        client.on_client_updated(Arc::new(move |ev| {
+            if let Event::ClientUpdated(u) = ev {
+                let _ = upd_tx.send(u);
+            }
+        }));
+        client.on_client_channel_group_changed(Arc::new(move |ev| {
+            if let Event::ClientChannelGroupChanged(c) = ev {
+                let _ = cg_tx.send(c);
+            }
+        }));
+
+        // 1. clid=0 在 enter / leave / move / update 均被丢弃为 RawNotification，不污染名册。
+        let rev0 = client.view_revision();
+        for line in [
+            "notifycliententerview clid=0 ctid=1 client_nickname=zero",
+            "notifyclientleftview clid=0 ctid=0 reasonid=8",
+            "notifyclientmoved clid=0 ctid=2 reasonid=0",
+            "notifyclientupdated clid=0 client_nickname=zero2",
+        ] {
+            client.inner.lock().unwrap().handle_command_lines(line, &sender);
+        }
+        for expected in [
+            "notifycliententerview",
+            "notifyclientleftview",
+            "notifyclientmoved",
+            "notifyclientupdated",
+        ] {
+            let got = tokio::time::timeout(Duration::from_secs(1), raw_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, expected);
+        }
+        assert!(client.clients().is_empty());
+        assert_eq!(client.view_revision(), rev0);
+
+        // 2. icon_id 设置与置 0 清空（Patch::Clear）。
+        client.inner.lock().unwrap().handle_command_lines(
+            "notifycliententerview cfid=0 ctid=3 reasonid=0 clid=40 client_nickname=n40 client_icon_id=123",
+            &sender,
+        );
+        assert_eq!(client.client(40).unwrap().icon_id, Some(123));
+
+        client
+            .inner
+            .lock()
+            .unwrap()
+            .handle_command_lines("notifyclientupdated clid=40 client_icon_id=0", &sender);
+        let u1 = tokio::time::timeout(Duration::from_secs(1), upd_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(u1.changes.icon_id, Patch::Clear);
+        assert_eq!(u1.current.unwrap().icon_id, None);
+        assert_eq!(client.client(40).unwrap().icon_id, None);
+
+        // 3. notifyclientchannelgroupchanged 仅在 cid 与当前所在频道一致时改写名册。
+        client.inner.lock().unwrap().handle_command_lines(
+            "notifyclientchannelgroupchanged cgid=8 cid=99 clid=40 invokerid=1 invokername=Admin invokeruid=adm=",
+            &sender,
+        );
+        let cg1 = tokio::time::timeout(Duration::from_secs(1), cg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((cg1.client_id, cg1.channel_id, cg1.channel_group_id), (40, 99, 8));
+        assert_eq!(client.client(40).unwrap().channel_group_id, None);
+
+        client.inner.lock().unwrap().handle_command_lines(
+            "notifyclientchannelgroupchanged cgid=8 cid=3 clid=40 invokerid=1 invokername=Admin invokeruid=adm=",
+            &sender,
+        );
+        let cg2 = tokio::time::timeout(Duration::from_secs(1), cg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((cg2.client_id, cg2.channel_id, cg2.channel_group_id), (40, 3, 8));
+        assert_eq!(client.client(40).unwrap().channel_group_id, Some(8));
+    }
+
+    #[tokio::test]
+    async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
+        let mut client = Client::new(
+            crate::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        );
+        client.reset_for_connect();
+        let client = Arc::new(client);
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sent_rec = Arc::clone(&sent);
+        let inner = Arc::clone(&client.inner);
+        let sender_for_mock = client.handler.lock().unwrap().create_packet_sender();
+
+        *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+            sent_rec.lock().unwrap().push(line.clone());
+            let rc: i32 = line
+                .split_whitespace()
+                .find_map(|p| p.strip_prefix("return_code="))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut inner = inner.lock().unwrap();
+            if line.starts_with("channelsubscribe cid=99") {
+                inner.cmd_track.resolve(
+                    rc,
+                    Some(Error::ServerError {
+                        id: "2568".into(),
+                        server_message: "insufficient client permissions".into(),
+                        extra_message: None,
+                    }),
+                );
+            } else if line.starts_with("clientlist ") {
+                inner.handle_command_lines(
+                    "clid=7 cid=3 client_database_id=12 client_nickname=Foo\\\\sBar\\sBaz client_type=0 client_unique_identifier=uid7 client_servergroups=6,8 client_icon_id=0 client_flag_avatar=",
+                    &sender_for_mock,
+                );
+                inner.cmd_track.resolve(rc, None);
+            } else if line.starts_with("clientfind pattern=missing") {
+                inner.cmd_track.resolve(
+                    rc,
+                    Some(Error::ServerError {
+                        id: "512".into(),
+                        server_message: "invalid clientID".into(),
+                        extra_message: None,
+                    }),
+                );
+            } else if line.starts_with("clientfind pattern=empty") {
+                inner.cmd_track.resolve(
+                    rc,
+                    Some(Error::ServerError {
+                        id: "1281".into(),
+                        server_message: "database empty result set".into(),
+                        extra_message: None,
+                    }),
+                );
+            } else if line.starts_with("clientfind pattern=denied") {
+                inner.cmd_track.resolve(
+                    rc,
+                    Some(Error::ServerError {
+                        id: "2568".into(),
+                        server_message: "insufficient client permissions".into(),
+                        extra_message: None,
+                    }),
+                );
+            } else if line.starts_with("clientfind ") {
+                inner.handle_command_lines(
+                    "clid=7 client_nickname=Alice\\sOne cid=3|clid=8 client_nickname=Alice\\sTwo",
+                    &sender_for_mock,
+                );
+                inner.cmd_track.resolve(rc, None);
+            } else if line.starts_with("clientgetuidfromclid ") {
+                inner.handle_command_lines(
+                    "cluid=uid7= clid=7 nickname=Alice\\sOne",
+                    &sender_for_mock,
+                );
+                inner.cmd_track.resolve(rc, None);
+            } else if line.starts_with("clientgetids cluid=none") {
+                inner.cmd_track.resolve(
+                    rc,
+                    Some(Error::ServerError {
+                        id: "1281".into(),
+                        server_message: "database empty result set".into(),
+                        extra_message: None,
+                    }),
+                );
+            } else if line.starts_with("clientgetids ") {
+                inner.handle_command_lines(
+                    "cluid=uid7= clid=7 name=Alice\\sOne|cluid=uid7= clid=19 name=Alice\\sAlt",
+                    &sender_for_mock,
+                );
+                inner.cmd_track.resolve(rc, None);
+            } else {
+                inner.cmd_track.resolve(rc, None);
+            }
+            Box::pin(async { Ok(()) })
+        });
+
+        // 1. 欢迎完成不自动发订阅命令。
+        let sender = client.handler.lock().unwrap().create_packet_sender();
+        client.inner.lock().unwrap().handle_command_lines(
+            "initserver aclid=1\nchannellist cid=1 pid=0 channel_order=0 channel_name=Lobby\nchannellistfinished",
+            &sender,
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(sent.lock().unwrap().is_empty());
+
+        // 2. 频道订阅/退订命令及报错原样透传。
+        client.subscribe_channel(5).await.unwrap();
+        assert!(sent.lock().unwrap().last().unwrap().starts_with("channelsubscribe cid=5 "));
+        client.unsubscribe_channel(5).await.unwrap();
+        assert!(
+            sent.lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .starts_with("channelunsubscribe cid=5 ")
+        );
+        client.subscribe_all_channels().await.unwrap();
+        assert!(
+            sent.lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .starts_with("channelsubscribeall ")
+        );
+        client.unsubscribe_all_channels().await.unwrap();
+        assert!(
+            sent.lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .starts_with("channelunsubscribeall ")
+        );
+        let sub_err = client.subscribe_channel(99).await.unwrap_err();
+        assert!(matches!(sub_err, Error::ServerError { id, .. } if id == "2568"));
+
+        // 3. list_clients 支持 ClientListOptions 且不再对 client_nickname 做二次 unescape。
+        let listed = client
+            .list_clients(ClientListOptions {
+                uid: true,
+                away: true,
+                groups: true,
+                icon: true,
+                ..ClientListOptions::default()
+            })
+            .await
+            .unwrap();
+        let list_cmd = sent.lock().unwrap().last().unwrap().clone();
+        assert!(list_cmd.starts_with("clientlist -uid -away -groups -icon "));
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, 7);
+        assert_eq!(listed[0].nickname, "Foo\\sBar Baz");
+        assert_eq!(listed[0].uid.as_deref(), Some("uid7"));
+        assert_eq!(listed[0].server_groups.as_deref(), Some(&[6, 8][..]));
+        assert_eq!(listed[0].icon_id, None);
+        assert_eq!(listed[0].avatar_hash, None);
+
+        // 4. find_clients 支持可选 -cid / -chuid，且 512 / 1281 返回空列表，其他错误透传。
+        let found = client
+            .find_clients(
+                "Alice",
+                ClientFindOptions {
+                    channel_id: true,
+                    channel_uid: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            sent.lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .starts_with("clientfind pattern=Alice -cid -chuid ")
+        );
+        assert_eq!(
+            found,
+            vec![
+                ClientMatch {
+                    id: 7,
+                    nickname: "Alice One".into(),
+                    channel_id: Some(3),
+                    channel_uid: None,
+                },
+                ClientMatch {
+                    id: 8,
+                    nickname: "Alice Two".into(),
+                    channel_id: Some(3),
+                    channel_uid: None,
+                },
+            ]
+        );
+        assert!(
+            client
+                .find_clients("missing", ClientFindOptions::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            client
+                .find_clients("empty", ClientFindOptions::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            client
+                .find_clients("denied", ClientFindOptions::default())
+                .await,
+            Err(Error::ServerError { id, .. }) if id == "2568"
+        ));
+
+        // 5. get_client_uid_info_by_id & get_client_ids（含 1281 返回空）。
+        let uid_info = client.get_client_uid_info_by_id(7).await.unwrap();
+        assert_eq!(
+            uid_info,
+            ClientUidInfo {
+                client_id: 7,
+                uid: "uid7=".into(),
+                nickname: "Alice One".into(),
+                mytsid: String::new(),
+            }
+        );
+        let matches = client.get_client_ids("uid7=").await.unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].id, 7);
+        assert_eq!(matches[0].nickname, "Alice One");
+        assert_eq!(matches[1].id, 19);
+        assert_eq!(matches[1].nickname, "Alice Alt");
+        assert!(client.get_client_ids("none").await.unwrap().is_empty());
     }
     #[test]
     fn effective_permissions_update_and_revoke_without_polluting_commands() {
@@ -3523,7 +4269,7 @@ mod tests {
             inner.status = ClientStatus::Connected;
             inner.own_permissions.insert(42, 75);
             inner.status = ClientStatus::Disconnected;
-            inner.reset_directory_availability();
+            inner.reset_session_metadata();
             inner.handle_command_str(
                 "notifyclientneededpermissions permid=42 permvalue=75",
                 &sender,
@@ -3607,9 +4353,10 @@ mod tests {
         {
             let mut inner = client.inner.lock().unwrap();
             inner.status = ClientStatus::Connected;
-            inner.directory_ready = true;
             inner.cmd_track.signal_welcome_complete();
-            inner.directory.insert_channel(ChannelInfo {
+            let mut view = inner.view.write().unwrap();
+            view.reset();
+            view.collect_channel(ChannelInfo {
                 id: 7,
                 parent_id: 0,
                 order: 0,
@@ -3621,8 +4368,7 @@ mod tests {
                 codec: None,
                 icon_id: None,
             });
-            inner.directory.finish_welcome();
-            inner.directory_publication.dirty = false;
+            view.finish();
         }
 
         let seen_cmd = Arc::new(Mutex::new(String::new()));
@@ -3657,8 +4403,8 @@ mod tests {
                 .starts_with("channelgetdescription cid=7 return_code=")
         );
         assert_eq!(desc, "Channel rules\nhere");
-        let snapshot = client.directory_snapshot().unwrap();
-        assert_eq!(snapshot.channels[0].description, "Updated Topic");
+        let channels = client.channels();
+        assert_eq!(channels[0].description, "Updated Topic");
 
         let inner = Arc::clone(&client.inner);
         *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
@@ -3720,28 +4466,26 @@ mod tests {
             let mut inner = client.inner.lock().unwrap();
             inner.status = ClientStatus::Connected;
             inner.clid = 1;
+            {
+                let mut view = inner.view.write().unwrap();
+                view.reset();
+                view.set_self_id(1);
+                view.finish();
+            }
             for (id, cid) in [(1, 5), (2, 5), (3, 6)] {
                 inner.handle_command_str(
                     &format!(
-                        "channelclientlist clid={id} cid={cid} client_nickname=n{id} \
+                        "notifycliententerview cfid=0 ctid={cid} reasonid=0 clid={id} client_nickname=n{id} \
                          client_unique_identifier=u{id} client_type=0"
                     ),
                     &sender,
                 );
             }
-            inner.directory.finish_welcome();
-            inner.directory_ready = true;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let probe = Arc::clone(&client);
         client.on_channel_unsubscribed(Arc::new(move |event| {
-            let ids: Vec<i32> = probe
-                .directory_snapshot()
-                .unwrap()
-                .clients
-                .iter()
-                .map(|c| c.id)
-                .collect();
+            let ids: Vec<i32> = probe.clients().iter().map(|c| c.id).collect();
             let _ = tx.send((event, ids));
         }));
         client
@@ -3792,8 +4536,9 @@ mod tests {
         {
             let mut inner = client.inner.lock().unwrap();
             inner.status = ClientStatus::Connected;
-            inner.directory.finish_welcome();
-            inner.directory_ready = true;
+            let mut view = inner.view.write().unwrap();
+            view.reset();
+            view.finish();
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3893,7 +4638,7 @@ mod tests {
             }
             other => panic!("expected ChannelDeleted, got {other:?}"),
         }
-        assert!(client.directory_snapshot().unwrap().channels.is_empty());
+        assert!(client.channels().is_empty());
 
         // Only the channelgetdescription answer stays on the raw catch-all.
         let raw = tokio::time::timeout(Duration::from_secs(1), raw_rx.recv())
@@ -4724,7 +5469,8 @@ mod tests {
                             // Synchronous client APIs lock ClientInner; this must not deadlock.
                             let _ = client.client_id();
                             let _ = client.channel_id();
-                            let _ = client.directory_snapshot();
+                            let _ = client.clients();
+                            let _ = client.channels();
                             *client_probe.lock().unwrap() = Some(client.status());
                         }
                         seen.lock().unwrap().push(vd.seq);
@@ -4823,7 +5569,7 @@ mod tests {
         let entered_tx_cb = Arc::clone(&entered_tx);
         let gate_cb = Arc::clone(&gate);
         let done_tx_cb = Arc::clone(&done_tx);
-        let total = MAX_QUEUED_CLIENT_UPDATES as u16 + 44;
+        let total = MAX_QUEUED_SERIAL_EVENTS as u16 + 44;
 
         client.on_voice_data(Arc::new(move |ev| {
             if active_cb.swap(true, Ordering::SeqCst) {
@@ -4842,7 +5588,7 @@ mod tests {
                 }
                 let mut guard = seen_cb.lock().unwrap();
                 guard.push(vd.seq);
-                if guard.len() == 1 + MAX_QUEUED_CLIENT_UPDATES {
+                if guard.len() == 1 + MAX_QUEUED_SERIAL_EVENTS {
                     if let Some(tx) = done_tx_cb.lock().unwrap().take() {
                         let _ = tx.send(());
                     }
@@ -4884,7 +5630,7 @@ mod tests {
 
         assert!(!overlapped.load(Ordering::SeqCst));
         let got = seen.lock().unwrap();
-        assert_eq!(got.len(), 1 + MAX_QUEUED_CLIENT_UPDATES);
+        assert_eq!(got.len(), 1 + MAX_QUEUED_SERIAL_EVENTS);
         assert_eq!(got[0], 0);
         assert_eq!(got[1], 45);
         assert_eq!(*got.last().unwrap(), total);

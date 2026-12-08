@@ -386,7 +386,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[publish] connecting to {address}");
     client.connect().await?;
     client.wait_connected(None).await?;
-    client.wait_directory_ready(None).await?;
+    client.wait_view_ready(None).await?;
 
     if !streams.supported() {
         eprintln!("[publish] server does not advertise STREAM_P2P");

@@ -1,5 +1,5 @@
 pub fn parse_u64(s: &str) -> u64 {
-    if s.is_empty() {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return 0;
     }
     s.parse::<u64>().unwrap_or(0)
@@ -15,19 +15,6 @@ pub fn parse_u16(s: &str) -> i32 {
 
 pub fn parse_i10(s: &str) -> i32 {
     s.parse().unwrap_or(0)
-}
-
-pub fn is_auto_nickname_match(expected: &str, actual: &str) -> bool {
-    if actual == expected {
-        return true;
-    }
-    if !actual.starts_with(expected) {
-        return false;
-    }
-    // Use .get() for char-safe slicing — avoids panic if expected.len()
-    // falls on a non-char boundary (defensive; starts_with guarantees validity).
-    let suffix = actual.get(expected.len()..).unwrap_or("");
-    suffix.chars().all(|c| c.is_ascii_digit()) && !suffix.is_empty()
 }
 
 pub fn split_command_rows(line: &str) -> Vec<String> {
@@ -125,15 +112,6 @@ mod tests {
         assert_eq!(parse_i10("0"), 0);
         assert_eq!(parse_i10("-1"), -1);
         assert_eq!(parse_i10("abc"), 0);
-    }
-
-    #[test]
-    fn test_is_auto_nickname_match() {
-        assert!(is_auto_nickname_match("user", "user"));
-        assert!(is_auto_nickname_match("user", "user1"));
-        assert!(is_auto_nickname_match("user", "user42"));
-        assert!(!is_auto_nickname_match("user", "usera"));
-        assert!(!is_auto_nickname_match("user", "other"));
     }
 
     #[test]

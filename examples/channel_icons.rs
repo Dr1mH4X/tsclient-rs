@@ -34,15 +34,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     client.connect().await?;
     let result: Result<(), Box<dyn Error>> = async {
         tokio::time::timeout(Duration::from_secs(30), client.wait_connected(None)).await??;
-        tokio::time::timeout(Duration::from_secs(30), client.wait_directory_ready(None)).await??;
-        let directory = client
-            .directory_snapshot()
-            .ok_or("directory is not ready")?;
-        println!("channels={}", directory.channels.len());
+        tokio::time::timeout(Duration::from_secs(30), client.wait_view_ready(None)).await??;
+        let channels = client.channels();
+        println!("channels={}", channels.len());
         let mut seen = HashSet::new();
         let mut failures = 0;
         std::fs::create_dir_all(&output)?;
-        for channel in directory.channels {
+        for channel in channels {
             let Some(id) = channel.icon_id.filter(|id| *id != 0) else {
                 continue;
             };

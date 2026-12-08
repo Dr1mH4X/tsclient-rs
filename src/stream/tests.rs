@@ -69,7 +69,7 @@ fn setup_connected_p2p_client(self_clid: i32) -> (Arc<Client>, Arc<Mutex<Vec<Str
     install_mock_server(&client, Arc::clone(&sent), default_responder());
     client.inject_stream_test_line(
         self_clid,
-        "initserver virtualserver_version=6.0.0-beta13.1 virtualserver_capability_extensions=FILETIME,STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0-beta13.1 virtualserver_capability_extensions=FILETIME,STREAM_P2P",
     );
     client.set_stream_test_connected(self_clid);
     (client, sent)
@@ -107,7 +107,7 @@ async fn unsupported_server_refuses_publish_watch_and_skips_discovery() {
     assert!(sent.lock().unwrap().is_empty());
 
     // TS3 server without STREAM_P2P
-    client.inject_stream_test_line(1, "initserver virtualserver_version=3.13.8");
+    client.inject_stream_test_line(1, "initserver aclid=1 virtualserver_version=3.13.8");
     client.set_stream_test_connected(1);
     assert!(!streams.supported());
 
@@ -170,7 +170,7 @@ async fn discovers_streaming_members_on_delayed_directory_snapshot() {
 
     client.inject_stream_test_line(
         1,
-        "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
     client.inject_stream_test_line(
         1,
@@ -428,7 +428,7 @@ async fn publish_matches_return_code_concurrently_and_cleans_up_orphans() {
     );
     client.inject_stream_test_line(
         1,
-        "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
     client.set_stream_test_connected(1);
     let streams = Streams::new(&client, StreamsOptions::default());
@@ -516,7 +516,7 @@ async fn publish_refuses_stream_stopped_before_setupstream_answer() {
     );
     client.inject_stream_test_line(
         1,
-        "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
     client.set_stream_test_connected(1);
     let streams = Streams::new(&client, StreamsOptions::default());
@@ -593,7 +593,7 @@ async fn join_request_accept_deny_audio_warning_uid_lookup_and_remember_denied()
 
     client.inject_stream_test_line(
         1,
-        "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
     client.set_stream_test_connected(1);
     client.inject_stream_test_line(
@@ -739,7 +739,7 @@ async fn watch_validates_transport_handles_5635_and_conditional_withdraw() {
 
     client.inject_stream_test_line(
         1,
-        "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
     client.set_stream_test_connected(1);
     let streams = Streams::new(&client, StreamsOptions::default());
@@ -850,7 +850,7 @@ async fn dispose_sends_best_effort_stop_and_leave_and_clears_state() {
     );
     client.inject_stream_test_line(
         1,
-        "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
     client.set_stream_test_connected(1);
     let streams = Streams::new(&client, StreamsOptions::default());
@@ -941,7 +941,7 @@ async fn watch_drop_guard_cleans_up_pending_entry_allows_reentry_and_leaves_only
     );
     client.inject_stream_test_line(
         1,
-        "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
     client.set_stream_test_connected(1);
     let streams = Streams::new(&client, StreamsOptions::default());
@@ -1124,7 +1124,7 @@ async fn viewer_peer_kick_sends_command_and_ignores_nonfatal_errors_while_close_
     );
     client.inject_stream_test_line(
         1,
-        "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
     client.set_stream_test_connected(1);
     client.inject_stream_test_line(
@@ -1213,7 +1213,7 @@ async fn refresh_client_queries_on_demand_with_inflight_dedup_and_cooldown() {
     );
     client.inject_stream_test_line(
         1,
-        "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
     client.set_stream_test_connected(1);
     let streams = Streams::new_with_refresh_cooldown(
@@ -1299,7 +1299,7 @@ async fn published_stream_with_unsubscribed_join_request_has_no_arc_cycle() {
         );
         client.inject_stream_test_line(
             1,
-            "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+            "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
         );
         client.set_stream_test_connected(1);
         client.inject_stream_test_line(
@@ -1401,7 +1401,7 @@ async fn published_stream_stop_cleans_local_state_on_non_5635_server_error() {
     );
     client.inject_stream_test_line(
         1,
-        "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
     client.set_stream_test_connected(1);
     client.inject_stream_test_line(
@@ -1553,7 +1553,7 @@ async fn viewer_reconnect_with_same_clid_closes_old_peer_and_delivers_new_reques
     );
     client.inject_stream_test_line(
         1,
-        "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
     client.set_stream_test_connected(1);
     client.inject_stream_test_line(
@@ -1670,7 +1670,7 @@ async fn self_published_stream_is_exempt_from_forget_and_expire_gone() {
     );
     client.inject_stream_test_line(
         1,
-        "initserver virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
     client.set_stream_test_connected(1);
     client.inject_stream_test_line(

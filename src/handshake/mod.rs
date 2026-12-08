@@ -68,23 +68,31 @@ pub fn handle_handshake_expand2(
     send_client_init(inner, sender);
 }
 
-/// Handle `initserver` — marks the client as connected.
+/// Handle `initserver` — validates `aclid` and marks the client as connected.
 pub fn handle_init_server(
     inner: &mut ClientInner,
     sender: &PacketSender,
     params: &HashMap<String, String>,
 ) {
-    let id_str = params
+    let clid = params
         .get("aclid")
-        .or_else(|| params.get("clid"))
-        .map(|s| s.as_str())
-        .unwrap_or("");
-    let clid: i32 = id_str.parse().unwrap_or(0);
+        .and_then(|s| {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse::<u16>().ok().map(i32::from)
+        })
+        .filter(|&id| id > 0);
+    let Some(clid) = clid else {
+        inner
+            .logger
+            .error("initserver names no valid client id (aclid)", &[]);
+        return;
+    };
 
-    if clid > 0 {
-        inner.clid = clid;
-        sender.set_client_id(clid);
-    }
+    inner.clid = clid;
+    sender.set_client_id(clid);
+    inner.view.write().unwrap().set_self_id(clid);
 
     inner.seed_server_info(params);
     inner
@@ -153,7 +161,7 @@ fn build_client_init_command(inner: &ClientInner) -> String {
     build_command_ordered(
         "clientinit",
         &[
-            ("client_nickname", &inner.nickname),
+            ("client_nickname", &inner.requested_nickname),
             ("client_version", "3.?.? [Build: 5680278000]"),
             ("client_platform", "Windows"),
             ("client_input_hardware", "1"),

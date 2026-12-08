@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use crate::client::{Client, ClientHandle, ClientStatus, ClientWeak};
-use crate::{Event, ServerInfo};
+use crate::{Event, ServerInfo, ViewStatus};
 
 use super::emitter::{EventHub, MAX_KEPT, StreamSubscription};
 use super::errors::{
@@ -275,10 +275,10 @@ impl PublishHost for StreamsPublishHost {
                 nickname: None,
             });
         };
-        if let Some(info) = handle.client_info(client_id) {
+        if let Some(info) = handle.client(client_id) {
             return LookupOutcome::Immediate(ViewerIdentity {
                 client_id,
-                uid: Some(info.uid),
+                uid: info.uid,
                 nickname: Some(info.nickname),
             });
         }
@@ -675,25 +675,24 @@ impl StreamsInner {
         self.send_info_query(handle, clid, false);
     }
 
-    fn scan_directory_snapshot(self: &Arc<Self>, reset_asked: bool) {
+    fn scan_view_clients(self: &Arc<Self>, reset_asked: bool) {
         let Some(handle) = self.client.upgrade() else {
             return;
         };
-        if handle.status() != ClientStatus::Connected || !self.supported() {
+        if handle.status() != ClientStatus::Connected
+            || handle.view_status() != ViewStatus::Live
+            || !self.supported()
+        {
             return;
         }
-        let Some(snapshot) = handle.directory_snapshot() else {
-            return;
-        };
+        let clients = handle.clients();
         let self_clid = handle.client_id();
-        let streaming_ids: Vec<i32> = snapshot
-            .clients
+        let streaming_ids: Vec<i32> = clients
             .iter()
             .filter(|c| c.is_streaming == Some(true) && c.id != self_clid)
             .map(|c| c.id)
             .collect();
-        let stopped_ids: Vec<i32> = snapshot
-            .clients
+        let stopped_ids: Vec<i32> = clients
             .iter()
             .filter(|c| c.is_streaming == Some(false) && c.id != self_clid)
             .map(|c| c.id)
@@ -707,7 +706,7 @@ impl StreamsInner {
         }
         {
             let mut state = self.state.lock().unwrap();
-            for c in &snapshot.clients {
+            for c in &clients {
                 if c.id != self_clid
                     && let Some(streaming) = c.is_streaming
                 {
@@ -1701,7 +1700,7 @@ impl Streams {
         });
         Self::register_client_hooks(client, &inner);
         if client.status() == ClientStatus::Connected {
-            inner.scan_directory_snapshot(false);
+            inner.scan_view_clients(false);
         }
         Self { inner }
     }
@@ -1710,35 +1709,25 @@ impl Streams {
         let weak = Arc::downgrade(inner);
         client.on_connected(Arc::new(move || {
             if let Some(streams) = weak.upgrade() {
-                streams.scan_directory_snapshot(false);
+                streams.scan_view_clients(false);
             }
         }));
 
         let weak = Arc::downgrade(inner);
-        client.on_directory_snapshot(Arc::new(move |event| {
-            let Some(streams) = weak.upgrade() else {
-                return;
-            };
-            if let Event::DirectorySnapshot(snapshot) = event {
-                let self_clid = streams.client.upgrade().map_or(0, |h| h.client_id());
-                {
-                    let mut state = streams.state.lock().unwrap();
-                    for client_info in &snapshot.clients {
-                        if client_info.id != self_clid
-                            && let Some(streaming) = client_info.is_streaming
-                        {
-                            state
-                                .known_client_streaming
-                                .insert(client_info.id, streaming);
-                        }
-                    }
-                }
-                for client_info in &snapshot.clients {
-                    if client_info.is_streaming == Some(true) && client_info.id != self_clid {
-                        streams.cancel_gone(client_info.id);
-                        streams.discover(client_info.id);
-                    }
-                }
+        client.on_view_ready(Arc::new(move |event| {
+            if let Some(streams) = weak.upgrade()
+                && matches!(event, Event::ViewReady(_))
+            {
+                streams.scan_view_clients(false);
+            }
+        }));
+
+        let weak = Arc::downgrade(inner);
+        client.on_view_changed(Arc::new(move |event| {
+            if let Some(streams) = weak.upgrade()
+                && matches!(event, Event::ViewChanged(_))
+            {
+                streams.scan_view_clients(false);
             }
         }));
 
@@ -1747,7 +1736,8 @@ impl Streams {
             let Some(streams) = weak.upgrade() else {
                 return;
             };
-            if let Event::ClientEnter(info) = event {
+            if let Event::ClientEnter(ev) = event {
+                let info = ev.client;
                 let self_clid = streams.client.upgrade().map_or(0, |h| h.client_id());
                 if self_clid != 0 && info.id == self_clid {
                     return;
@@ -1774,23 +1764,23 @@ impl Streams {
             let Some(streams) = weak.upgrade() else {
                 return;
             };
-            if let Event::ClientUpdated(info) = event {
+            if let Event::ClientUpdated(ev) = event {
                 let self_clid = streams.client.upgrade().map_or(0, |h| h.client_id());
-                if self_clid != 0 && info.id == self_clid {
+                if self_clid != 0 && ev.id == self_clid {
                     return;
                 }
-                if let Some(streaming) = info.is_streaming {
+                if let Some(&streaming) = ev.changes.is_streaming.value() {
                     let prev = streams
                         .state
                         .lock()
                         .unwrap()
                         .known_client_streaming
-                        .insert(info.id, streaming);
+                        .insert(ev.id, streaming);
                     if streaming {
-                        streams.cancel_gone(info.id);
-                        streams.discover(info.id);
+                        streams.cancel_gone(ev.id);
+                        streams.discover(ev.id);
                     } else if prev != Some(false) {
-                        streams.forget(info.id);
+                        streams.forget(ev.id);
                     }
                 }
             }
@@ -1825,7 +1815,7 @@ impl Streams {
                     streams.on_raw_notification(&name, &items);
                 }
                 Event::NotificationOverflow { .. } => {
-                    streams.scan_directory_snapshot(true);
+                    streams.scan_view_clients(true);
                 }
                 _ => {}
             }

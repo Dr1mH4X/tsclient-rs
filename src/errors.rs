@@ -7,6 +7,8 @@ use thiserror::Error;
 #[repr(u32)]
 pub enum ErrorCode {
     CommandNotFound = 0x0100,
+    ClientInvalidID = 0x0200,
+    DatabaseEmptyResult = 0x0501,
     FileInvalidName = 0x0800,
     FileInvalidPermissions = 0x0801,
     FileAlreadyExists = 0x0802,
@@ -21,6 +23,7 @@ pub enum ErrorCode {
     PermissionInvalidSize = 0x0a05,
     PermissionsClientInsufficient = 0x0a08,
     Permissions = 0x0a0c,
+    ConnectFailedBanned = 0x0d01,
     StreamNotFound = 0x1603,
     StreamNotParticipating = 0x1604,
     StreamAlreadyJoined = 0x1606,
@@ -37,6 +40,8 @@ impl ErrorCode {
     pub const fn from_code(code: u32) -> Option<Self> {
         match code {
             0x0100 => Some(Self::CommandNotFound),
+            0x0200 => Some(Self::ClientInvalidID),
+            0x0501 => Some(Self::DatabaseEmptyResult),
             0x0800 => Some(Self::FileInvalidName),
             0x0801 => Some(Self::FileInvalidPermissions),
             0x0802 => Some(Self::FileAlreadyExists),
@@ -51,6 +56,7 @@ impl ErrorCode {
             0x0a05 => Some(Self::PermissionInvalidSize),
             0x0a08 => Some(Self::PermissionsClientInsufficient),
             0x0a0c => Some(Self::Permissions),
+            0x0d01 => Some(Self::ConnectFailedBanned),
             0x1603 => Some(Self::StreamNotFound),
             0x1604 => Some(Self::StreamNotParticipating),
             0x1606 => Some(Self::StreamAlreadyJoined),
@@ -129,7 +135,7 @@ impl fmt::Display for CommandTimeoutError {
 
 impl std::error::Error for CommandTimeoutError {}
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlreadyConnectedError;
 
 impl fmt::Display for AlreadyConnectedError {
@@ -139,6 +145,75 @@ impl fmt::Display for AlreadyConnectedError {
 }
 
 impl std::error::Error for AlreadyConnectedError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotConnectedError;
+
+impl fmt::Display for NotConnectedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "not connected")
+    }
+}
+
+impl std::error::Error for NotConnectedError {}
+
+/// 服务端主动结束了当前会话（服务器踢出、封禁或停服）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedError {
+    pub reason_id: i32,
+    pub reason_msg: String,
+    pub invoker_name: String,
+    pub ban_duration_ms: Option<u64>,
+}
+
+impl RemovedError {
+    pub fn new(
+        reason_id: i32,
+        reason_msg: String,
+        invoker_name: String,
+        ban_duration_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            reason_id,
+            reason_msg,
+            invoker_name,
+            ban_duration_ms,
+        }
+    }
+}
+
+impl fmt::Display for RemovedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason_label = match self.reason_id {
+            5 => "kicked from server",
+            6 => "banned from server",
+            7 => "server stopped",
+            11 => "server shut down",
+            _ => "",
+        };
+        if reason_label.is_empty() {
+            write!(f, "removed from the server: reason {}", self.reason_id)?;
+        } else {
+            write!(f, "removed from the server: {reason_label}")?;
+        }
+        if let Some(ms) = self.ban_duration_ms {
+            if ms == 0 {
+                write!(f, " permanently")?;
+            } else {
+                write!(f, " for {} s", ms / 1000)?;
+            }
+        }
+        if !self.invoker_name.is_empty() {
+            write!(f, " by {}", self.invoker_name)?;
+        }
+        if !self.reason_msg.is_empty() {
+            write!(f, ": {}", self.reason_msg)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RemovedError {}
 
 #[derive(Debug, Clone)]
 pub struct EAXTagMismatchError;
@@ -238,6 +313,12 @@ pub enum Error {
     #[error("already connecting or connected")]
     AlreadyConnected,
 
+    #[error("not connected")]
+    NotConnected,
+
+    #[error("{0}")]
+    Removed(RemovedError),
+
     #[error("EAX tag mismatch")]
     EaxTagMismatch,
 
@@ -302,6 +383,18 @@ impl From<CommandTimeoutError> for Error {
 impl From<AlreadyConnectedError> for Error {
     fn from(_: AlreadyConnectedError) -> Self {
         Error::AlreadyConnected
+    }
+}
+
+impl From<NotConnectedError> for Error {
+    fn from(_: NotConnectedError) -> Self {
+        Error::NotConnected
+    }
+}
+
+impl From<RemovedError> for Error {
+    fn from(e: RemovedError) -> Self {
+        Error::Removed(e)
     }
 }
 
@@ -474,5 +567,38 @@ mod tests {
             };
             assert!(err.is_server_error_code(variant));
         }
+    }
+
+    #[test]
+    fn client_and_removed_errors_match_wire_codes_and_display() {
+        assert_eq!(ErrorCode::ClientInvalidID.code(), 512);
+        assert_eq!(ErrorCode::DatabaseEmptyResult.code(), 1281);
+        assert_eq!(ErrorCode::ConnectFailedBanned.code(), 3329);
+        assert_eq!(ErrorCode::from_id("512"), Some(ErrorCode::ClientInvalidID));
+        assert_eq!(
+            ErrorCode::from_id("1281"),
+            Some(ErrorCode::DatabaseEmptyResult)
+        );
+        assert_eq!(
+            ErrorCode::from_id("3329"),
+            Some(ErrorCode::ConnectFailedBanned)
+        );
+
+        let kicked = RemovedError::new(5, "bye".into(), "Mod".into(), None);
+        assert_eq!(
+            kicked.to_string(),
+            "removed from the server: kicked from server by Mod: bye"
+        );
+        let temp_ban = RemovedError::new(6, "spam".into(), "Admin".into(), Some(60_000));
+        assert_eq!(
+            temp_ban.to_string(),
+            "removed from the server: banned from server for 60 s by Admin: spam"
+        );
+        let perm_ban = RemovedError::new(6, String::new(), String::new(), Some(0));
+        assert_eq!(
+            perm_ban.to_string(),
+            "removed from the server: banned from server permanently"
+        );
+        assert_eq!(NotConnectedError.to_string(), "not connected");
     }
 }
