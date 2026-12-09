@@ -12,6 +12,11 @@ Ported from [teamspeak-js](https://github.com/honeybbq/teamspeak-js).
 
 </div>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Dr1mH4X/Dr1mH4X/main/used_by/tsclient-rs/showcase-dark.svg">
+  <img width="100%" alt="Projects using tsclient-rs" src="https://raw.githubusercontent.com/Dr1mH4X/Dr1mH4X/main/used_by/tsclient-rs/showcase-light.svg">
+</picture>
+
 ## Start here
 
 | Task | Read |
@@ -27,7 +32,7 @@ Ported from [teamspeak-js](https://github.com/honeybbq/teamspeak-js).
 
 ```toml
 [dependencies]
-tsclient-rs = "0"
+tsclient-rs = "0.4.0"
 ```
 
 The default build has no optional dependencies. Features: `open-protocol` (typed identity and slash-command discovery), `stream` (TS6 screen-share control plane, SDP/ICE pass-through), `s3` (TS6 presigned file transfer), `stream-example` (adds `webrtc` / `rtc` for the runnable stream examples only).

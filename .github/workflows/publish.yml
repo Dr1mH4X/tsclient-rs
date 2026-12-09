@@ -39,6 +39,9 @@ jobs:
         run: |
           TAG=${GITHUB_REF#refs/tags/v}
           sed -i "s/^version = \".*\"/version = \"$TAG\"/" Cargo.toml
+          sed -i "s/^tsclient-rs = \".*\"/tsclient-rs = \"$TAG\"/" README.md
+          sed -i "s/^version = \".*\"/version = \"$TAG\"/" docs/stream.md
+          sed -i "s/tsclient-rs = { version = \"[^\"]*\"/tsclient-rs = { version = \"$TAG\"/" docs/open-protocol.md
       - run: cargo publish --allow-dirty
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

@@ -139,7 +139,7 @@ To avoid flooding the TeamSpeak server or UI with redundant plugin commands:
 Enable the optional `open-protocol` feature in `Cargo.toml`:
 
 ```toml
-tsclient-rs = { version = "0.2.10", features = ["open-protocol"] }
+tsclient-rs = { version = "0.4.0", features = ["open-protocol"] }
 ```
 
 ### Managed Bot / Client Integration (`OpenProtocolHandle`)

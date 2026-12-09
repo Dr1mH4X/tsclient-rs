@@ -12,7 +12,7 @@ Runnable code: [`examples/stream_publish.rs`](../examples/stream_publish.rs) and
 
 ```toml
 [dependencies.tsclient-rs]
-version = "<latest>"
+version = "0.4.0"
 features = ["stream"]
 ```
 
