@@ -59,11 +59,11 @@ pub mod crypt_handshake;
 pub mod crypt_init2;
 pub mod license;
 
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "kept for JS parity; mod handshake is crate-private")]
 pub use crypt_handshake::INIT_VERSION;
 pub use crypt_handshake::process_init1;
 pub use crypt_init2::crypto_init2;
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "kept for JS parity; mod handshake is crate-private")]
 pub use license::{LicenseChain, parse_licenses};
 
 /// Handle the `clientinitiv` message (P-256 based crypto path).

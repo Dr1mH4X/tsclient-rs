@@ -295,34 +295,7 @@ client.on_client_chat_composing(Arc::new(|event| {
 
 ## OpenProtocol (`open-protocol` feature)
 
-Run the full example: `cargo run --example open_protocol_bot --features open-protocol`
-
-```rust
-use tsclient_rs::open_protocol::{
-    BotCommand, BotCommandList, ClientKind, OpenProtocolConfig, OpenProtocolHandle, PeerIdentity,
-};
-use tsclient_rs::{Client, ClientOptions, generateIdentity};
-
-let mut client = Client::new(
-    generateIdentity(8),
-    "127.0.0.1:9987".to_string(),
-    "OpenProtocolBot".to_string(),
-    ClientOptions::default(),
-);
-
-let config = OpenProtocolConfig::new(PeerIdentity::new(
-    ClientKind::Bot,
-    "ExampleBot",
-    env!("CARGO_PKG_VERSION"),
-))
-.with_commands(
-    BotCommandList::new(vec![BotCommand::new("ping", "Ping bot")]).with_prefix("!"),
-);
-
-let open_protocol = OpenProtocolHandle::attach(&client, config);
-client.connect().await?;
-client.wait_connected(None).await?;
-```
+See [`examples/open_protocol_bot.rs`](../examples/open_protocol_bot.rs) (`cargo run --example open_protocol_bot --features open-protocol`) and [OpenProtocol spec](open-protocol.md).
 
 ## File Transfer Example
 
@@ -489,45 +462,4 @@ let inbox = client.list_messages().await?;
 
 ## TS6 screen-sharing control plane (`stream` feature)
 
-The library owns control commands and SDP/ICE pass-through; the caller's WebRTC stack owns media. Two runnable examples use the `webrtc` crate and need the `stream-example` feature:
-
-- [`examples/stream_publish.rs`](../examples/stream_publish.rs): VP8 IVF publisher, handles watch requests, answers, ICE, and stream end.
-- [`examples/stream_watch.rs`](../examples/stream_watch.rs): viewer, prints tracks and RTP packet counts.
-
-```sh
-ffmpeg -f avfoundation -framerate 30 -i "1:none" -t 30 \
-  -c:v libvpx -b:v 5M -f ivf /tmp/screen.ivf
-STREAM_IVF=/tmp/screen.ivf TEAMSPEAK_ADDR=127.0.0.1:9987 \
-  cargo run --example stream_publish --features stream-example
-TEAMSPEAK_ADDR=127.0.0.1:9987 \
-  cargo run --example stream_watch --features stream-example
-```
-
-The publisher creates the offer first, then accepts requests. Video MID is 0, audio MID is 1, and `m=audio` is always present:
-
-```rust
-use tsclient_rs::stream::{PeerEvent, PublishOptions, PublishedStreamEvent};
-
-# async fn demo(streams: tsclient_rs::stream::Streams, offer_sdp: String)
-#     -> Result<(), tsclient_rs::stream::StreamError> {
-let published = streams.publish(PublishOptions::new("Desktop")).await?;
-let mut requests = published.subscribe();
-if let Some(PublishedStreamEvent::Request(request)) = requests.recv().await {
-    let peer = request.accept(&offer_sdp, "join").await?;
-    let mut events = peer.subscribe();
-    while let Some(event) = events.recv().await {
-        match event {
-            PeerEvent::Answer(sdp) => { /* set_remote_description */ }
-            PeerEvent::Candidate(candidate) => { /* add_ice_candidate */ }
-            PeerEvent::Closed(_) => break,
-            _ => {}
-        }
-    }
-}
-# Ok(())
-# }
-```
-
-Read the viewer's initial offer with `view.offer()`, pass a generated answer to `view.answer()`, and trickle local ICE after the answer is sent.
-
-The escaped UTF-8 byte length is checked against the 9,150-byte limit before sending; exceeding it returns `StreamPayloadTooLargeError`. A missing `m=audio` emits an `OfferWithoutAudio` warning but still sends. After `client_is_streaming` clears, the client waits 2 seconds for `notifystreamstopped`; a new stream that arrives meanwhile cancels the cleanup, and the local `clid` and locally published streams are never cleaned. Full contract and media constraints: [TS6 screen sharing](stream.md).
+See [`examples/stream_publish.rs`](../examples/stream_publish.rs) and [`examples/stream_watch.rs`](../examples/stream_watch.rs) (`--features stream-example`), plus [TS6 screen sharing](stream.md) for run commands and media constraints.

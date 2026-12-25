@@ -26,7 +26,6 @@ Ported from [teamspeak-js](https://github.com/honeybbq/teamspeak-js).
 | Copy a full example | [Examples](docs/examples.md) |
 | Publish or watch a TS6 screen share | [Screen sharing](docs/stream.md) · [publisher](examples/stream_publish.rs) · [viewer](examples/stream_watch.rs) |
 | Implement bot discovery and slash commands | [OpenProtocol spec](docs/open-protocol.md) |
-| Understand an unused export | [Known dead code](docs/dead-code.md) |
 
 ## Install
 

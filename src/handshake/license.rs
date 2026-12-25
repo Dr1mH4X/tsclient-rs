@@ -17,9 +17,9 @@ struct LicenseBlock {
     _issuer: String,
     _block_type: u8,
     _server_type: u8,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "parsed for completeness; unread after construction")]
     not_valid_before: u64,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "parsed for completeness; unread after construction")]
     not_valid_after: u64,
 }
 

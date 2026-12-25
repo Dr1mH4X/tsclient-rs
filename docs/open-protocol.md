@@ -2,32 +2,22 @@
 
 [Back to README](../README.md)
 
-OpenProtocol is a lightweight, JSON-based application-layer convention built on top of TeamSpeak's `PluginCommand` (`send_plugin_command` / `notifyplugincmd`) mechanism. It enables TeamSpeak clients and bots powered by `tsclient-rs` to discover each other's identities, capabilities, and available slash commands without requiring server-side plugins or out-of-band services.
+OpenProtocol is a JSON application-layer convention over TeamSpeak `PluginCommand` (`notifyplugincmd`) for peer identity, capability, and slash-command discovery.
 
 ## Transport
 
-- **Mechanism**: TeamSpeak `PluginCommand` (`tsclient_rs::send_plugin_command` and `client.on_plugin_command`)
-- **Encoding**: Compact UTF-8 JSON object
-- **Versioning**: Every payload includes `"v": 1`
-- **Plugin Channels**:
-  - `tsclient:identity` — Peer identity announcement, unicast query, and acknowledgement
-  - `tsclient:commands` — On-demand bot slash command discovery
-- **Self-Filtering**: Receivers **MUST** ignore incoming `PluginCommandEvent`s where `event.invoker_id` equals their own `client_id`.
-
----
+- **Channels**: `tsclient:identity`, `tsclient:commands` (`IDENTITY_PLUGIN`, `COMMANDS_PLUGIN` in [`src/open_protocol/types.rs`](../src/open_protocol/types.rs))
+- **Encoding**: Compact UTF-8 JSON object with `"v": 1`
+- **Self-filtering**: Receivers **MUST** ignore events where `event.invoker_id` equals their own `client_id`.
 
 ## 1. Identity Discovery (`tsclient:identity`)
 
-### Overview
+1. **Channel broadcast (`announce`)**: Sent to `PluginCommandTarget::CurrentChannel` on join or channel move.
+2. **One-way server beacon (`announce`, `"noreply": true`)**: Optional single send to `PluginCommandTarget::Server` on initial join; receivers update cache without replying `announce_ack`. `noreply` applies only to `announce` (default `false`, omitted when `false`); `query` always permits `announce_ack`.
+3. **Unicast query (`query`)**: Sent to `PluginCommandTarget::Client` targeting a specific `client_id`.
+4. **Unicast ack (`announce_ack`)**: Reply to a normal `announce` or `query` targeting `event.invoker_id` (subject to cooldowns).
 
-1. **Channel Broadcast (`announce`)**: When a client joins a channel (on initial connect or after moving channels), it broadcasts an `announce` payload to `PluginCommandTarget::CurrentChannel`.
-2. **One-Way Server Beacon (`announce` with `"noreply": true`)**: Optionally, once on initial join, a client or bot may send a single `announce` payload with `"noreply": true` to `PluginCommandTarget::Server`. Receivers update their identity cache without replying `announce_ack`, preventing reply storms across large servers. `noreply` applies only to `announce` and defaults to `false` (omitted when `false`); explicit `query` requests always permit `announce_ack` replies.
-3. **Unicast Query (`query`)**: When a client needs the identity of a specific peer (for example, when opening a direct message window with an unrecognized peer, or via a paced background discovery queue), it sends a `query` payload to `PluginCommandTarget::Client` targeting that peer's `client_id`.
-4. **Unicast Acknowledgement (`announce_ack`)**: Upon receiving a normal `announce` (`noreply` omitted or `false`) or a `query`, a peer replies with an `announce_ack` payload to `PluginCommandTarget::Client` targeting `event.invoker_id` (subject to per-peer cooldowns).
-
-### Payloads
-
-#### `announce` / `announce_ack`
+`announce` / `announce_ack`:
 
 ```json
 {
@@ -40,51 +30,24 @@ OpenProtocol is a lightweight, JSON-based application-layer convention built on 
 }
 ```
 
-| Field | Type | Description |
-| --- | --- | --- |
-| `v` | `u32` | Protocol version (`1`) |
-| `action` | `string` | `"announce"` (broadcast) or `"announce_ack"` (unicast reply) |
-| `client_type` | `string` | Client category, e.g. `"flspeak"`, `"bot"` |
-| `app_name` | `string` | Human-readable application name |
-| `app_version` | `string` | Application version string |
-| `capabilities` | `string[]?` | Optional list of capability tags supported by this peer (omitted when empty) |
-| `noreply` | `bool?` | `announce` only: when `true`, receivers update cache without sending `announce_ack` (default `false`, omitted when `false`) |
+- `capabilities` is omitted when empty; `noreply` is `announce`-only and omitted when `false`.
+- Known capability: `chat:slash_commands` (peer responds on `tsclient:commands`).
 
-#### `query`
+`query`:
 
 ```json
-{
-  "v": 1,
-  "action": "query"
-}
+{ "v": 1, "action": "query" }
 ```
-
-### Known Capabilities
-
-| Capability | Meaning |
-| --- | --- |
-| `chat:slash_commands` | Peer exposes bot slash commands via `tsclient:commands` |
-
----
 
 ## 2. Bot Slash Command Discovery (`tsclient:commands`)
 
-When a peer advertises `"chat:slash_commands"` in its `capabilities`, clients may query its supported commands on demand.
-
-### Request (`list_req`)
-
-Sent via `PluginCommandTarget::Client` to the bot's `client_id`:
+Request (`PluginCommandTarget::Client`):
 
 ```json
-{
-  "v": 1,
-  "action": "list_req"
-}
+{ "v": 1, "action": "list_req" }
 ```
 
-### Response (`list_ack`)
-
-Sent via `PluginCommandTarget::Client` back to `event.invoker_id`:
+Response (`PluginCommandTarget::Client` back to `event.invoker_id`):
 
 ```json
 {
@@ -92,111 +55,36 @@ Sent via `PluginCommandTarget::Client` back to `event.invoker_id`:
   "action": "list_ack",
   "command_prefix": "!",
   "commands": [
-    {
-      "name": "replay",
-      "args": "[seconds] [@nickname]",
-      "desc": "Replay recent voice segments"
-    },
-    {
-      "name": "skip",
-      "desc": "Skip current track"
-    }
+    { "name": "replay", "args": "[seconds] [@nickname]", "desc": "Replay recent voice segments" },
+    { "name": "skip", "desc": "Skip current track" }
   ]
 }
 ```
 
-| Field | Type | Description |
-| --- | --- | --- |
-| `v` | `u32` | Protocol version (`1`) |
-| `action` | `string` | `"list_req"` or `"list_ack"` |
-| `command_prefix` | `string?` | Optional command trigger prefix declared by the bot (e.g. `"!"`, `"/"`); omitted or empty defaults to `"/"` |
-| `commands` | `object[]` | List of command descriptors |
-| `commands[].name` | `string` | Command name without leading prefix (e.g. without `/` or `!`) |
-| `commands[].args` | `string?` | Optional argument hint (omitted when absent or empty) |
-| `commands[].desc` | `string?` | Short command description (receivers default omitted values to `""`) |
+- `command_prefix`: optional trigger prefix; omitted or empty defaults to `"/"`.
+- `commands[].name`: command name without leading prefix.
+- `commands[].args`: omitted when absent or empty; omitted `desc` defaults to `""`.
 
----
+## 3. Rate Limiting & Packet Budget
 
-## 3. Rate Limiting & Defensive Limits
+Authoritative constants live in [`src/open_protocol/types.rs`](../src/open_protocol/types.rs) (`ANNOUNCE_ACK_COOLDOWN`, `QUERY_ACK_COOLDOWN`, `COMMANDS_ACK_COOLDOWN`, `SELF_ANNOUNCE_DEBOUNCE`, `ACK_GLOBAL_*`, `DEFAULT_PROBE_*`, `DEFAULT_MAX_AUTO_DISCOVER_PEERS`, `MAX_PAYLOAD_BYTES`, `MAX_IDENTITY_FIELD_CHARS`, `MAX_CAPABILITIES`, `MAX_BOT_COMMANDS`, `MAX_COMMAND_*_CHARS`).
 
-To avoid flooding the TeamSpeak server or UI with redundant plugin commands:
+Wire rules not captured by numeric constants:
 
-- **Self-announce debounce**: At least **2 seconds** between channel `announce` broadcasts.
-- **Per-peer reply cooldowns** (keyed by `invoker_uid`, falling back to `invoker_id` if UID is empty):
-  - `tsclient:identity` `announce` → `announce_ack`: **10 seconds**
-  - `tsclient:identity` `query` → `announce_ack`: **5 seconds**
-  - `tsclient:commands` `list_req` → `list_ack`: **5 seconds**
-- **Cross-channel background discovery limits**:
-  - Background directory probing must pace unicast `query` requests (e.g. 1 peer per `800ms–1s`), probe each peer UID at most once per connection, respect a server size cap (default `<= 64` peers), remove queued peers immediately upon receiving an inbound `announce` or `announce_ack`, and halt/clear the queue immediately if the server returns an anti-flood error (`id=524`).
-- **Field truncation & packet budget**:
-  - Keep both the raw JSON payload and the full TS3-escaped `plugincmd` wire line strictly under the TeamSpeak packet limit (`< 1024` bytes).
-  - Receivers should sanitize and truncate untrusted peer fields (strip control characters, strip accidental leading prefixes from `commands[].name`, max 32 chars per identity string field, max 16 capabilities, max 12–16 commands, `command_prefix` ≤ 8 chars, `name` ≤ 24 chars, `args` ≤ 32 chars, `desc` ≤ 64 chars).
+- Reply cooldowns are keyed by `invoker_uid`, falling back to `invoker_id` when UID is empty.
+- Cross-channel probing probes each UID at most once per connection, removes queued peers on inbound `announce` / `announce_ack`, and clears the queue on anti-flood error `524`.
+- Both raw JSON and the full TS3-escaped `plugincmd` wire line must stay strictly under `MAX_PAYLOAD_BYTES` (1024).
+- Receivers sanitize untrusted fields by stripping control characters and accidental leading prefixes on `commands[].name`.
 
----
-
-## 4. `tsclient-rs` Integration (`open-protocol` feature)
-
-Enable the optional `open-protocol` feature in `Cargo.toml`:
+## 4. Integration (`open-protocol` feature)
 
 ```toml
 tsclient-rs = { version = "0.4.0", features = ["open-protocol"] }
 ```
 
-### Managed Bot / Client Integration (`OpenProtocolHandle`)
-
-```rust
-use tsclient_rs::open_protocol::{
-    BotCommand, BotCommandList, ClientKind, OpenProtocolConfig, OpenProtocolHandle, PeerIdentity,
-};
-use tsclient_rs::{Client, ClientOptions, generateIdentity};
-
-let mut client = Client::new(
-    generateIdentity(8),
-    "127.0.0.1:9987".to_string(),
-    "MyBot".to_string(),
-    ClientOptions::default(),
-);
-
-let config = OpenProtocolConfig::new(PeerIdentity::new(
-    ClientKind::Bot,
-    "MyBot",
-    env!("CARGO_PKG_VERSION"),
-))
-.with_commands(
-    BotCommandList::new(vec![
-        BotCommand::new("replay", "Replay recent voice segments")
-            .with_args("[seconds] [@nickname]"),
-    ])
-    .with_prefix("!"),
-);
-
-// Automatically handles self-filtering, announce debounce, ack cooldowns,
-// global anti-flood token bucket, wire-budget encoding, and list_req replies.
-let open_protocol = OpenProtocolHandle::attach(&client, config);
-
-client.connect().await?;
-client.wait_connected(None).await?;
-```
-
-### Embedded Sans-IO Core (`OpenProtocolEngine`)
-
-Single-threaded actors or custom state loops can drive [`OpenProtocolEngine`](../src/open_protocol/engine.rs) directly via synchronous `on_connected`, `on_self_moved`, `on_plugin_command`, `request_query_peer`, `request_fetch_commands`, `on_timer`, and `on_send_outcome` calls.
-
-### Low-Level Manual Transport (Without `open-protocol` Feature)
-
-```rust
-use std::sync::Arc;
-use tsclient_rs::{Event, PluginCommandTarget, send_plugin_command};
-
-client.on_plugin_command(Arc::new(|event| {
-    if let Event::PluginCommand(cmd) = event {
-        if cmd.name == "tsclient:identity" {
-            // Parse cmd.data, ignore self (cmd.invoker_id == self_id),
-            // and reply with PluginCommandTarget::Client + Some(cmd.invoker_id).
-        }
-    }
-}));
-```
+- Managed async layer: `OpenProtocolHandle::attach(&client, config)` — see runnable [`examples/open_protocol_bot.rs`](../examples/open_protocol_bot.rs) (`cargo run --example open_protocol_bot --features open-protocol`).
+- Sans-IO core: [`OpenProtocolEngine`](../src/open_protocol/engine.rs).
+- Without `open-protocol`: subscribe via `client.on_plugin_command(...)` and reply with `send_plugin_command` using `PluginCommandTarget::Client` and `Some(cmd.invoker_id)` after ignoring self.
 
 ## Reference Implementations
 

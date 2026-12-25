@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SKIP_DIRS = {"target", ".git", ".pi"}
 DOC_SUFFIXES = {".md"}
 CODE_SUFFIXES = {".rs", ".toml", ".yml", ".yaml"}
-AGENT_DOCS = ("AGENTS.md", "README.md", ".github/copilot-instructions.md")
+AGENT_DOCS = ("AGENTS.md", "README.md")
 
 CJK = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
 # Directives that tell a writer which language to use. English-only is enforced
@@ -42,6 +42,12 @@ LANGUAGE_POLICY = re.compile(
 )
 TEST_COUNT_CLAIM = re.compile(r"\b\d+\s+(?:unit\s+)?tests?\b", re.IGNORECASE)
 MARKDOWN_LINK = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+ALLOW_ATTR = re.compile(r"#\[allow\(([^]]+)\)\]", re.DOTALL)
+REASON_ARG = re.compile(r'\breason\s*=\s*"([^"]+)"')
+REPO_PATH = re.compile(r"`((?:src|examples|scripts|\.github)/[^`\s]+)`")
+ERROR_CODE_REF = re.compile(r"\bErrorCode::([A-Z][A-Za-z0-9]+)\b")
+CLIENT_METHOD_REF = re.compile(r"\bclient\.([a-z_][a-z0-9_]*)\(")
+FENCED_CODE = re.compile(r"```.*?```", re.DOTALL)
 
 failures: list[str] = []
 checked = 0
@@ -170,23 +176,74 @@ def link_targets(path: Path) -> set[str]:
     return out
 
 
-def check_dead_code_doc() -> None:
-    """docs/dead-code.md must list exactly the files that suppress dead code."""
-    allowed = re.compile(r"#\[allow\((?:dead_code|unused_imports)\)\]")
-    suppressed = {
-        path.relative_to(ROOT).as_posix()
-        for path in (ROOT / "src").rglob("*.rs")
-        if allowed.search(path.read_text(encoding="utf-8"))
-    }
-    doc = ROOT / "docs" / "dead-code.md"
-    if not doc.exists():
-        failures.append("docs/dead-code.md is missing")
-        return
-    documented = set(re.findall(r"`(src/[^`]+\.rs)`", doc.read_text(encoding="utf-8")))
-    for path in sorted(suppressed - documented):
-        failures.append(f"docs/dead-code.md: missing row for {path}")
-    for path in sorted(documented - suppressed):
-        failures.append(f"docs/dead-code.md: {path} has no dead-code allow")
+def check_dead_code_allows() -> None:
+    """Every dead_code / unused_imports allow must state its reason inline."""
+    for path in sorted((ROOT / "src").rglob("*.rs")):
+        text = path.read_text(encoding="utf-8")
+        for match in ALLOW_ATTR.finditer(text):
+            body = match.group(1)
+            if "dead_code" not in body and "unused_imports" not in body:
+                continue
+            reason = REASON_ARG.search(body)
+            if not reason or not reason.group(1).strip():
+                line = text[: match.start()].count("\n") + 1
+                fail(path, line, "dead_code/unused_imports allow requires reason = \"...\"")
+
+
+def check_doc_references(error_codes: set[str], client_methods: set[str]) -> None:
+    """Verify repo paths, ErrorCode variants, and client methods named in docs."""
+    for path in sorted(ROOT.rglob("*.md")):
+        if SKIP_DIRS.intersection(path.parts):
+            continue
+        text = path.read_text(encoding="utf-8")
+        for match in REPO_PATH.finditer(text):
+            rel = match.group(1).split("#", 1)[0]
+            if "*" in rel:
+                continue
+            if not (ROOT / rel).exists():
+                line = text[: match.start()].count("\n") + 1
+                fail(path, line, f"missing repo path: {rel}")
+        for match in ERROR_CODE_REF.finditer(text):
+            variant = match.group(1)
+            if variant not in error_codes:
+                line = text[: match.start()].count("\n") + 1
+                fail(path, line, f"unknown ErrorCode::{variant}")
+        prose = FENCED_CODE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+        for match in CLIENT_METHOD_REF.finditer(prose):
+            method = match.group(1)
+            if method not in client_methods:
+                line = prose[: match.start()].count("\n") + 1
+                fail(path, line, f"unknown client method: client.{method}()")
+
+
+def load_error_codes() -> set[str]:
+    text = (ROOT / "src" / "errors.rs").read_text(encoding="utf-8")
+    return set(re.findall(r"(?m)^\s*([A-Z][A-Za-z0-9]+)\s*=\s*(?:0x[0-9a-fA-F]+|\d+)", text))
+
+
+def load_client_methods() -> set[str]:
+    methods: set[str] = set()
+    for path in (ROOT / "src" / "client").glob("*.rs"):
+        text = path.read_text(encoding="utf-8")
+        methods.update(re.findall(r"pub (?:async )?fn ([a-z_][a-z0-9_]*)\b", text))
+    return methods
+
+
+def check_publish_version_anchors() -> None:
+    """Release workflow sed substitutions must keep matching their target files."""
+    targets = (
+        ("Cargo.toml", r'(?m)^version = "[^"]*"'),
+        ("README.md", r'(?m)^tsclient-rs = "[^"]*"'),
+        ("docs/stream.md", r'(?m)^version = "[^"]*"'),
+        ("docs/open-protocol.md", r'tsclient-rs = \{ version = "[^"]*"'),
+    )
+    for rel, pattern in targets:
+        path = ROOT / rel
+        if not path.exists():
+            failures.append(f"publish.yml target missing: {rel}")
+            continue
+        if not re.search(pattern, path.read_text(encoding="utf-8")):
+            failures.append(f"{rel}: publish.yml version pattern {pattern!r} matched nothing")
 
 
 def check_version() -> None:
@@ -210,14 +267,16 @@ def main() -> int:
             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 check_text(path, number, line, where=path.suffix.lstrip("."))
     check_readme_graph()
-    check_dead_code_doc()
+    check_dead_code_allows()
+    check_doc_references(load_error_codes(), load_client_methods())
+    check_publish_version_anchors()
     check_version()
 
     if failures:
         print("\n".join(failures))
         print(f"\n{len(failures)} failure(s)")
         return 1
-    print(f"ok: {checked} lines checked, English-only, links and versions valid")
+    print(f"ok: {checked} lines checked, English-only, links, refs, allows, and versions valid")
     return 0
 
 

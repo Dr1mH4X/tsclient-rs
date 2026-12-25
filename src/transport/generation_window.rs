@@ -16,7 +16,7 @@ impl GenerationWindow {
         }
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "kept to mirror JS GenerationWindow API")]
     pub fn generation(&self) -> u32 {
         self.generation
     }
@@ -51,7 +51,7 @@ impl GenerationWindow {
         self.advance((index + 1) as u32);
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "kept to mirror JS GenerationWindow API")]
     pub fn sync_to(&mut self, mapped_value: u32) {
         let move_dist = if mapped_value >= self.mapped_base_offset {
             mapped_value - self.mapped_base_offset
@@ -92,7 +92,7 @@ impl GenerationWindow {
         self.mapped_to_index(mapped_value) < 0
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "kept to mirror JS GenerationWindow API")]
     pub fn is_future_packet(&self, mapped_value: u32) -> bool {
         self.mapped_to_index(mapped_value) >= self.receive_window as i64
     }
@@ -112,7 +112,7 @@ impl GenerationWindow {
         self.generation
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "kept to mirror JS GenerationWindow API")]
     pub fn reset(&mut self) {
         self.mapped_base_offset = 0;
         self.generation = 0;
