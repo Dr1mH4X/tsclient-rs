@@ -5,7 +5,7 @@ use std::time::Instant;
 use tokio::sync::broadcast;
 
 use crate::client::{Client, ClientStatus, ClientWeak};
-use crate::types::{Event, ViewStatus};
+use crate::core::types::{Event, ViewStatus};
 
 use super::engine::OpenProtocolEngine;
 use super::types::{
@@ -459,12 +459,12 @@ mod tests {
 
     use super::*;
     use crate::open_protocol::types::{BotCommand, COMMANDS_PLUGIN, ClientKind, IDENTITY_PLUGIN};
-    use crate::types::ClientOptions;
+    use crate::core::types::ClientOptions;
 
     #[tokio::test]
     async fn handle_attaches_before_connect_and_answers_list_req() {
         let client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             "127.0.0.1:9987".to_string(),
             "TestBot".to_string(),
             ClientOptions::default(),
@@ -512,7 +512,7 @@ mod tests {
     #[tokio::test]
     async fn handle_caches_peer_identity_and_emits_broadcast_event() {
         let client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             "127.0.0.1:9987".to_string(),
             "FlSpeak".to_string(),
             ClientOptions::default(),
@@ -565,7 +565,7 @@ mod tests {
     #[tokio::test]
     async fn handle_resets_across_multiple_disconnects_and_drops_stale_outbound_commands() {
         let client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             "127.0.0.1:9987".to_string(),
             "FlSpeak".to_string(),
             ClientOptions::default(),
@@ -613,7 +613,7 @@ mod tests {
     #[tokio::test]
     async fn set_commands_reannounces_when_connected() {
         let client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             "127.0.0.1:9987".to_string(),
             "ExampleBot".to_string(),
             ClientOptions::default(),
@@ -653,7 +653,7 @@ mod tests {
     async fn view_changed_peer_scan_is_idempotent_on_unrelated_updates_and_plugincmd_is_unfiltered()
     {
         let client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             "127.0.0.1:9987".to_string(),
             "FlSpeak".to_string(),
             ClientOptions::default(),

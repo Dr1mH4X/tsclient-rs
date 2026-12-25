@@ -2,12 +2,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::Unsubscribe;
+use crate::core::command::CommandOptions;
+
 use super::emitter::{EventHub, MAX_KEPT, StreamSubscription};
 use super::errors::StreamError;
 use super::peer::{BoxFuture, PeerHost, PeerInner, ViewerPeer, no_audio_warning};
 use super::types::{
-    JoinRequestCloseCause, JoinRequestEvent, JoinRequestState, PeerCloseCause, PeerClosed,
-    StreamEndCause, StreamEnded, StreamInfo, StreamWarning, ViewerIdentity,
+    JoinAcceptOptions, JoinDenyOptions, JoinRequestCloseCause, JoinRequestEvent,
+    JoinRequestEventName, JoinRequestState, PeerCloseCause, PeerClosed, PublishedStreamEventName,
+    StreamEndCause, StreamEnded, StreamInfo, StreamStopOptions, StreamWarning, ViewerIdentity,
 };
 use super::wire::{build_remove_client_command, build_respond_command, build_signal_command};
 
@@ -28,11 +32,13 @@ pub(crate) trait PublishHost: Send + Sync {
         &self,
         cmd: String,
         stream_id: Option<String>,
+        options: Option<CommandOptions>,
     ) -> BoxFuture<'static, Result<(), StreamError>>;
     fn stop_stream(
         &self,
         stream_id: String,
         reason: u32,
+        options: Option<CommandOptions>,
     ) -> BoxFuture<'static, Result<(), StreamError>>;
     fn stream_info(&self, stream_id: &str) -> Option<StreamInfo>;
     fn mark_stopped(&self, stream_id: &str, reason: u32);
@@ -45,11 +51,11 @@ pub enum PublishedStreamEvent {
     Ended(StreamEnded),
 }
 
-fn published_event_bucket(event: &PublishedStreamEvent) -> Option<usize> {
-    Some(match event {
-        PublishedStreamEvent::Request(_) => 0,
-        PublishedStreamEvent::Ended(_) => 1,
-    })
+fn published_event_bucket(event: &PublishedStreamEvent) -> usize {
+    match event {
+        PublishedStreamEvent::Request(_) => PublishedStreamEventName::Request.bucket(),
+        PublishedStreamEvent::Ended(_) => PublishedStreamEventName::Ended.bucket(),
+    }
 }
 
 fn published_bucket_name(bucket: usize) -> &'static str {
@@ -99,9 +105,10 @@ impl PeerHost for ViewerPeerHost {
         stream_id: String,
         peer_id: i32,
         json: String,
+        options: Option<CommandOptions>,
     ) -> BoxFuture<'static, Result<(), StreamError>> {
         match build_signal_command(&stream_id, peer_id, &json) {
-            Ok(cmd) => self.publish_host.send_command(cmd, Some(stream_id)),
+            Ok(cmd) => self.publish_host.send_command(cmd, Some(stream_id), options),
             Err(err) => Box::pin(async move { Err(err) }),
         }
     }
@@ -110,6 +117,7 @@ impl PeerHost for ViewerPeerHost {
         &self,
         _stream_id: String,
         _peer_id: i32,
+        _options: Option<CommandOptions>,
     ) -> Option<BoxFuture<'static, Result<(), StreamError>>> {
         None
     }
@@ -119,9 +127,10 @@ impl PeerHost for ViewerPeerHost {
         stream_id: String,
         peer_id: i32,
         reason: u16,
+        options: Option<CommandOptions>,
     ) -> Option<BoxFuture<'static, Result<(), StreamError>>> {
         match build_remove_client_command(&stream_id, peer_id, reason) {
-            Ok(cmd) => Some(self.publish_host.send_command(cmd, Some(stream_id))),
+            Ok(cmd) => Some(self.publish_host.send_command(cmd, Some(stream_id), options)),
             Err(err) => Some(Box::pin(async move { Err(err) })),
         }
     }
@@ -158,7 +167,7 @@ impl PublishedInner {
                 closed_viewers_set: HashSet::new(),
             }),
             overflow_reported: AtomicBool::new(false),
-            hub: EventHub::new(2, published_event_bucket),
+            hub: EventHub::new(2, 2, published_event_bucket),
         })
     }
 
@@ -198,9 +207,11 @@ impl PublishedInner {
     }
 
     pub(crate) fn request(self: &Arc<Self>, client_id: i32, message: String) {
-        let replaced_peer = {
+        {
             let mut state = self.state.lock().unwrap();
+            // Asking again while pending, being looked up, or already accepted is no new request (JS parity).
             if state.ended
+                || state.peers.contains_key(&client_id)
                 || state.resolving.contains_key(&client_id)
                 || state
                     .pending
@@ -209,7 +220,6 @@ impl PublishedInner {
             {
                 return;
             }
-            let replaced_peer = state.peers.get(&client_id).cloned();
             state.next_slot_token = state.next_slot_token.wrapping_add(1);
             let token = state.next_slot_token;
             state.resolving.insert(client_id, token);
@@ -219,13 +229,6 @@ impl PublishedInner {
                 message,
                 identity: None,
                 looking: false,
-            });
-            replaced_peer
-        };
-        if let Some(peer) = replaced_peer {
-            peer.inner.end(PeerClosed {
-                cause: PeerCloseCause::Left,
-                reason: None,
             });
         }
         self.advance();
@@ -294,6 +297,8 @@ impl PublishedInner {
             }
         }
 
+        // Keep `(client_id -> token)` in `state.resolving` across `is_denied` so a concurrent
+        // `request` or `drop_pending` cannot race between popping the slot and inserting into `pending`.
         let ready = {
             let mut state = self.state.lock().unwrap();
             let mut out = Vec::new();
@@ -305,40 +310,44 @@ impl PublishedInner {
                 }
                 let mut slot = state.slots.pop_front().expect("checked front");
                 if current {
-                    state.resolving.remove(&slot.client_id);
                     if let Some(viewer) = slot.identity.take() {
-                        out.push((viewer, slot.message));
+                        out.push((slot.token, viewer, slot.message));
+                    } else {
+                        state.resolving.remove(&slot.client_id);
                     }
                 }
             }
             out
         };
 
-        for (viewer, message) in ready {
-            if self.host.is_denied(&viewer) {
-                continue;
-            }
+        for (token, viewer, message) in ready {
+            let denied = self.host.is_denied(&viewer);
             let client_id = viewer.client_id;
-            let request = JoinRequest {
-                inner: Arc::new(JoinRequestInner {
-                    stream_id: self.id.clone(),
-                    stream: Arc::downgrade(self),
-                    viewer,
-                    message,
-                    state: Mutex::new(JoinRequestState::Pending),
-                    hub: EventHub::new(1, |_| Some(0)),
-                }),
-            };
-            let inserted = {
+            let to_emit = {
                 let mut state = self.state.lock().unwrap();
-                if state.ended {
-                    false
+                if state.ended || state.resolving.get(&client_id) != Some(&token) {
+                    None
                 } else {
-                    state.pending.insert(client_id, request.clone());
-                    true
+                    state.resolving.remove(&client_id);
+                    if denied {
+                        None
+                    } else {
+                        let request = JoinRequest {
+                            inner: Arc::new(JoinRequestInner {
+                                stream_id: self.id.clone(),
+                                stream: Arc::downgrade(self),
+                                viewer,
+                                message,
+                                state: Mutex::new(JoinRequestState::Pending),
+                                hub: EventHub::new(1, 1, |_| 0),
+                            }),
+                        };
+                        state.pending.insert(client_id, request.clone());
+                        Some(request)
+                    }
                 }
             };
-            if inserted {
+            if let Some(request) = to_emit {
                 self.emit_event(PublishedStreamEvent::Request(request));
             }
         }
@@ -461,6 +470,23 @@ impl PublishedStream {
         self.inner.hub.subscribe()
     }
 
+    /// Subscribe to a single [`PublishedStreamEventName`] bucket without draining other buckets.
+    pub fn subscribe_event(
+        &self,
+        event: PublishedStreamEventName,
+    ) -> StreamSubscription<PublishedStreamEvent> {
+        self.inner.hub.subscribe_bucket(event.bucket())
+    }
+
+    /// Register a callback for a single [`PublishedStreamEventName`] bucket.
+    pub fn on(
+        &self,
+        event: PublishedStreamEventName,
+        listener: impl Fn(PublishedStreamEvent) + Send + Sync + 'static,
+    ) -> Unsubscribe {
+        self.inner.hub.on_bucket(event.bucket(), Arc::new(listener))
+    }
+
     pub fn viewers(&self) -> Vec<ViewerPeer> {
         self.inner
             .state
@@ -474,21 +500,33 @@ impl PublishedStream {
 
     /// Stop publishing the current stream (`stopstream`).
     ///
-    /// Even when the server returns a non-`5635` error or times out, local published-stream and viewer-session state is
-    /// cleaned up and the error is returned, so `Streams` never keeps an unmanaged published stream.
+    /// Matches `teamspeak-js`: a `5635` (`StreamNotFound`) reply counts as already stopped, while
+    /// any other server error or timeout rejects without ending the local stream state.
     pub async fn stop(&self, reason: u32) -> Result<(), StreamError> {
+        self.stop_with_options(&StreamStopOptions {
+            reason,
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Stop publishing the current stream with [`StreamStopOptions`] (reason + [`CommandOptions`]).
+    pub async fn stop_with_options(&self, options: &StreamStopOptions) -> Result<(), StreamError> {
         if self.ended() {
             return Ok(());
         }
-        let res = self
-            .inner
+        self.inner
             .host
-            .stop_stream(self.inner.id.clone(), reason)
-            .await;
+            .stop_stream(
+                self.inner.id.clone(),
+                options.reason,
+                Some(options.command.clone()),
+            )
+            .await?;
         if !self.ended() {
-            self.inner.host.mark_stopped(&self.inner.id, reason);
+            self.inner.host.mark_stopped(&self.inner.id, options.reason);
         }
-        res
+        Ok(())
     }
 }
 
@@ -525,8 +563,8 @@ impl JoinRequestInner {
         let current = self.state();
         if current != JoinRequestState::Pending {
             return Err(StreamError::Client(crate::Error::Teamspeak(format!(
-                "the request cannot be answered: it is {:?}",
-                current
+                "the request cannot be answered: it is {}",
+                current.as_str()
             ))));
         }
         Ok(())
@@ -570,10 +608,41 @@ impl JoinRequest {
         self.inner.hub.subscribe()
     }
 
+    pub fn subscribe_event(
+        &self,
+        event: JoinRequestEventName,
+    ) -> StreamSubscription<JoinRequestEvent> {
+        self.inner.hub.subscribe_bucket(event.bucket())
+    }
+
+    pub fn on(
+        &self,
+        event: JoinRequestEventName,
+        listener: impl Fn(JoinRequestEvent) + Send + Sync + 'static,
+    ) -> Unsubscribe {
+        self.inner.hub.on_bucket(event.bucket(), Arc::new(listener))
+    }
+
     /// Accept the watch request, send the initial SDP `offer` to the viewer, and return the matching [`ViewerPeer`].
     ///
     /// An `offer` without an `m=audio` section raises an `OfferWithoutAudio` warning but is still sent.
     pub async fn accept(&self, offer: &str, message: &str) -> Result<ViewerPeer, StreamError> {
+        self.accept_with_options(
+            offer,
+            &JoinAcceptOptions {
+                message: message.to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Accept the watch request with [`JoinAcceptOptions`] (message + [`CommandOptions`]).
+    pub async fn accept_with_options(
+        &self,
+        offer: &str,
+        options: &JoinAcceptOptions,
+    ) -> Result<ViewerPeer, StreamError> {
         if offer.is_empty() {
             return Err(StreamError::InvalidOption(
                 "the offer must be a non-empty SDP string".to_string(),
@@ -586,7 +655,7 @@ impl JoinRequest {
         let cmd = build_respond_command(
             self.stream_id(),
             self.inner.viewer.client_id,
-            message,
+            &options.message,
             offer,
             true,
         )?;
@@ -594,8 +663,8 @@ impl JoinRequest {
             let mut state = self.inner.state.lock().unwrap();
             if *state != JoinRequestState::Pending {
                 return Err(StreamError::Client(crate::Error::Teamspeak(format!(
-                    "the request cannot be answered: it is {:?}",
-                    *state
+                    "the request cannot be answered: it is {}",
+                    state.as_str()
                 ))));
             }
             *state = JoinRequestState::Accepted;
@@ -609,7 +678,11 @@ impl JoinRequest {
         let peer = stream.open_viewer(self.inner.viewer.client_id);
         let send_res = stream
             .host
-            .send_command(cmd, Some(self.stream_id().to_string()))
+            .send_command(
+                cmd,
+                Some(self.stream_id().to_string()),
+                Some(options.command.clone()),
+            )
             .await;
         if let Err(err) = send_res {
             *self.inner.state.lock().unwrap() = JoinRequestState::Failed;
@@ -624,6 +697,15 @@ impl JoinRequest {
 
     /// Deny the watch request (`offer` must be an empty string per the TS6 protocol).
     pub async fn deny(&self, reason: &str) -> Result<(), StreamError> {
+        self.deny_with_options(&JoinDenyOptions {
+            reason: reason.to_string(),
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Deny the watch request with [`JoinDenyOptions`] (reason + [`CommandOptions`]).
+    pub async fn deny_with_options(&self, options: &JoinDenyOptions) -> Result<(), StreamError> {
         self.inner.assert_pending()?;
         let Some(stream) = self.inner.stream.upgrade() else {
             return Err(StreamError::Disposed);
@@ -631,7 +713,7 @@ impl JoinRequest {
         let cmd = build_respond_command(
             self.stream_id(),
             self.inner.viewer.client_id,
-            reason,
+            &options.reason,
             "",
             false,
         )?;
@@ -639,15 +721,19 @@ impl JoinRequest {
             let mut state = self.inner.state.lock().unwrap();
             if *state != JoinRequestState::Pending {
                 return Err(StreamError::Client(crate::Error::Teamspeak(format!(
-                    "the request cannot be answered: it is {:?}",
-                    *state
+                    "the request cannot be answered: it is {}",
+                    state.as_str()
                 ))));
             }
             *state = JoinRequestState::Denied;
         }
         let send_res = stream
             .host
-            .send_command(cmd, Some(self.stream_id().to_string()))
+            .send_command(
+                cmd,
+                Some(self.stream_id().to_string()),
+                Some(options.command.clone()),
+            )
             .await;
         if let Err(err) = send_res {
             *self.inner.state.lock().unwrap() = JoinRequestState::Failed;

@@ -9,7 +9,7 @@ use super::harness::poll_once;
 #[test]
 fn live_view_ignores_channellist_and_tracks_enter_and_update() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -60,7 +60,7 @@ fn live_view_ignores_channellist_and_tracks_enter_and_update() {
 #[tokio::test]
 async fn view_waits_for_the_welcome_to_finish() {
     let mut client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -105,7 +105,7 @@ async fn view_waits_for_the_welcome_to_finish() {
 #[tokio::test]
 async fn cancelled_waits_take_their_wakers_back() {
     let client = Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -143,7 +143,7 @@ async fn cancelled_waits_take_their_wakers_back() {
 #[tokio::test]
 async fn client_updates_and_group_events_follow_view_store_rules() {
     let mut client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -230,7 +230,7 @@ async fn client_updates_and_group_events_follow_view_store_rules() {
 #[tokio::test]
 async fn notifyclientupdated_updates_avatar_hash_and_skips_raw_notification() {
     let mut client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -329,7 +329,7 @@ async fn notifyclientupdated_updates_avatar_hash_and_skips_raw_notification() {
 #[tokio::test]
 async fn server_group_notifications_in_either_order_agree_with_invoker_groups() {
     let mut client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -431,7 +431,7 @@ async fn server_group_notifications_in_either_order_agree_with_invoker_groups() 
 #[tokio::test]
 async fn multi_row_enter_view_carries_target_channel_to_all_clients() {
     let client = Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -456,7 +456,7 @@ async fn multi_row_enter_view_carries_target_channel_to_all_clients() {
 #[tokio::test]
 async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
     let mut client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "watcher".to_string(),
         ClientOptions::default(),
@@ -614,7 +614,7 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
 #[tokio::test]
 async fn channellistfinished_is_ignored_before_connected_and_duplicate_is_noop() {
     let mut client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "watcher".to_string(),
         ClientOptions::default(),
@@ -658,7 +658,7 @@ async fn channellistfinished_is_ignored_before_connected_and_duplicate_is_noop()
 async fn self_identification_uses_only_aclid_and_syncs_nickname_on_enter_and_update() {
     // 1. A missing or invalid aclid must not fall back to the clid field.
     let no_aclid = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -675,7 +675,7 @@ async fn self_identification_uses_only_aclid_and_syncs_nickname_on_enter_and_upd
 
     // 2. Valid aclid=7: another client using the bot1 nickname must never overwrite the local clid; local enter/update sync the nickname.
     let mut client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -718,7 +718,7 @@ async fn self_identification_uses_only_aclid_and_syncs_nickname_on_enter_and_upd
 async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
     // A. A channel kick (reasonid=4) fires Kicked on ClientMoved without disconnecting; a later server kick (reasonid=5) fires Kicked on ClientLeave and disconnects.
     let mut client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -796,7 +796,7 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
 
     // B. A ban (reasonid=6) with bantime fires Kicked and disconnects, and rejects a pending wait_view_ready.
     let mut banned_client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -846,7 +846,7 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
 #[tokio::test]
 async fn clid_zero_icon_clear_and_channel_group_changed_semantics() {
     let mut client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -962,7 +962,7 @@ async fn clid_zero_icon_clear_and_channel_group_changed_semantics() {
 #[tokio::test]
 async fn channel_unsubscribe_drops_its_clients_before_the_event() {
     let client = Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -1011,7 +1011,7 @@ async fn channel_unsubscribe_drops_its_clients_before_the_event() {
 #[tokio::test]
 async fn view_groups_absorption_coalescing_and_list_apis() {
     let client = Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -1108,12 +1108,13 @@ async fn view_groups_absorption_coalescing_and_list_apis() {
     // list_channels / list_server_groups / list_channel_groups parse rows and tolerate an empty 1281 result.
     let inner_arc = Arc::clone(&client.inner);
     let sender_cmd = client.handler.lock().unwrap().create_packet_sender();
+    client.inner.lock().unwrap().mock_transport = true;
     *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
         let rc: i32 = line.split("return_code=").last().unwrap().parse().unwrap();
         let mut inner = inner_arc.lock().unwrap();
         if line.starts_with("channellist ") {
             inner.handle_command_str(
-                "channellist cid=1 cpid=0 channel_order=0 channel_name=Main channel_topic=Welcome channel_flag_default=1 channel_flag_permanent=1 channel_maxclients=-1 channel_flag_maxclients_unlimited=1 total_clients=3 seconds_empty=-1",
+                "cid=1 cpid=0 channel_order=0 channel_name=Main channel_topic=Welcome channel_flag_default=1 channel_flag_permanent=1 channel_maxclients=-1 channel_flag_maxclients_unlimited=1 total_clients=3 seconds_empty=-1",
                 &sender_cmd,
             );
             inner.cmd_track.resolve(rc, None);
@@ -1130,6 +1131,8 @@ async fn view_groups_absorption_coalescing_and_list_apis() {
                     id: "1281".into(),
                     server_message: "database empty result set".into(),
                     extra_message: None,
+                    failed_permission_id: None,
+                    failed_permission: None,
                 }),
             );
         }

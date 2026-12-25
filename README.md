@@ -38,9 +38,9 @@ The default build has no optional dependencies. Features: `open-protocol` (typed
 
 ## What it does
 
-- Handshake: ECDH key exchange, RSA puzzle, EAX transport; SRV, TSDNS, and direct addresses
-- Commands and events, middleware chains, token-bucket throttling
-- Live channel/client view, groups, permissions, moderation, file transfer, icons, avatars
+- Handshake: ECDH key exchange, RSA puzzle, EAX transport; SRV, TSDNS, and direct addresses; 1,536 `ClientVersion` presets
+- Commands and events, middleware chains, token-bucket throttling, `ClientTrace` and diagnostics channels
+- Live channel/client/server view, groups, permissions, instance/server APIs, moderation, classic and S3 file transfer, icons, avatars
 - Voice packets and whisper targets; TS6 screen-share signaling without bundling WebRTC
 - Async on `tokio`, graceful shutdown, zero `unsafe`
 

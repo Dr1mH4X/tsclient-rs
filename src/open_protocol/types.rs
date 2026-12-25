@@ -1,8 +1,8 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use crate::errors::Error;
-use crate::types::PluginCommandTarget;
+use crate::core::errors::Error;
+use crate::core::types::PluginCommandTarget;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const IDENTITY_PLUGIN: &str = "tsclient:identity";

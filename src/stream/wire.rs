@@ -1,12 +1,132 @@
 use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
 
-use crate::command::build_command_ordered;
+use crate::core::command::build_command_ordered;
 
 use super::errors::{MAX_COMMAND_LINE_BYTES, StreamError, StreamPayloadTooLargeError};
 use super::types::{
     IceCandidate, PublishOptions, RawSignal, StreamAccessibility, StreamInfo, StreamSource,
     StreamTransport,
 };
+
+/// TeamSpeak 6 stream control command names (mirrors `teamspeak-js`'s `StreamCommandName`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamCommandName {
+    JoinStreamRequest,
+    RequestStreamInfo,
+    RespondJoinStreamRequest,
+    SetupStream,
+    StopStream,
+    StreamSignaling,
+}
+
+impl StreamCommandName {
+    pub const ALL: &'static [Self] = &[
+        Self::JoinStreamRequest,
+        Self::RequestStreamInfo,
+        Self::RespondJoinStreamRequest,
+        Self::SetupStream,
+        Self::StopStream,
+        Self::StreamSignaling,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::JoinStreamRequest => "joinstreamrequest",
+            Self::RequestStreamInfo => "requeststreaminfo",
+            Self::RespondJoinStreamRequest => "respondjoinstreamrequest",
+            Self::SetupStream => "setupstream",
+            Self::StopStream => "stopstream",
+            Self::StreamSignaling => "streamsignaling",
+        }
+    }
+}
+
+impl fmt::Display for StreamCommandName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for StreamCommandName {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "joinstreamrequest" => Ok(Self::JoinStreamRequest),
+            "requeststreaminfo" => Ok(Self::RequestStreamInfo),
+            "respondjoinstreamrequest" => Ok(Self::RespondJoinStreamRequest),
+            "setupstream" => Ok(Self::SetupStream),
+            "stopstream" => Ok(Self::StopStream),
+            "streamsignaling" => Ok(Self::StreamSignaling),
+            _ => Err(()),
+        }
+    }
+}
+
+/// TeamSpeak 6 stream notification names (mirrors `teamspeak-js`'s `StreamNotificationName`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamNotificationName {
+    JoinStreamRequest,
+    RespondJoinStreamRequest,
+    StreamClientJoined,
+    StreamClientLeft,
+    StreamInfo,
+    StreamSignaling,
+    StreamStarted,
+    StreamStopped,
+}
+
+impl StreamNotificationName {
+    pub const ALL: &'static [Self] = &[
+        Self::JoinStreamRequest,
+        Self::RespondJoinStreamRequest,
+        Self::StreamClientJoined,
+        Self::StreamClientLeft,
+        Self::StreamInfo,
+        Self::StreamSignaling,
+        Self::StreamStarted,
+        Self::StreamStopped,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::JoinStreamRequest => "notifyjoinstreamrequest",
+            Self::RespondJoinStreamRequest => "notifyrespondjoinstreamrequest",
+            Self::StreamClientJoined => "notifystreamclientjoined",
+            Self::StreamClientLeft => "notifystreamclientleft",
+            Self::StreamInfo => "notifystreaminfo",
+            Self::StreamSignaling => "notifystreamsignaling",
+            Self::StreamStarted => "notifystreamstarted",
+            Self::StreamStopped => "notifystreamstopped",
+        }
+    }
+}
+
+impl fmt::Display for StreamNotificationName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for StreamNotificationName {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "notifyjoinstreamrequest" => Ok(Self::JoinStreamRequest),
+            "notifyrespondjoinstreamrequest" => Ok(Self::RespondJoinStreamRequest),
+            "notifystreamclientjoined" => Ok(Self::StreamClientJoined),
+            "notifystreamclientleft" => Ok(Self::StreamClientLeft),
+            "notifystreaminfo" => Ok(Self::StreamInfo),
+            "notifystreamsignaling" => Ok(Self::StreamSignaling),
+            "notifystreamstarted" => Ok(Self::StreamStarted),
+            "notifystreamstopped" => Ok(Self::StreamStopped),
+            _ => Err(()),
+        }
+    }
+}
 
 /// Validate and build an escaped command line; rejects before sending when it exceeds [`MAX_COMMAND_LINE_BYTES`].
 pub(crate) fn encode_checked_command(
@@ -164,22 +284,15 @@ pub(crate) fn offer_json(sdp: &str) -> String {
     serde_json::json!({ "cmd": "offer", "args": { "offer": sdp } }).to_string()
 }
 
-/// Encode an ICE candidate signal; omits `sdp_mid` or `sdp_m_line_index` when `None`.
+/// Encode an ICE candidate signal, always emitting `sdp`, `mid` (string or `null`), and `mLine` (number or `null`).
 pub(crate) fn candidate_json(candidate: &IceCandidate) -> String {
-    let mut args = serde_json::Map::new();
-    args.insert(
-        "sdp".to_string(),
-        serde_json::Value::String(candidate.candidate.clone()),
-    );
-    if let Some(mid) = &candidate.sdp_mid {
-        args.insert("mid".to_string(), serde_json::Value::String(mid.clone()));
-    }
-    if let Some(m_line) = candidate.sdp_m_line_index {
-        args.insert("mLine".to_string(), serde_json::json!(m_line));
-    }
     serde_json::json!({
         "cmd": "iceCandidate",
-        "args": args,
+        "args": {
+            "sdp": candidate.candidate,
+            "mid": candidate.sdp_mid,
+            "mLine": candidate.sdp_m_line_index,
+        },
     })
     .to_string()
 }
@@ -193,30 +306,21 @@ pub enum ParsedSignal {
     Raw(RawSignal),
 }
 
-fn json_mid_string(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Number(num) => Some(num.to_string()),
-        _ => None,
+fn json_u16_strict(value: &serde_json::Value) -> Option<u16> {
+    let serde_json::Value::Number(num) = value else {
+        return None;
+    };
+    if num.to_string().starts_with('-') {
+        return None;
     }
-}
-
-fn json_u16_lenient(value: &serde_json::Value) -> Option<u16> {
-    match value {
-        serde_json::Value::Number(num) => {
-            if num.as_f64().is_some_and(f64::is_sign_negative) {
-                return None;
-            }
-            let val = num.as_u64()?;
-            u16::try_from(val).ok()
-        }
-        serde_json::Value::String(s) => {
-            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            s.parse::<u16>().ok()
-        }
-        _ => None,
+    if let Some(val) = num.as_u64() {
+        return u16::try_from(val).ok();
+    }
+    let f = num.as_f64()?;
+    if f.is_finite() && !f.is_sign_negative() && f.fract() == 0.0 && f <= f64::from(u16::MAX) {
+        Some(f as u16)
+    } else {
+        None
     }
 }
 
@@ -255,11 +359,7 @@ pub fn parse_signal(json: &str) -> ParsedSignal {
     match cmd {
         "answer" => args
             .and_then(serde_json::Value::as_object)
-            .and_then(|map| {
-                map.get("answer")
-                    .and_then(serde_json::Value::as_str)
-                    .or_else(|| map.get("sdp").and_then(serde_json::Value::as_str))
-            })
+            .and_then(|map| map.get("answer").and_then(serde_json::Value::as_str))
             .map(|sdp| ParsedSignal::Answer(sdp.to_string()))
             .unwrap_or_else(make_raw),
         "offer" | "reconnectOffer" => match args {
@@ -276,21 +376,14 @@ pub fn parse_signal(json: &str) -> ParsedSignal {
             let Some(map) = args.and_then(serde_json::Value::as_object) else {
                 return make_raw();
             };
-            let Some(sdp) = map
-                .get("sdp")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| map.get("candidate").and_then(serde_json::Value::as_str))
-            else {
+            let Some(sdp) = map.get("sdp").and_then(serde_json::Value::as_str) else {
                 return make_raw();
             };
             let sdp_mid = map
                 .get("mid")
-                .and_then(json_mid_string)
-                .or_else(|| map.get("sdpMid").and_then(json_mid_string));
-            let sdp_m_line_index = map
-                .get("mLine")
-                .and_then(json_u16_lenient)
-                .or_else(|| map.get("sdpMLineIndex").and_then(json_u16_lenient));
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let sdp_m_line_index = map.get("mLine").and_then(json_u16_strict);
             ParsedSignal::Candidate(IceCandidate {
                 candidate: sdp.to_string(),
                 sdp_mid,
@@ -396,9 +489,9 @@ pub(crate) fn reason_of(params: &HashMap<String, String>) -> u32 {
     parse_wire_u32(params.get("reason"), None).unwrap_or(0)
 }
 
-/// Whether the SDP text has an audio media section (any line starting with `m=audio ` or `m=audio\t`).
+/// Whether the SDP text has an audio media section (matching JS `/^m=audio[ \t]/m`).
 pub fn has_audio_section(sdp: &str) -> bool {
-    sdp.split('\n')
+    sdp.split(['\n', '\r', '\u{2028}', '\u{2029}'])
         .any(|line| line.starts_with("m=audio ") || line.starts_with("m=audio\t"))
 }
 
@@ -475,7 +568,21 @@ mod tests {
     }
 
     #[test]
-    fn candidate_json_omits_none_fields_and_keeps_present_fields() {
+    fn stream_protocol_name_tables_round_trip() {
+        assert_eq!(StreamCommandName::ALL.len(), 6);
+        for &cmd in StreamCommandName::ALL {
+            assert_eq!(StreamCommandName::from_str(cmd.as_str()), Ok(cmd));
+            assert_eq!(cmd.to_string(), cmd.as_str());
+        }
+        assert_eq!(StreamNotificationName::ALL.len(), 8);
+        for &notif in StreamNotificationName::ALL {
+            assert_eq!(StreamNotificationName::from_str(notif.as_str()), Ok(notif));
+            assert_eq!(notif.to_string(), notif.as_str());
+        }
+    }
+
+    #[test]
+    fn candidate_json_always_emits_mid_and_mline_keys_including_nulls() {
         let bare = candidate_json(&IceCandidate {
             candidate: "candidate:1".to_string(),
             sdp_mid: None,
@@ -487,8 +594,8 @@ mod tests {
             bare_args.get("sdp").and_then(|v| v.as_str()),
             Some("candidate:1")
         );
-        assert!(!bare_args.contains_key("mid"));
-        assert!(!bare_args.contains_key("mLine"));
+        assert_eq!(bare_args.get("mid"), Some(&serde_json::Value::Null));
+        assert_eq!(bare_args.get("mLine"), Some(&serde_json::Value::Null));
 
         let mid_only = candidate_json(&IceCandidate {
             candidate: "candidate:2".to_string(),
@@ -500,7 +607,7 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(mid_args.get("mid").and_then(|v| v.as_str()), Some("0"));
-        assert!(!mid_args.contains_key("mLine"));
+        assert_eq!(mid_args.get("mLine"), Some(&serde_json::Value::Null));
 
         let mline_only = candidate_json(&IceCandidate {
             candidate: "candidate:3".to_string(),
@@ -511,7 +618,7 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        assert!(!mline_args.contains_key("mid"));
+        assert_eq!(mline_args.get("mid"), Some(&serde_json::Value::Null));
         assert_eq!(mline_args.get("mLine").and_then(|v| v.as_u64()), Some(1));
 
         let full = IceCandidate {
@@ -526,21 +633,25 @@ mod tests {
     }
 
     #[test]
-    fn parse_signal_covers_offer_reconnect_answer_candidate_and_raw() {
+    fn parse_signal_matches_strict_js_wire_rules() {
+        assert_eq!(
+            parse_signal(r#"{"cmd":"answer","args":{"answer":"v=0\r\n"}}"#),
+            ParsedSignal::Answer("v=0\r\n".to_string())
+        );
+        // JS does not fall back to args.sdp for answer.
         for raw_answer in [
-            r#"{"cmd":"answer","args":{"answer":"v=0\r\n"}}"#,
             r#"{"cmd":"answer","args":{"sdp":"v=0\r\n"}}"#,
             r#"{"cmd":"answer","args":{"answer":null,"sdp":"v=0\r\n"}}"#,
+            r#"{"cmd":"answer","args":"v=0"}"#,
         ] {
-            assert_eq!(
-                parse_signal(raw_answer),
-                ParsedSignal::Answer("v=0\r\n".to_string())
+            assert!(
+                matches!(
+                    parse_signal(raw_answer),
+                    ParsedSignal::Raw(RawSignal { cmd, .. }) if cmd == "answer"
+                ),
+                "expected Raw for {raw_answer}"
             );
         }
-        assert!(matches!(
-            parse_signal(r#"{"cmd":"answer","args":"v=0"}"#),
-            ParsedSignal::Raw(RawSignal { cmd, .. }) if cmd == "answer"
-        ));
 
         for raw_offer in [
             r#"{"cmd":"offer","args":"sdp-1"}"#,
@@ -563,47 +674,42 @@ mod tests {
                 sdp_m_line_index: Some(0),
             })
         );
+        // Integral float mLine (e.g. 1.0) is accepted, non-string mid and string mLine become None.
         assert_eq!(
             parse_signal(
-                r#"{"cmd":"iceCandidate","args":{"candidate":"candidate:2","sdpMid":1,"sdpMLineIndex":"2"}}"#
+                r#"{"cmd":"iceCandidate","args":{"sdp":"candidate:2","mid":1,"mLine":1.0}}"#
             ),
             ParsedSignal::Candidate(IceCandidate {
                 candidate: "candidate:2".to_string(),
-                sdp_mid: Some("1".to_string()),
-                sdp_m_line_index: Some(2),
-            })
-        );
-        assert_eq!(
-            parse_signal(
-                r#"{"cmd":"iceCandidate","args":{"sdp":"candidate:3","mid":0,"mLine":"65535"}}"#
-            ),
-            ParsedSignal::Candidate(IceCandidate {
-                candidate: "candidate:3".to_string(),
-                sdp_mid: Some("0".to_string()),
-                sdp_m_line_index: Some(65535),
-            })
-        );
-        assert_eq!(
-            parse_signal(
-                r#"{"cmd":"iceCandidate","args":{"sdp":"candidate:4","mid":null,"sdpMid":"video","mLine":null,"sdpMLineIndex":1}}"#
-            ),
-            ParsedSignal::Candidate(IceCandidate {
-                candidate: "candidate:4".to_string(),
-                sdp_mid: Some("video".to_string()),
+                sdp_mid: None,
                 sdp_m_line_index: Some(1),
             })
         );
+        assert_eq!(
+            parse_signal(
+                r#"{"cmd":"iceCandidate","args":{"sdp":"candidate:3","mid":null,"sdpMid":"video","mLine":"65535","sdpMLineIndex":1}}"#
+            ),
+            ParsedSignal::Candidate(IceCandidate {
+                candidate: "candidate:3".to_string(),
+                sdp_mid: None,
+                sdp_m_line_index: None,
+            })
+        );
+        // Non-sdp candidate alias falls through to Raw.
+        assert!(matches!(
+            parse_signal(r#"{"cmd":"iceCandidate","args":{"candidate":"candidate:x","sdpMid":"0"}}"#),
+            ParsedSignal::Raw(RawSignal { cmd, .. }) if cmd == "iceCandidate"
+        ));
 
         for invalid_mline in [
             "65536",
             "-1",
             "-0",
+            "-0.0",
             "1.5",
+            r#""0""#,
+            r#""65535""#,
             r#""-1""#,
-            r#""65536""#,
-            r#""1.5""#,
-            r#""+1""#,
-            r#""""#,
             r#""abc""#,
         ] {
             let line =
@@ -660,11 +766,11 @@ mod tests {
         assert_eq!(updated.client_id, 5);
         assert_eq!(updated.transport, Some(StreamTransport::P2p));
 
-        let cleared_mode =
+        let mode_zero =
             stream_info_from(&params(&[("id", "u-1"), ("mode", "0")]), Some(&started))
-                .expect("mode=0 clears transport");
-        assert_eq!(cleared_mode.transport, None);
-        assert_eq!(cleared_mode.name, "Demo");
+                .expect("mode=0 becomes Unknown(0)");
+        assert_eq!(mode_zero.transport, Some(StreamTransport::Unknown(0)));
+        assert_eq!(mode_zero.name, "Demo");
 
         let unknown = stream_info_from(
             &params(&[
@@ -718,6 +824,7 @@ mod tests {
         assert!(has_audio_section(
             "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 9"
         ));
+        assert!(has_audio_section("v=0\rm=audio 9"));
         assert!(has_audio_section("m=audio\t9"));
         assert!(!has_audio_section("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96"));
         assert!(!has_audio_section("a=mid:m=audio 9"));

@@ -1,6 +1,7 @@
 //! Inbound notification routing, stream adoption, signaling dispatch, and disconnect/reset handling.
 
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::client::ClientStatus;
@@ -12,86 +13,74 @@ use super::super::types::{
     PeerCloseCause, PeerClosed, StreamEndCause, StreamEnded, StreamInfo, StreamStoppedEvent,
     StreamViewerEvent, StreamsEvent,
 };
-use super::super::wire::{client_of, reason_of, stream_info_from};
+use super::super::wire::{StreamNotificationName, client_of, reason_of, stream_info_from};
 use super::hosts::{StreamViewHost, StreamsPublishHost};
 use super::{
     GoneTimerEntry, MAX_EARLY_SIGNALS, PublishAttempt, StreamsInner, StreamsState, WatchEntry,
 };
 
 impl StreamsInner {
-    pub(super) fn on_raw_notification(
+    pub(super) fn on_notification(
         self: &Arc<Self>,
         name: &str,
-        items: &[HashMap<String, String>],
+        params: &HashMap<String, String>,
     ) {
         if self.state.lock().unwrap().disposed {
             return;
         }
-        match name {
-            "notifystreamstarted" | "notifystreaminfo" => {
-                for params in items {
-                    self.on_info(params);
-                }
+        let Ok(notif) = StreamNotificationName::from_str(name) else {
+            return;
+        };
+        match notif {
+            StreamNotificationName::StreamStarted | StreamNotificationName::StreamInfo => {
+                self.on_info(params);
             }
-            "notifyjoinstreamrequest" => {
-                for params in items {
-                    let id = params.get("id").map(String::as_str).unwrap_or("");
-                    let clid = client_of(params, "clid");
-                    if clid == 0 {
-                        continue;
-                    }
-                    let published = self.state.lock().unwrap().published.get(id).cloned();
-                    if let Some(published) = published {
-                        if params.get("is_remove").map(String::as_str) == Some("1") {
-                            published.inner.viewer_gone(clid);
-                        } else {
-                            let msg = params.get("msg").cloned().unwrap_or_default();
-                            published.inner.request(clid, msg);
-                        }
-                    }
+            StreamNotificationName::JoinStreamRequest => {
+                let id = params.get("id").map(String::as_str).unwrap_or("");
+                let clid = client_of(params, "clid");
+                if clid == 0 {
+                    return;
                 }
-            }
-            "notifyrespondjoinstreamrequest" => {
-                for params in items {
-                    self.on_respond(params);
-                }
-            }
-            "notifystreamsignaling" => {
-                for params in items {
-                    self.on_signaling(params);
-                }
-            }
-            "notifystreamclientjoined" => {
-                for params in items {
-                    let id = params.get("id").map(String::as_str).unwrap_or("");
-                    let clid = client_of(params, "clid");
-                    if clid == 0 {
-                        continue;
-                    }
-                    let info = self.state.lock().unwrap().infos.get(id).cloned();
-                    if let Some(info) = info {
-                        let _ = self.hub.emit(StreamsEvent::ViewerJoined(StreamViewerEvent {
-                            info,
-                            client_id: clid,
-                        }));
+                let published = self.state.lock().unwrap().published.get(id).cloned();
+                if let Some(published) = published {
+                    if params.get("is_remove").map(String::as_str) == Some("1") {
+                        published.inner.viewer_gone(clid);
+                    } else {
+                        let msg = params.get("msg").cloned().unwrap_or_default();
+                        published.inner.request(clid, msg);
                     }
                 }
             }
-            "notifystreamclientleft" => {
-                for params in items {
-                    self.on_client_left(params);
+            StreamNotificationName::RespondJoinStreamRequest => {
+                self.on_respond(params);
+            }
+            StreamNotificationName::StreamSignaling => {
+                self.on_signaling(params);
+            }
+            StreamNotificationName::StreamClientJoined => {
+                let id = params.get("id").map(String::as_str).unwrap_or("");
+                let clid = client_of(params, "clid");
+                if clid == 0 {
+                    return;
+                }
+                let info = self.state.lock().unwrap().infos.get(id).cloned();
+                if let Some(info) = info {
+                    let _ = self.hub.emit(StreamsEvent::ViewerJoined(StreamViewerEvent {
+                        info,
+                        client_id: clid,
+                    }));
                 }
             }
-            "notifystreamstopped" => {
-                for params in items {
-                    let id = params.get("id").map(String::as_str).unwrap_or("");
-                    if !id.is_empty() {
-                        self.end_stream(id, reason_of(params), StreamEndCause::Server);
-                        self.state.lock().unwrap().orphans.remove(&id.to_string());
-                    }
+            StreamNotificationName::StreamClientLeft => {
+                self.on_client_left(params);
+            }
+            StreamNotificationName::StreamStopped => {
+                let id = params.get("id").map(String::as_str).unwrap_or("");
+                if !id.is_empty() {
+                    self.end_stream(id, reason_of(params), StreamEndCause::Server);
+                    self.state.lock().unwrap().orphans.remove(&id.to_string());
                 }
             }
-            _ => {}
         }
     }
 
@@ -185,7 +174,7 @@ impl StreamsInner {
                 let owned_id = id.to_string();
                 let streams = Arc::clone(self);
                 self.spawn_best_effort(async move {
-                    streams.leave_on_server(&owned_id, streamer).await
+                    streams.leave_on_server(&owned_id, streamer, None).await
                 });
             }
         }
@@ -289,19 +278,18 @@ impl StreamsInner {
         self: &Arc<Self>,
         state: &mut StreamsState,
         info: StreamInfo,
-    ) -> PublishedStream {
-        if !state.orphans.contains(&info.id) {
-            let event = match state.insert_info(info.clone()) {
+    ) -> (PublishedStream, Option<StreamsEvent>) {
+        let event = if !state.orphans.contains(&info.id) {
+            match state.insert_info(info.clone()) {
                 None => Some(StreamsEvent::Started(info.clone())),
                 Some(prev) if prev != info => Some(StreamsEvent::Updated(info.clone())),
                 Some(_) => None,
-            };
-            if let Some(ev) = event {
-                let _ = self.hub.emit(ev);
             }
-        }
+        } else {
+            None
+        };
         if let Some(existing) = state.published.get(&info.id) {
-            return existing.clone();
+            return (existing.clone(), event);
         }
         let merged_info = state.infos.get(&info.id).cloned().unwrap_or(info);
         let host: Arc<dyn PublishHost> = Arc::new(StreamsPublishHost {
@@ -313,7 +301,7 @@ impl StreamsInner {
         state
             .published
             .insert(published.id().to_string(), published.clone());
-        published
+        (published, event)
     }
 
     pub(super) fn end_stream(&self, id: &str, reason: u32, cause: StreamEndCause) {
@@ -325,7 +313,7 @@ impl StreamsInner {
             let info = state.remove_info(id);
             let cancel_timer = info
                 .as_ref()
-                .filter(|removed| !state.has_forgettable_streams_for_client(removed.client_id))
+                .filter(|removed| !state.has_streams_for_client(removed.client_id))
                 .and_then(|removed| state.gone_timers.remove(&removed.client_id));
             let published = state.published.remove(id);
             let watch = state.watching.remove(id);
@@ -375,7 +363,7 @@ impl StreamsInner {
             let attempts: Vec<Arc<PublishAttempt>> =
                 state.publishing.drain().map(|(_, a)| a).collect();
             for attempt in &attempts {
-                *attempt.reset.lock().unwrap() = true;
+                attempt.state.lock().unwrap().reset = true;
             }
             state.orphans.clear();
             state.stopped.clear();
@@ -388,8 +376,6 @@ impl StreamsInner {
             state.asked.clear();
             state.discover_in_flight.clear();
             state.last_discover_at.clear();
-            state.known_client_streaming.clear();
-            state.closed_views.clear();
             (attempts, published, watching, gone_timers)
         };
 
@@ -405,13 +391,15 @@ impl StreamsInner {
             for stream in &published {
                 let streams = Arc::clone(self);
                 let id = stream.id().to_string();
-                self.spawn_best_effort(async move { streams.stop_on_server(&id, 0).await });
+                self.spawn_best_effort(async move { streams.stop_on_server(&id, 0, None).await });
             }
             for (id, watch) in &watching {
                 let streams = Arc::clone(self);
                 let id = id.clone();
                 let streamer = watch.streamer;
-                self.spawn_best_effort(async move { streams.leave_on_server(&id, streamer).await });
+                self.spawn_best_effort(async move {
+                    streams.leave_on_server(&id, streamer, None).await
+                });
             }
         }
 
@@ -436,5 +424,7 @@ impl StreamsInner {
                 watch.resolve(Err(gone_error()));
             }
         }
+        // Clear closed_views AFTER ending all views, since PeerInner::end invokes StreamViewHost::on_closed.
+        self.state.lock().unwrap().closed_views.clear();
     }
 }

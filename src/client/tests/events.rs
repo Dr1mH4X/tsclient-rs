@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::command::parse_command;
-use crate::transport::PacketType;
+use crate::core::command::parse_command;
+use crate::client::transport::PacketType;
 
 use super::super::events::{
     MAX_QUEUED_RAW_NOTIFICATIONS, MAX_QUEUED_SERIAL_EVENTS, SerialEventHandler,
@@ -89,7 +89,7 @@ async fn slow_serial_handlers_drop_the_oldest_queued_updates() {
 #[tokio::test]
 async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadlock() {
     let mut client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -226,7 +226,7 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
 #[tokio::test]
 async fn plugin_command_dispatches_event() {
     let client = Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -260,7 +260,7 @@ async fn plugin_command_dispatches_event() {
 #[tokio::test]
 async fn channel_notifications_dispatch_typed_events() {
     let client = Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -391,7 +391,7 @@ async fn channel_notifications_dispatch_typed_events() {
 #[tokio::test]
 async fn stream_signaling_and_multi_item_notifications_dispatch_raw_notification() {
     let client = Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -410,7 +410,7 @@ async fn stream_signaling_and_multi_item_notifications_dispatch_raw_notification
         r#"{{"cmd":"joinResponse","args":{{"decision":1,"offer":"{}"}}}}"#,
         sdp
     );
-    let wire_line = crate::command::build_command_ordered(
+    let wire_line = crate::core::command::build_command_ordered(
         "notifystreamsignaling",
         &[("id", "stream-42"), ("clid", "7"), ("json", &json_payload)],
     );
@@ -486,7 +486,12 @@ async fn raw_notifications_maintain_strict_fifo_order() {
         })
     };
 
-    let mut serial = SerialRawNotificationHandler::new(handler, Arc::new(crate::types::NoopLogger));
+    let mut serial = SerialRawNotificationHandler::new(
+        1,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        handler,
+        Arc::new(crate::core::types::NoopLogger),
+    );
     for i in 1..=20 {
         serial.enqueue(Event::RawNotification {
             name: "notifystreamsignaling".to_string(),
@@ -525,7 +530,12 @@ async fn raw_notification_queue_overflow_resets_and_emits_notification_overflow(
         })
     };
 
-    let mut serial = SerialRawNotificationHandler::new(handler, Arc::new(crate::types::NoopLogger));
+    let mut serial = SerialRawNotificationHandler::new(
+        1,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        handler,
+        Arc::new(crate::core::types::NoopLogger),
+    );
     for i in 0..(MAX_QUEUED_RAW_NOTIFICATIONS + 10) {
         serial.enqueue(Event::RawNotification {
             name: "notifystream".to_string(),
@@ -547,7 +557,7 @@ async fn raw_notification_queue_overflow_resets_and_emits_notification_overflow(
 #[tokio::test]
 async fn connection_info_request_sends_setconnectioninfo_and_emits_raw_notification() {
     let client = Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -569,6 +579,7 @@ async fn connection_info_request_sends_setconnectioninfo_and_emits_raw_notificat
         let mut inner = client.inner.lock().unwrap();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
+        inner.mock_transport = true;
         inner.handle_command_str("notifyconnectioninforequest", &sender);
     }
 
@@ -593,7 +604,7 @@ async fn connection_info_request_sends_setconnectioninfo_and_emits_raw_notificat
 #[tokio::test]
 async fn connection_info_request_is_ignored_when_not_connected() {
     let client = Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -618,7 +629,7 @@ async fn connection_info_request_is_ignored_when_not_connected() {
 #[tokio::test]
 async fn serial_event_handler_drops_captured_resources_when_client_drops() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -660,7 +671,7 @@ async fn serial_event_handler_drops_captured_resources_when_client_drops() {
 #[tokio::test]
 async fn lifecycle_handlers_persist_across_reconnects_in_causal_order() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -700,7 +711,7 @@ async fn lifecycle_handlers_persist_across_reconnects_in_causal_order() {
 #[tokio::test]
 async fn client_chat_composing_and_closed_dispatch_in_order_and_fallback_on_clid_zero() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -756,4 +767,243 @@ async fn client_chat_composing_and_closed_dispatch_in_order_and_fallback_on_clid
         .unwrap()
         .unwrap();
     assert_eq!(raw, "notifyclientchatcomposing");
+}
+
+#[tokio::test]
+async fn on_once_unsubscribe_events_iterator_and_catch_all_notification() {
+    let client = Client::new(
+        crate::client::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "bot".into(),
+        ClientOptions::default(),
+    );
+    let sender = client.handler.lock().unwrap().create_packet_sender();
+    client.inner.lock().unwrap().crypt.crypto_init_complete = true;
+    client.inner.lock().unwrap().status = ClientStatus::Connected;
+
+    let order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let order_msg = Arc::clone(&order);
+    let unsub_msg = client.on(
+        EventName::TextMessage,
+        Arc::new(move |ev| {
+            if let Event::TextMessage(m) = ev {
+                order_msg.lock().unwrap().push(format!("typed:{}", m.message));
+            }
+        }),
+    );
+    let order_notif = Arc::clone(&order);
+    let _unsub_notif = client.on(
+        EventName::Notification,
+        Arc::new(move |ev| {
+            if let Event::Notification(n) = ev {
+                order_notif.lock().unwrap().push(format!("notif:{}", n.name));
+            }
+        }),
+    );
+
+    let once_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let once_count_c = Arc::clone(&once_count);
+    let _once_unsub = client.once(
+        EventName::TextMessage,
+        Arc::new(move |_| {
+            once_count_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }),
+    );
+
+    let mut iter = client.events(EventName::TextMessage, None);
+
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.defer_events = true;
+        inner.handle_command_lines(
+            "notifytextmessage targetmode=2 msg=first invokerid=1 invokername=A invokeruid=u1=\n\
+             notifytextmessage targetmode=2 msg=second invokerid=1 invokername=A invokeruid=u1=",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+
+    let first = tokio::time::timeout(Duration::from_secs(1), iter.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(1), iter.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, Event::TextMessage(ref m) if m.message == "first"));
+    assert!(matches!(second, Event::TextMessage(ref m) if m.message == "second"));
+    assert_eq!(once_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Typed event precedes catch-all Notification in strict FIFO order.
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec![
+            "typed:first",
+            "notif:notifytextmessage",
+            "typed:second",
+            "notif:notifytextmessage",
+        ]
+    );
+
+    // Unsubscribe stops further textMessage deliveries.
+    unsub_msg.unsubscribe();
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.defer_events = true;
+        inner.handle_command_lines(
+            "notifytextmessage targetmode=2 msg=third invokerid=1 invokername=A invokeruid=u1=",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+
+    let third = tokio::time::timeout(Duration::from_secs(1), iter.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(third, Event::TextMessage(ref m) if m.message == "third"));
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec![
+            "typed:first",
+            "notif:notifytextmessage",
+            "typed:second",
+            "notif:notifytextmessage",
+            "notif:notifytextmessage",
+        ]
+    );
+
+    // Disconnecting ends the non-disconnected EventIterator cleanly with Ok(None).
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.handle_connection_closed(None);
+    }
+    let ended = tokio::time::timeout(Duration::from_secs(1), iter.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ended.is_none());
+}
+
+#[tokio::test]
+async fn self_kick_delivers_kicked_and_leave_before_disconnected_and_to_event_iterator() {
+    let client = Client::new(
+        crate::client::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "bot".into(),
+        ClientOptions::default(),
+    );
+    let sender = client.handler.lock().unwrap().create_packet_sender();
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.crypt.crypto_init_complete = true;
+        inner.status = ClientStatus::Connected;
+        inner.clid = 7;
+    }
+
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (disc_done_tx, disc_done_rx) = oneshot::channel();
+    let disc_done_tx = Arc::new(Mutex::new(Some(disc_done_tx)));
+    {
+        let o = Arc::clone(&order);
+        client.on(
+            EventName::Kicked,
+            Arc::new(move |_| o.lock().unwrap().push("kicked")),
+        );
+    }
+    {
+        let o = Arc::clone(&order);
+        client.on(
+            EventName::ClientLeave,
+            Arc::new(move |_| o.lock().unwrap().push("leave")),
+        );
+    }
+    {
+        let o = Arc::clone(&order);
+        let done = Arc::clone(&disc_done_tx);
+        client.on(
+            EventName::Disconnected,
+            Arc::new(move |_| {
+                o.lock().unwrap().push("disconnected");
+                if let Some(tx) = done.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }),
+        );
+    }
+
+    let mut kick_iter = client.events(EventName::Kicked, None);
+
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.defer_events = true;
+        inner.handle_command_lines(
+            "notifyclientleftview clid=7 cfid=1 ctid=0 reasonid=5 reasonmsg=kicked invokerid=2 invokername=Admin invokeruid=adm=",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+
+    tokio::time::timeout(Duration::from_secs(1), disc_done_rx)
+        .await
+        .expect("disconnected timeout")
+        .unwrap();
+
+    assert_eq!(*order.lock().unwrap(), vec!["leave", "kicked", "disconnected"]);
+
+    let ev = tokio::time::timeout(Duration::from_secs(1), kick_iter.next())
+        .await
+        .expect("kick_iter event timeout")
+        .unwrap();
+    assert!(matches!(ev, Some(Event::Kicked(k)) if k.reason_id == 5 && k.reason_msg == "kicked"));
+
+    let end = tokio::time::timeout(Duration::from_secs(1), kick_iter.next())
+        .await
+        .expect("kick_iter end timeout")
+        .unwrap();
+    assert!(end.is_none());
+}
+
+#[tokio::test]
+async fn voice_event_iterator_caps_buffer_at_256_and_counts_exact_drops() {
+    let client = Client::new(
+        crate::client::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "bot".into(),
+        ClientOptions::default(),
+    );
+    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let mut iter = client.events(EventName::VoiceData, None);
+
+    for seq in 1u16..=300 {
+        client.process_packet_for_test(
+            &sender,
+            make_voice_packet(PacketType::Voice, seq, 7, 4, &[1], std::time::Instant::now()),
+        );
+    }
+
+    assert_eq!(iter.dropped(), 44);
+    let first = tokio::time::timeout(Duration::from_secs(1), iter.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, Event::VoiceData(vd) if vd.seq == 45));
+
+    let mut last_seq = 45u16;
+    for _ in 1..256 {
+        let ev = tokio::time::timeout(Duration::from_secs(1), iter.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Event::VoiceData(vd) = ev {
+            last_seq = vd.seq;
+        }
+    }
+    assert_eq!(last_seq, 300);
 }

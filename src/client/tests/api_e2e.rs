@@ -5,14 +5,14 @@ use super::super::*;
 #[tokio::test]
 async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correlated_conn_info() {
     use crate::ErrorCode;
-    use crate::types::{
+    use crate::core::types::{
         BanAddOptions, BanClientOptions, BanClientsOptions, BanCriteria, BanListOptions,
         BatchOptions, ChannelCreateProperties, ChannelGroupClientListOptions, ClientsKickOptions,
         ClientsMoveOptions, GroupType,
     };
 
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".into(),
         "test".into(),
         ClientOptions::default(),
@@ -22,9 +22,10 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
     let inner_ref = Arc::clone(&client.inner);
     let handler_ref = Arc::clone(&client.handler);
 
+    client.inner.lock().unwrap().mock_transport = true;
     *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
         sent_ref.lock().unwrap().push(cmd.clone());
-        let rc = crate::command::parse_command(&cmd)
+        let rc = crate::core::command::parse_command(&cmd)
             .and_then(|c| c.params.get("return_code").cloned())
             .unwrap_or_default();
         let inner_ref = Arc::clone(&inner_ref);
@@ -449,7 +450,7 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
 #[tokio::test]
 async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".into(),
         "db-bot".into(),
         ClientOptions::default(),
@@ -468,6 +469,7 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
     let inner_ref = Arc::clone(&client.inner);
     let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
 
+    client.inner.lock().unwrap().mock_transport = true;
     *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let db_mode_ref = Arc::clone(&db_mode_ref);
@@ -478,7 +480,7 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
                 .rsplit_once(" return_code=")
                 .map(|(head, _)| head.to_string())
                 .unwrap_or_else(|| cmd.clone());
-            let rc = crate::command::parse_command(&cmd)
+            let rc = crate::core::command::parse_command(&cmd)
                 .and_then(|c| c.params.get("return_code").cloned())
                 .unwrap_or_default();
             sent_ref.lock().unwrap().push(clean.clone());
@@ -797,7 +799,7 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
 #[tokio::test]
 async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_end() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".into(),
         "cred-bot".into(),
         ClientOptions::default(),
@@ -816,6 +818,7 @@ async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_en
     let inner_ref = Arc::clone(&client.inner);
     let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
 
+    client.inner.lock().unwrap().mock_transport = true;
     *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
         let empty_ref = Arc::clone(&empty_ref);
         let sent_ref = Arc::clone(&sent_ref);
@@ -826,7 +829,7 @@ async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_en
                 .rsplit_once(" return_code=")
                 .map(|(head, _)| head.to_string())
                 .unwrap_or_else(|| cmd.clone());
-            let rc = crate::command::parse_command(&cmd)
+            let rc = crate::core::command::parse_command(&cmd)
                 .and_then(|c| c.params.get("return_code").cloned())
                 .unwrap_or_default();
             sent_ref.lock().unwrap().push(clean.clone());

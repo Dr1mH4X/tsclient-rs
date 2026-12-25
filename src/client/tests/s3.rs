@@ -10,13 +10,14 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
 
     // 1. Server without "s3" capability rejects every S3 call before sending any command.
     let no_s3 = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".into(),
         "no-s3".into(),
         ClientOptions::default(),
     );
     let sent_no_s3 = Arc::new(Mutex::new(Vec::<String>::new()));
     let sent_no_s3_ref = Arc::clone(&sent_no_s3);
+    no_s3.inner.lock().unwrap().mock_transport = true;
     *no_s3.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
         sent_no_s3_ref.lock().unwrap().push(cmd);
         Box::pin(async { Ok(()) })
@@ -151,7 +152,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
     });
 
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".into(),
         "s3-bot".into(),
         ClientOptions::default(),
@@ -175,14 +176,15 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
     let sent_ref = Arc::clone(&sent);
     let inner_ref = Arc::clone(&client.inner);
     let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+    client.inner.lock().unwrap().mock_transport = true;
     *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
         let sender = Arc::clone(&sender);
         Box::pin(async move {
             sent_ref.lock().unwrap().push(cmd.clone());
-            let rows = crate::helpers::split_command_rows(&cmd);
-            let parsed_last = crate::command::parse_command(rows.last().unwrap()).unwrap();
+            let rows = crate::core::helpers::split_command_rows(&cmd);
+            let parsed_last = crate::core::command::parse_command(rows.last().unwrap()).unwrap();
             let rc = parsed_last
                 .params
                 .get("return_code")
@@ -192,8 +194,8 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
             if cmd.starts_with("s3ft_getpresignedurl ") {
                 let key = parsed_last.params.get("key").cloned().unwrap_or_default();
                 let url = format!("http://127.0.0.1:{http_port}{key}?sig=secret");
-                let esc_key = crate::command::escape(&key).0;
-                let esc_url = crate::command::escape(&url).0;
+                let esc_key = crate::core::command::escape(&key).0;
+                let esc_url = crate::core::command::escape(&url).0;
                 inner.handle_command_lines(
                     &format!(
                         "error id=0 msg=ok return_code={rc}\n\
@@ -209,7 +211,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
             } else if cmd.starts_with("s3ft_list_files ") {
                 let json = r#"{"contents":[{"key":"docs/a.txt","last_modified":"2026-06-01T00:00:00Z","size":11}]}"#;
                 let b64 = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
-                let esc_b64 = crate::command::escape(&b64).0;
+                let esc_b64 = crate::core::command::escape(&b64).0;
                 inner.handle_command_lines(
                     &format!(
                         "error id=0 msg=ok return_code={rc}\n\
@@ -478,7 +480,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
         .remove_s3_icon(ico_id, &S3FileOptions::default())
         .await
         .unwrap();
-    let esc_s3_icon = crate::command::escape(&expected_s3_icon).0;
+    let esc_s3_icon = crate::core::command::escape(&expected_s3_icon).0;
     assert!(
         sent.lock()
             .unwrap()

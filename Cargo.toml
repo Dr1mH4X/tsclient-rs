@@ -10,7 +10,7 @@ edition = "2024"
 default = []
 open-protocol = ["dep:serde", "dep:serde_json"]
 stream = ["dep:serde", "dep:serde_json"]
-s3 = ["dep:serde", "dep:serde_json"]
+s3 = ["dep:serde", "dep:serde_json", "dep:futures-core", "reqwest/stream"]
 # Media stack used only by the runnable stream examples.
 stream-example = ["stream", "dep:webrtc", "dep:rtc"]
 
@@ -46,6 +46,7 @@ zeroize = { version = "1", features = ["zeroize_derive"] }
 # dns
 hickory-resolver = "0.26.2"
 
+futures-core = { version = "0.3", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 # logging

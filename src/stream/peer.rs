@@ -3,10 +3,14 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::Unsubscribe;
+use crate::core::command::CommandOptions;
+
 use super::emitter::{EventHub, MAX_KEPT, StreamSubscription};
 use super::errors::StreamError;
 use super::types::{
-    IceCandidate, PeerCloseCause, PeerClosed, PeerEvent, StreamWarning, StreamWarningCode,
+    IceCandidate, Peer, PeerCloseCause, PeerClosed, PeerEvent, PeerEventName, StreamWarning,
+    StreamWarningCode,
 };
 use super::wire::{
     ParsedSignal, answer_json, candidate_json, encode_signal, has_audio_section, offer_json,
@@ -21,12 +25,14 @@ pub(crate) trait PeerHost: Send + Sync {
         stream_id: String,
         peer_id: i32,
         json: String,
+        options: Option<CommandOptions>,
     ) -> BoxFuture<'static, Result<(), StreamError>>;
 
     fn send_leave_command(
         &self,
         stream_id: String,
         peer_id: i32,
+        options: Option<CommandOptions>,
     ) -> Option<BoxFuture<'static, Result<(), StreamError>>>;
 
     fn send_kick_command(
@@ -34,6 +40,7 @@ pub(crate) trait PeerHost: Send + Sync {
         _stream_id: String,
         _peer_id: i32,
         _reason: u16,
+        _options: Option<CommandOptions>,
     ) -> Option<BoxFuture<'static, Result<(), StreamError>>> {
         None
     }
@@ -55,14 +62,14 @@ pub(crate) fn no_audio_warning(stream_id: &str, client_id: i32) -> StreamWarning
     }
 }
 
-fn peer_event_bucket(event: &PeerEvent) -> Option<usize> {
-    Some(match event {
-        PeerEvent::Offer(_) => 0,
-        PeerEvent::Answer(_) => 1,
-        PeerEvent::Candidate(_) => 2,
-        PeerEvent::Signal(_) => 3,
-        PeerEvent::Closed(_) => 4,
-    })
+fn peer_event_bucket(event: &PeerEvent) -> usize {
+    match event {
+        PeerEvent::Offer(_) => PeerEventName::Offer.bucket(),
+        PeerEvent::Answer(_) => PeerEventName::Answer.bucket(),
+        PeerEvent::Candidate(_) => PeerEventName::Candidate.bucket(),
+        PeerEvent::Signal(_) => PeerEventName::Signal.bucket(),
+        PeerEvent::Closed(_) => PeerEventName::Closed.bucket(),
+    }
 }
 
 fn peer_bucket_name(bucket: usize) -> &'static str {
@@ -91,7 +98,7 @@ impl PeerInner {
             client_id,
             closed: Mutex::new(false),
             overflow_reported: AtomicBool::new(false),
-            hub: EventHub::new(5, peer_event_bucket),
+            hub: EventHub::new(5, 5, peer_event_bucket),
             host,
         })
     }
@@ -110,6 +117,18 @@ impl PeerInner {
 
     pub(crate) fn subscribe(&self) -> StreamSubscription<PeerEvent> {
         self.hub.subscribe()
+    }
+
+    pub(crate) fn subscribe_event(&self, event: PeerEventName) -> StreamSubscription<PeerEvent> {
+        self.hub.subscribe_bucket(event.bucket())
+    }
+
+    pub(crate) fn on(
+        &self,
+        event: PeerEventName,
+        listener: Arc<dyn Fn(PeerEvent) + Send + Sync>,
+    ) -> Unsubscribe {
+        self.hub.on_bucket(event.bucket(), listener)
     }
 
     pub(crate) fn deliver(&self, json: &str) {
@@ -137,66 +156,84 @@ impl PeerInner {
         }
     }
 
-    pub(crate) fn end(self: &Arc<Self>, closed: PeerClosed) {
+    pub(crate) fn end(self: &Arc<Self>, closed: PeerClosed) -> bool {
         {
             let mut flag = self.closed.lock().unwrap();
             if *flag {
-                return;
+                return false;
             }
             *flag = true;
         }
         self.host.on_closed(self);
         let _ = self.hub.emit(PeerEvent::Closed(closed));
+        true
     }
 
-    async fn send_json(&self, json: String) -> Result<(), StreamError> {
+    async fn send_json(
+        &self,
+        json: String,
+        options: Option<CommandOptions>,
+    ) -> Result<(), StreamError> {
         if self.is_closed() {
             return Err(StreamError::Client(crate::Error::Teamspeak(
                 "the peer is closed".to_string(),
             )));
         }
         self.host
-            .send_signal_command(self.stream_id.clone(), self.client_id, json)
+            .send_signal_command(self.stream_id.clone(), self.client_id, json, options)
             .await
     }
 
-    async fn send_candidate(&self, candidate: &IceCandidate) -> Result<(), StreamError> {
-        self.send_json(candidate_json(candidate)).await
+    async fn send_candidate(
+        &self,
+        candidate: &IceCandidate,
+        options: Option<CommandOptions>,
+    ) -> Result<(), StreamError> {
+        self.send_json(candidate_json(candidate), options).await
     }
 
-    async fn send_signal(&self, cmd: &str, args: serde_json::Value) -> Result<(), StreamError> {
-        self.send_json(encode_signal(cmd, &args)).await
+    async fn send_signal(
+        &self,
+        cmd: &str,
+        args: serde_json::Value,
+        options: Option<CommandOptions>,
+    ) -> Result<(), StreamError> {
+        self.send_json(encode_signal(cmd, &args), options).await
     }
 
-    async fn close(self: &Arc<Self>) -> Result<(), StreamError> {
-        if self.is_closed() {
-            return Ok(());
-        }
-        self.end(PeerClosed {
+    async fn close(self: &Arc<Self>, options: Option<CommandOptions>) -> Result<(), StreamError> {
+        if !self.end(PeerClosed {
             cause: PeerCloseCause::Closed,
             reason: None,
-        });
-        if let Some(fut) = self
-            .host
-            .send_leave_command(self.stream_id.clone(), self.client_id)
+        }) {
+            return Ok(());
+        }
+        if let Some(fut) =
+            self.host
+                .send_leave_command(self.stream_id.clone(), self.client_id, options)
         {
             fut.await?;
         }
         Ok(())
     }
 
-    async fn kick(self: &Arc<Self>, reason: u16) -> Result<(), StreamError> {
-        if self.is_closed() {
-            return Ok(());
-        }
-        let fut = self
-            .host
-            .send_kick_command(self.stream_id.clone(), self.client_id, reason);
-        self.end(PeerClosed {
+    async fn kick(
+        self: &Arc<Self>,
+        reason: u16,
+        options: Option<CommandOptions>,
+    ) -> Result<(), StreamError> {
+        if !self.end(PeerClosed {
             cause: PeerCloseCause::Closed,
             reason: Some(u32::from(reason)),
-        });
-        let Some(fut) = fut else {
+        }) {
+            return Ok(());
+        }
+        let Some(fut) = self.host.send_kick_command(
+            self.stream_id.clone(),
+            self.client_id,
+            reason,
+            options,
+        ) else {
             return Ok(());
         };
         match fut.await {
@@ -245,27 +282,76 @@ impl ViewerPeer {
         self.inner.subscribe()
     }
 
-    /// Send a renegotiation SDP offer (missing `m=audio` raises an `OfferWithoutAudio` warning but is still passed through).
+    /// Subscribe to a single [`PeerEventName`] bucket without draining other buffered peer events.
+    pub fn subscribe_event(&self, event: PeerEventName) -> StreamSubscription<PeerEvent> {
+        self.inner.subscribe_event(event)
+    }
+
+    /// Register a callback for a single [`PeerEventName`] bucket (replaying buffered events for that bucket only).
+    pub fn on(
+        &self,
+        event: PeerEventName,
+        listener: impl Fn(PeerEvent) + Send + Sync + 'static,
+    ) -> Unsubscribe {
+        self.inner.on(event, Arc::new(listener))
+    }
+
+    /// Send a renegotiation SDP offer (missing `m=audio` raises an `OfferWithoutAudio` warning, even if closed).
     pub async fn send_offer(&self, sdp: &str) -> Result<(), StreamError> {
-        if !self.closed() && !has_audio_section(sdp) {
+        self.send_offer_with_options(sdp, None).await
+    }
+
+    /// Send a renegotiation SDP offer with per-call [`CommandOptions`].
+    pub async fn send_offer_with_options(
+        &self,
+        sdp: &str,
+        options: Option<&CommandOptions>,
+    ) -> Result<(), StreamError> {
+        if !has_audio_section(sdp) {
             self.inner
                 .host
                 .on_warning(no_audio_warning(self.stream_id(), self.client_id()));
         }
-        self.inner.send_json(offer_json(sdp)).await
+        self.inner
+            .send_json(offer_json(sdp), options.cloned())
+            .await
     }
 
     pub async fn send_candidate(&self, candidate: &IceCandidate) -> Result<(), StreamError> {
-        self.inner.send_candidate(candidate).await
+        self.send_candidate_with_options(candidate, None).await
+    }
+
+    pub async fn send_candidate_with_options(
+        &self,
+        candidate: &IceCandidate,
+        options: Option<&CommandOptions>,
+    ) -> Result<(), StreamError> {
+        self.inner.send_candidate(candidate, options.cloned()).await
     }
 
     pub async fn send_signal(&self, cmd: &str, args: serde_json::Value) -> Result<(), StreamError> {
-        self.inner.send_signal(cmd, args).await
+        self.send_signal_with_options(cmd, args, None).await
+    }
+
+    pub async fn send_signal_with_options(
+        &self,
+        cmd: &str,
+        args: serde_json::Value,
+        options: Option<&CommandOptions>,
+    ) -> Result<(), StreamError> {
+        self.inner.send_signal(cmd, args, options.cloned()).await
     }
 
     /// Close the local viewer session only; no remove command is sent to the server (same semantics as `teamspeak-js`).
     pub async fn close(&self) -> Result<(), StreamError> {
-        self.inner.close().await
+        self.close_with_options(None).await
+    }
+
+    pub async fn close_with_options(
+        &self,
+        options: Option<&CommandOptions>,
+    ) -> Result<(), StreamError> {
+        self.inner.close(options.cloned()).await
     }
 
     /// Remove a viewer from the stream (send `removeclientfromstream` and finish the local close).
@@ -273,7 +359,57 @@ impl ViewerPeer {
     /// `StreamNotParticipating` (`5636`), `CommandNotFound` (`256`),
     /// and an already ended stream (`5635`) are non-fatal and silently ignored.
     pub async fn kick(&self, reason: u16) -> Result<(), StreamError> {
-        self.inner.kick(reason).await
+        self.kick_with_options(reason, None).await
+    }
+
+    pub async fn kick_with_options(
+        &self,
+        reason: u16,
+        options: Option<&CommandOptions>,
+    ) -> Result<(), StreamError> {
+        self.inner.kick(reason, options.cloned()).await
+    }
+}
+
+impl Peer for ViewerPeer {
+    fn stream_id(&self) -> &str {
+        ViewerPeer::stream_id(self)
+    }
+
+    fn client_id(&self) -> i32 {
+        ViewerPeer::client_id(self)
+    }
+
+    fn closed(&self) -> bool {
+        ViewerPeer::closed(self)
+    }
+
+    fn subscribe(&self) -> StreamSubscription<PeerEvent> {
+        ViewerPeer::subscribe(self)
+    }
+
+    fn send_candidate<'a>(
+        &'a self,
+        candidate: &'a IceCandidate,
+        options: Option<&'a CommandOptions>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>> {
+        Box::pin(self.send_candidate_with_options(candidate, options))
+    }
+
+    fn send_signal<'a>(
+        &'a self,
+        cmd: &'a str,
+        args: serde_json::Value,
+        options: Option<&'a CommandOptions>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>> {
+        Box::pin(self.send_signal_with_options(cmd, args, options))
+    }
+
+    fn close<'a>(
+        &'a self,
+        options: Option<&'a CommandOptions>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>> {
+        Box::pin(self.close_with_options(options))
     }
 }
 
@@ -319,20 +455,122 @@ impl StreamView {
         self.inner.subscribe()
     }
 
+    /// Subscribe to a single [`PeerEventName`] bucket without draining other buffered peer events.
+    pub fn subscribe_event(&self, event: PeerEventName) -> StreamSubscription<PeerEvent> {
+        self.inner.subscribe_event(event)
+    }
+
+    /// Register a callback for a single [`PeerEventName`] bucket (replaying buffered events for that bucket only).
+    pub fn on(
+        &self,
+        event: PeerEventName,
+        listener: impl Fn(PeerEvent) + Send + Sync + 'static,
+    ) -> Unsubscribe {
+        self.inner.on(event, Arc::new(listener))
+    }
+
     pub async fn answer(&self, sdp: &str) -> Result<(), StreamError> {
-        self.inner.send_json(answer_json(sdp)).await
+        self.answer_with_options(sdp, None).await
+    }
+
+    pub async fn answer_with_options(
+        &self,
+        sdp: &str,
+        options: Option<&CommandOptions>,
+    ) -> Result<(), StreamError> {
+        self.inner
+            .send_json(answer_json(sdp), options.cloned())
+            .await
     }
 
     pub async fn send_candidate(&self, candidate: &IceCandidate) -> Result<(), StreamError> {
-        self.inner.send_candidate(candidate).await
+        self.send_candidate_with_options(candidate, None).await
+    }
+
+    pub async fn send_candidate_with_options(
+        &self,
+        candidate: &IceCandidate,
+        options: Option<&CommandOptions>,
+    ) -> Result<(), StreamError> {
+        self.inner.send_candidate(candidate, options.cloned()).await
     }
 
     pub async fn send_signal(&self, cmd: &str, args: serde_json::Value) -> Result<(), StreamError> {
-        self.inner.send_signal(cmd, args).await
+        self.send_signal_with_options(cmd, args, None).await
+    }
+
+    pub async fn send_signal_with_options(
+        &self,
+        cmd: &str,
+        args: serde_json::Value,
+        options: Option<&CommandOptions>,
+    ) -> Result<(), StreamError> {
+        self.inner.send_signal(cmd, args, options.cloned()).await
     }
 
     /// Leave the stream (send `joinstreamrequest is_remove=1` and close the local session).
     pub async fn leave(&self) -> Result<(), StreamError> {
-        self.inner.close().await
+        self.leave_with_options(None).await
+    }
+
+    pub async fn leave_with_options(
+        &self,
+        options: Option<&CommandOptions>,
+    ) -> Result<(), StreamError> {
+        self.inner.close(options.cloned()).await
+    }
+
+    /// Close the viewer session; identical to [`Self::leave`] (matches `teamspeak-js`'s `StreamView.close()`).
+    pub async fn close(&self) -> Result<(), StreamError> {
+        self.leave().await
+    }
+
+    pub async fn close_with_options(
+        &self,
+        options: Option<&CommandOptions>,
+    ) -> Result<(), StreamError> {
+        self.leave_with_options(options).await
+    }
+}
+
+impl Peer for StreamView {
+    fn stream_id(&self) -> &str {
+        StreamView::stream_id(self)
+    }
+
+    fn client_id(&self) -> i32 {
+        StreamView::client_id(self)
+    }
+
+    fn closed(&self) -> bool {
+        StreamView::closed(self)
+    }
+
+    fn subscribe(&self) -> StreamSubscription<PeerEvent> {
+        StreamView::subscribe(self)
+    }
+
+    fn send_candidate<'a>(
+        &'a self,
+        candidate: &'a IceCandidate,
+        options: Option<&'a CommandOptions>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>> {
+        Box::pin(self.send_candidate_with_options(candidate, options))
+    }
+
+    fn send_signal<'a>(
+        &'a self,
+        cmd: &'a str,
+        args: serde_json::Value,
+        options: Option<&'a CommandOptions>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>> {
+        Box::pin(self.send_signal_with_options(cmd, args, options))
+    }
+
+    fn close<'a>(
+        &'a self,
+        options: Option<&'a CommandOptions>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>> {
+        Box::pin(self.close_with_options(options))
     }
 }

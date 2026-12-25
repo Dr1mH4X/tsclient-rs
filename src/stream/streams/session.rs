@@ -1,12 +1,13 @@
 //! Outbound `publish` and `watch` session flows, abort/timeout racing, and cancellation cleanup.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
 
 use crate::client::ClientStatus;
+use crate::core::command::CommandOptions;
 
 use super::super::errors::{StreamEndedError, StreamError, StreamTransportUnsupportedError};
 use super::super::peer::StreamView;
@@ -20,6 +21,55 @@ use super::{
     ANNOUNCE_WINDOW_MS, DEFAULT_PUBLISH_TIMEOUT_MS, DEFAULT_WATCH_TIMEOUT_MS, PublishAttempt,
     StreamsInner, WatchEntry, translate_stream_error,
 };
+
+struct PublishGuard {
+    streams: Arc<StreamsInner>,
+    attempt: Arc<PublishAttempt>,
+    rt: Option<tokio::runtime::Handle>,
+    armed: bool,
+}
+
+impl PublishGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+fn abandon_publish_attempt(
+    streams: &Arc<StreamsInner>,
+    attempt: &Arc<PublishAttempt>,
+    rt: Option<&tokio::runtime::Handle>,
+) {
+    let adopted_id = {
+        let Ok(mut st) = attempt.state.lock() else {
+            return;
+        };
+        st.abandoned = true;
+        st.tx.take();
+        st.adopted_id.take()
+    };
+    if let Some(id) = adopted_id {
+        if let Ok(mut state) = streams.state.lock() {
+            state.orphans.insert(id.clone());
+        }
+        streams.end_stream(&id, 0, StreamEndCause::Stopped);
+        let s = Arc::clone(streams);
+        let fut = async move { s.stop_on_server(&id, 0, None).await };
+        if let Ok(curr_rt) = tokio::runtime::Handle::try_current() {
+            streams.spawn_best_effort_on(&curr_rt, fut);
+        } else if let Some(rt) = rt {
+            streams.spawn_best_effort_on(rt, fut);
+        }
+    }
+}
+
+impl Drop for PublishGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            abandon_publish_attempt(&self.streams, &self.attempt, self.rt.as_ref());
+        }
+    }
+}
 
 impl StreamsInner {
     pub(super) async fn publish(
@@ -39,17 +89,20 @@ impl StreamsInner {
 
         let timeout_ms = options.timeout_ms.unwrap_or(DEFAULT_PUBLISH_TIMEOUT_MS);
         let (tx, rx) = oneshot::channel();
-        let attempt = Arc::new(PublishAttempt {
-            tx: Mutex::new(Some(tx)),
-            abandoned: Mutex::new(false),
-            reset: Mutex::new(false),
-        });
+        let attempt = Arc::new(PublishAttempt::new(tx));
         let attempt_id = {
             let mut state = self.state.lock().unwrap();
             state.next_attempt_id = state.next_attempt_id.wrapping_add(1);
             let id = state.next_attempt_id;
             state.publishing.insert(id, Arc::clone(&attempt));
             id
+        };
+
+        let mut publish_guard = PublishGuard {
+            streams: Arc::clone(self),
+            attempt: Arc::clone(&attempt),
+            rt: tokio::runtime::Handle::try_current().ok(),
+            armed: true,
         };
 
         let streams = Arc::clone(self);
@@ -71,9 +124,13 @@ impl StreamsInner {
         .await;
 
         match wait_outcome {
-            Ok(published) => Ok(published),
+            Ok(published) => {
+                publish_guard.disarm();
+                Ok(published)
+            }
             Err(err) => {
-                *attempt.abandoned.lock().unwrap() = true;
+                publish_guard.disarm();
+                abandon_publish_attempt(self, &attempt, publish_guard.rt.as_ref());
                 Err(err)
             }
         }
@@ -91,7 +148,10 @@ impl StreamsInner {
             attempt.resolve(Err(StreamError::NotConnected));
             return;
         };
-        let rows = match handle.exec_command_for_stream(cmd, timeout_ms, None).await {
+        let rows = match handle
+            .exec_command_for_stream(cmd, timeout_ms, None, None)
+            .await
+        {
             Ok(rows) => rows,
             Err(err) => {
                 self.state.lock().unwrap().publishing.remove(&attempt_id);
@@ -101,7 +161,12 @@ impl StreamsInner {
         };
 
         let mut orphan_to_end: Option<String> = None;
-        let resolved: Option<Result<PublishedStream, StreamError>> = {
+        let mut reset_stop_id: Option<String> = None;
+        let mut emit_event: Option<super::super::types::StreamsEvent> = None;
+        let mut resolve_tx: Option<oneshot::Sender<Result<PublishedStream, StreamError>>> = None;
+        let mut resolve_val: Option<Result<PublishedStream, StreamError>> = None;
+
+        {
             let mut state = self.state.lock().unwrap();
             state.publishing.remove(&attempt_id);
 
@@ -113,44 +178,55 @@ impl StreamsInner {
                 }
             }
 
-            if *attempt.reset.lock().unwrap() {
-                if let Some(info) = found {
-                    if handle.status() == ClientStatus::Connected {
-                        let streams = Arc::clone(&self);
-                        self.spawn_best_effort(
-                            async move { streams.stop_on_server(&info.id, 0).await },
-                        );
-                    }
+            let mut attempt_state = attempt.state.lock().unwrap();
+            if attempt_state.reset {
+                if let Some(info) = found
+                    && handle.status() == ClientStatus::Connected
+                {
+                    reset_stop_id = Some(info.id);
                 }
-                None
             } else if let Some(info) = found {
-                if *attempt.abandoned.lock().unwrap() {
+                if attempt_state.abandoned {
                     state.orphans.insert(info.id.clone());
                     orphan_to_end = Some(info.id);
-                    None
                 } else if state.stopped.contains(&info.id) {
-                    Some(Err(StreamEndedError {
+                    resolve_tx = attempt_state.tx.take();
+                    resolve_val = Some(Err(StreamEndedError {
                         stream_id: info.id,
                         cause: None,
                     }
-                    .into()))
+                    .into()));
                 } else {
-                    Some(Ok(self.adopt(&mut state, info)))
+                    let (published, event) = self.adopt(&mut state, info);
+                    attempt_state.adopted_id = Some(published.id().to_string());
+                    emit_event = event;
+                    resolve_tx = attempt_state.tx.take();
+                    resolve_val = Some(Ok(published));
                 }
             } else {
-                Some(Err(StreamError::Client(crate::Error::Teamspeak(
+                resolve_tx = attempt_state.tx.take();
+                resolve_val = Some(Err(StreamError::Client(crate::Error::Teamspeak(
                     "the server answered setupstream with no stream".to_string(),
-                ))))
+                ))));
             }
-        };
+        }
 
+        if let Some(ev) = emit_event {
+            let _ = self.hub.emit(ev);
+        }
+        if let Some(id) = reset_stop_id {
+            let streams = Arc::clone(&self);
+            self.spawn_best_effort(async move { streams.stop_on_server(&id, 0, None).await });
+        }
         if let Some(id) = orphan_to_end {
             self.end_stream(&id, 0, StreamEndCause::Stopped);
             let streams = Arc::clone(&self);
-            self.spawn_best_effort(async move { streams.stop_on_server(&id, 0).await });
+            self.spawn_best_effort(async move { streams.stop_on_server(&id, 0, None).await });
         }
-        if let Some(res) = resolved {
-            attempt.resolve(res);
+        if let (Some(tx), Some(val)) = (resolve_tx, resolve_val)
+            && let Err(Ok(_)) = tx.send(val)
+        {
+            abandon_publish_attempt(&self, &attempt, None);
         }
     }
 
@@ -216,8 +292,6 @@ impl StreamsInner {
             token
         };
 
-        let timeout_ms = options.timeout_ms.unwrap_or(DEFAULT_WATCH_TIMEOUT_MS);
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         let sent_flag = Arc::new(AtomicBool::new(false));
         let mut guard = WatchGuard {
             streams: Arc::clone(self),
@@ -229,23 +303,34 @@ impl StreamsInner {
             armed: true,
         };
 
-        let send_outcome = run_with_timeout_and_abort(
-            self.send_checked_command(&cmd, Some(&id), timeout_ms, Some(&sent_flag)),
-            deadline,
-            options.abort.as_ref(),
-            "joinstreamrequest",
-        )
-        .await;
+        // Match JS: `joinstreamrequest` uses the default command timeout (10s), and then
+        // `options.timeout_ms` (default 60s) bounds waiting for the publisher's decision.
+        let send_cmd_opts = options.abort.as_ref().map(|sig| CommandOptions {
+            signal: Some(sig.clone()),
+            ..Default::default()
+        });
+        let send_outcome = self
+            .send_checked_command(
+                &cmd,
+                Some(&id),
+                crate::core::api::CMD_TIMEOUT_MS,
+                Some(&sent_flag),
+                send_cmd_opts.as_ref(),
+            )
+            .await;
 
         let final_outcome = match send_outcome {
             Ok(()) => {
+                let wait_timeout_ms = options.timeout_ms.unwrap_or(DEFAULT_WATCH_TIMEOUT_MS);
+                let wait_deadline =
+                    tokio::time::Instant::now() + Duration::from_millis(wait_timeout_ms);
                 run_with_timeout_and_abort(
                     async {
                         (&mut rx)
                             .await
                             .unwrap_or_else(|_| Err(StreamError::NotConnected))
                     },
-                    deadline,
+                    wait_deadline,
                     options.abort.as_ref(),
                     "joinstreamrequest",
                 )
@@ -308,7 +393,7 @@ impl StreamsInner {
                         let streams = Arc::clone(self);
                         let leave_id = id.clone();
                         self.spawn_best_effort(async move {
-                            streams.leave_on_server(&leave_id, streamer).await
+                            streams.leave_on_server(&leave_id, streamer, None).await
                         });
                     }
                 }
@@ -368,7 +453,7 @@ impl Drop for WatchGuard {
             let streams = Arc::clone(&self.streams);
             let leave_id = self.id.clone();
             let streamer = self.streamer;
-            let fut = async move { streams.leave_on_server(&leave_id, streamer).await };
+            let fut = async move { streams.leave_on_server(&leave_id, streamer, None).await };
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 self.streams.spawn_best_effort_on(&rt, fut);
             } else if let Some(rt) = self.rt.as_ref() {
@@ -387,18 +472,23 @@ async fn run_with_timeout_and_abort<F, T>(
 where
     F: std::future::Future<Output = Result<T, StreamError>>,
 {
+    if abort.is_some_and(crate::AbortSignal::is_aborted) {
+        return Err(StreamError::Aborted);
+    }
     match abort {
         Some(signal) => {
             tokio::select! {
+                biased;
+                _ = signal.wait_for_abort() => Err(StreamError::Aborted),
                 res = fut => res,
                 _ = tokio::time::sleep_until(deadline) => Err(StreamError::Client(crate::Error::CommandTimeout {
                     command: command.to_string(),
                 })),
-                _ = signal.wait_for_abort() => Err(StreamError::Aborted),
             }
         }
         None => {
             tokio::select! {
+                biased;
                 res = fut => res,
                 _ = tokio::time::sleep_until(deadline) => Err(StreamError::Client(crate::Error::CommandTimeout {
                     command: command.to_string(),

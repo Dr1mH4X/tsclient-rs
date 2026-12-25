@@ -1,6 +1,56 @@
-use crate::AbortSignal;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 
+use crate::core::command::{CommandExecutor, CommandOptions};
+use crate::{AbortSignal, Client, ClientID, ClientStatus, ServerCapabilities};
+
+use super::emitter::StreamSubscription;
 use super::errors::StreamError;
+
+/// Client surface required by `Streams` (mirrors `teamspeak-js`'s `StreamsClient`).
+pub trait StreamsClient: CommandExecutor {
+    fn status(&self) -> ClientStatus;
+    fn client_id(&self) -> ClientID;
+    fn server_capabilities(&self) -> ServerCapabilities;
+}
+
+impl StreamsClient for Client {
+    fn status(&self) -> ClientStatus {
+        Client::status(self)
+    }
+
+    fn client_id(&self) -> ClientID {
+        u16::try_from(Client::client_id(self)).unwrap_or(0)
+    }
+
+    fn server_capabilities(&self) -> ServerCapabilities {
+        Client::server_capabilities(self)
+    }
+}
+
+/// Shared signaling peer interface implemented by [`crate::stream::ViewerPeer`] and [`crate::stream::StreamView`].
+pub trait Peer {
+    fn stream_id(&self) -> &str;
+    fn client_id(&self) -> i32;
+    fn closed(&self) -> bool;
+    fn subscribe(&self) -> StreamSubscription<PeerEvent>;
+    fn send_candidate<'a>(
+        &'a self,
+        candidate: &'a IceCandidate,
+        options: Option<&'a CommandOptions>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>>;
+    fn send_signal<'a>(
+        &'a self,
+        cmd: &'a str,
+        args: serde_json::Value,
+        options: Option<&'a CommandOptions>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>>;
+    fn close<'a>(
+        &'a self,
+        options: Option<&'a CommandOptions>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>>;
+}
 
 /// Stream capture source (`type` in `setupstream`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -81,10 +131,9 @@ pub enum StreamTransport {
 }
 
 impl StreamTransport {
-    /// Decode the transport mode from its wire integer; `0` means the server did not specify one.
+    /// Decode the transport mode from its wire integer (`1` is P2P; every other wire number, including `0`, is preserved as `Unknown`).
     pub const fn from_wire(value: u32) -> Option<Self> {
         match value {
-            0 => None,
             1 => Some(Self::P2p),
             other => Some(Self::Unknown(other)),
         }
@@ -253,11 +302,195 @@ pub enum JoinRequestState {
     Failed,
 }
 
+impl JoinRequestState {
+    /// Canonical lowercase state name matching `teamspeak-js` (`"pending"`, `"accepted"`, etc.).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Denied => "denied",
+            Self::Withdrawn => "withdrawn",
+            Self::Ended => "ended",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for JoinRequestState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Why a `JoinRequest` closed early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JoinRequestCloseCause {
     Withdrawn,
     Ended,
+}
+
+/// Payload of a `JoinRequest` close event (mirrors `teamspeak-js`'s `JoinRequestClosed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinRequestClosed {
+    pub cause: JoinRequestCloseCause,
+}
+
+/// Options for [`crate::stream::JoinRequest::accept_with_options`] (mirrors `teamspeak-js`'s `JoinAcceptOptions`).
+#[derive(Debug, Clone, Default)]
+pub struct JoinAcceptOptions {
+    pub message: String,
+    pub command: CommandOptions,
+}
+
+/// Options for [`crate::stream::JoinRequest::deny_with_options`] (mirrors `teamspeak-js`'s `JoinDenyOptions`).
+#[derive(Debug, Clone, Default)]
+pub struct JoinDenyOptions {
+    pub reason: String,
+    pub command: CommandOptions,
+}
+
+/// Options for [`crate::stream::PublishedStream::stop_with_options`] (mirrors `teamspeak-js`'s `StreamStopOptions`).
+#[derive(Debug, Clone, Default)]
+pub struct StreamStopOptions {
+    pub reason: u32,
+    pub command: CommandOptions,
+}
+
+/// Event names for `Streams` (mirrors `teamspeak-js`'s `StreamsEventName`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamsEventName {
+    Started,
+    Updated,
+    Stopped,
+    ViewerJoined,
+    ViewerLeft,
+    Error,
+    Warning,
+}
+
+impl StreamsEventName {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Updated => "updated",
+            Self::Stopped => "stopped",
+            Self::ViewerJoined => "viewerJoined",
+            Self::ViewerLeft => "viewerLeft",
+            Self::Error => "error",
+            Self::Warning => "warning",
+        }
+    }
+
+    pub(crate) const fn bucket(self) -> usize {
+        match self {
+            Self::Error => 0,
+            Self::Warning => 1,
+            Self::Started => 2,
+            Self::Updated => 3,
+            Self::Stopped => 4,
+            Self::ViewerJoined => 5,
+            Self::ViewerLeft => 6,
+        }
+    }
+}
+
+impl fmt::Display for StreamsEventName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Event names for `PublishedStream` (mirrors `teamspeak-js`'s `PublishedStreamEventName`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PublishedStreamEventName {
+    Request,
+    Ended,
+}
+
+impl PublishedStreamEventName {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Ended => "ended",
+        }
+    }
+
+    pub(crate) const fn bucket(self) -> usize {
+        match self {
+            Self::Request => 0,
+            Self::Ended => 1,
+        }
+    }
+}
+
+impl fmt::Display for PublishedStreamEventName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Event names for `ViewerPeer` and `StreamView` (mirrors `teamspeak-js`'s `PeerEventName`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PeerEventName {
+    Offer,
+    Answer,
+    Candidate,
+    Signal,
+    Closed,
+}
+
+impl PeerEventName {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Offer => "offer",
+            Self::Answer => "answer",
+            Self::Candidate => "candidate",
+            Self::Signal => "signal",
+            Self::Closed => "closed",
+        }
+    }
+
+    pub(crate) const fn bucket(self) -> usize {
+        match self {
+            Self::Offer => 0,
+            Self::Answer => 1,
+            Self::Candidate => 2,
+            Self::Signal => 3,
+            Self::Closed => 4,
+        }
+    }
+}
+
+impl fmt::Display for PeerEventName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Event names for `JoinRequest` (mirrors `teamspeak-js`'s `JoinRequestEventName`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JoinRequestEventName {
+    Closed,
+}
+
+impl JoinRequestEventName {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+        }
+    }
+
+    pub(crate) const fn bucket(self) -> usize {
+        match self {
+            Self::Closed => 0,
+        }
+    }
+}
+
+impl fmt::Display for JoinRequestEventName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Static check warning code.

@@ -2,6 +2,8 @@
 
 use std::sync::{Arc, Weak};
 
+use crate::core::command::CommandOptions;
+
 use super::super::errors::StreamError;
 use super::super::peer::{BoxFuture, PeerHost, PeerInner};
 use super::super::published::{LookupOutcome, PublishHost};
@@ -41,7 +43,7 @@ impl PublishHost for StreamsPublishHost {
         LookupOutcome::Async(Box::pin(async move {
             let cmd = format!("clientgetuidfromclid clid={client_id}");
             match handle
-                .exec_command_for_stream(&cmd, crate::api::CMD_TIMEOUT_MS, None)
+                .exec_command_for_stream(&cmd, crate::core::api::CMD_TIMEOUT_MS, None, None)
                 .await
             {
                 Ok(rows) => {
@@ -108,6 +110,7 @@ impl PublishHost for StreamsPublishHost {
         &self,
         cmd: String,
         stream_id: Option<String>,
+        options: Option<CommandOptions>,
     ) -> BoxFuture<'static, Result<(), StreamError>> {
         let streams = self.streams.upgrade();
         Box::pin(async move {
@@ -115,7 +118,13 @@ impl PublishHost for StreamsPublishHost {
                 return Err(StreamError::Disposed);
             };
             streams
-                .send_checked_command(&cmd, stream_id.as_deref(), DEFAULT_PUBLISH_TIMEOUT_MS, None)
+                .send_checked_command(
+                    &cmd,
+                    stream_id.as_deref(),
+                    DEFAULT_PUBLISH_TIMEOUT_MS,
+                    None,
+                    options.as_ref(),
+                )
                 .await
         })
     }
@@ -124,13 +133,16 @@ impl PublishHost for StreamsPublishHost {
         &self,
         stream_id: String,
         reason: u32,
+        options: Option<CommandOptions>,
     ) -> BoxFuture<'static, Result<(), StreamError>> {
         let streams = self.streams.upgrade();
         Box::pin(async move {
             let Some(streams) = streams else {
                 return Err(StreamError::Disposed);
             };
-            streams.stop_on_server(&stream_id, reason).await
+            streams
+                .stop_on_server(&stream_id, reason, options.as_ref())
+                .await
         })
     }
 
@@ -158,6 +170,7 @@ impl PeerHost for StreamViewHost {
         stream_id: String,
         peer_id: i32,
         json: String,
+        options: Option<CommandOptions>,
     ) -> BoxFuture<'static, Result<(), StreamError>> {
         let streams = self.streams.upgrade();
         Box::pin(async move {
@@ -166,7 +179,13 @@ impl PeerHost for StreamViewHost {
             };
             let cmd = build_signal_command(&stream_id, peer_id, &json)?;
             streams
-                .send_checked_command(&cmd, Some(&stream_id), crate::api::CMD_TIMEOUT_MS, None)
+                .send_checked_command(
+                    &cmd,
+                    Some(&stream_id),
+                    crate::core::api::CMD_TIMEOUT_MS,
+                    None,
+                    options.as_ref(),
+                )
                 .await
         })
     }
@@ -175,13 +194,16 @@ impl PeerHost for StreamViewHost {
         &self,
         stream_id: String,
         peer_id: i32,
+        options: Option<CommandOptions>,
     ) -> Option<BoxFuture<'static, Result<(), StreamError>>> {
         let streams = self.streams.upgrade();
         Some(Box::pin(async move {
             let Some(streams) = streams else {
                 return Err(StreamError::Disposed);
             };
-            streams.leave_on_server(&stream_id, peer_id).await
+            streams
+                .leave_on_server(&stream_id, peer_id, options.as_ref())
+                .await
         }))
     }
 

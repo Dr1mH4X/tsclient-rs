@@ -217,8 +217,15 @@ def check_doc_references(error_codes: set[str], client_methods: set[str]) -> Non
 
 
 def load_error_codes() -> set[str]:
-    text = (ROOT / "src" / "errors.rs").read_text(encoding="utf-8")
-    return set(re.findall(r"(?m)^\s*([A-Z][A-Za-z0-9]+)\s*=\s*(?:0x[0-9a-fA-F]+|\d+)", text))
+    codes: set[str] = set()
+    for rel in ("src/core/errorcode.rs", "src/core/errors.rs"):
+        path = ROOT / rel
+        if path.exists():
+            text = path.read_text(encoding="utf-8")
+            codes.update(
+                re.findall(r"(?m)^\s*([A-Z][A-Za-z0-9]+)\s*=\s*(?:0x[0-9a-fA-F]+|\d+)", text)
+            )
+    return codes
 
 
 def load_client_methods() -> set[str]:

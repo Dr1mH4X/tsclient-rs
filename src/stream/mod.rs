@@ -19,13 +19,17 @@ pub use peer::{StreamView, ViewerPeer};
 pub use published::{JoinRequest, PublishedStream, PublishedStreamEvent};
 pub use streams::Streams;
 pub use types::{
-    IceCandidate, JoinRequestCloseCause, JoinRequestEvent, JoinRequestState, PeerCloseCause,
-    PeerClosed, PeerEvent, PublishOptions, RawSignal, StreamAccessibility, StreamEndCause,
-    StreamEnded, StreamInfo, StreamSource, StreamStoppedEvent, StreamTransport, StreamViewerEvent,
-    StreamWarning, StreamWarningCode, StreamsEvent, StreamsOptions, ViewerIdentity, WatchOptions,
+    IceCandidate, JoinAcceptOptions, JoinDenyOptions, JoinRequestCloseCause, JoinRequestClosed,
+    JoinRequestEvent, JoinRequestEventName, JoinRequestState, Peer, PeerCloseCause, PeerClosed,
+    PeerEvent, PeerEventName, PublishOptions, PublishedStreamEventName, RawSignal,
+    StreamAccessibility, StreamEndCause, StreamEnded, StreamInfo, StreamSource, StreamStopOptions,
+    StreamStoppedEvent, StreamTransport, StreamViewerEvent, StreamWarning, StreamWarningCode,
+    StreamsClient, StreamsEvent, StreamsEventName, StreamsOptions, ViewerIdentity, WatchOptions,
     WatchTarget,
 };
-pub use wire::{ParsedSignal, has_audio_section, parse_signal};
+pub use wire::{
+    ParsedSignal, StreamCommandName, StreamNotificationName, has_audio_section, parse_signal,
+};
 
 #[cfg(test)]
 mod tests;

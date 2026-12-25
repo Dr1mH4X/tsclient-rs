@@ -2,14 +2,14 @@
 
 use std::time::Duration;
 
-use crate::transfer::FtNotification;
+use crate::file::classic::transfer::FtNotification;
 
 use super::super::*;
 
 #[tokio::test]
 async fn timed_out_transfer_wait_unregisters_its_sender() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -33,6 +33,7 @@ async fn timed_out_transfer_wait_unregisters_its_sender() {
             client_file_transfer_id: cftid,
             status: 1,
             message: String::new(),
+            extra_message: None,
         }),
     );
     assert_eq!(
@@ -45,6 +46,7 @@ async fn timed_out_transfer_wait_unregisters_its_sender() {
             client_file_transfer_id: next_id,
             status: 2,
             message: String::new(),
+            extra_message: None,
         }),
     );
     let notification = client
@@ -58,12 +60,13 @@ async fn timed_out_transfer_wait_unregisters_its_sender() {
 async fn transfer_status_preserves_the_server_error_code() {
     for status in [781, 2568] {
         let client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             "127.0.0.1:9987".into(),
             "test".into(),
             ClientOptions::default(),
         );
         let inner = Arc::clone(&client.inner);
+        inner.lock().unwrap().mock_transport = true;
         *client.final_cmd_handler.lock().unwrap() = Arc::new(move |_| {
             let inner = Arc::clone(&inner);
             Box::pin(async move {
@@ -73,6 +76,7 @@ async fn transfer_status_preserves_the_server_error_code() {
                     1,
                     FtNotification::Status(FileTransferStatusInfo {
                         message: "fixture refusal".into(),
+                        extra_message: None,
                         status,
                         client_file_transfer_id: 1,
                     }),
@@ -91,7 +95,7 @@ async fn transfer_status_preserves_the_server_error_code() {
 #[tokio::test]
 async fn batch3_file_browser_and_control_commands_end_to_end() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".into(),
         "files-bot".into(),
         ClientOptions::default(),
@@ -107,13 +111,14 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
     let sent_ref = Arc::clone(&sent);
     let inner_ref = Arc::clone(&client.inner);
     let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+    client.inner.lock().unwrap().mock_transport = true;
     *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
         let sender = Arc::clone(&sender);
         Box::pin(async move {
             sent_ref.lock().unwrap().push(cmd.clone());
-            let parsed = crate::command::parse_command(&cmd).unwrap();
+            let parsed = crate::core::command::parse_command(&cmd).unwrap();
             let rc = parsed
                 .params
                 .get("return_code")
@@ -382,7 +387,7 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
     use tokio::net::TcpListener;
 
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".into(),
         "ft-bot".into(),
         ClientOptions::default(),
@@ -391,7 +396,7 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
     assert_eq!(client.remote_host(), None);
     // Disconnected client must not fall back to raw address() for file transfers.
     assert!(matches!(
-        crate::transfer::resolve_transfer_host(&client, None, Some("0.0.0.0")),
+        crate::file::classic::transfer::resolve_transfer_host(&client, None, Some("0.0.0.0")),
         Err(Error::FileTransfer(_))
     ));
     {
@@ -427,13 +432,14 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
     let sent_ref = Arc::clone(&sent);
     let inner_ref = Arc::clone(&client.inner);
     let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+    client.inner.lock().unwrap().mock_transport = true;
     *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
         let sender = Arc::clone(&sender);
         Box::pin(async move {
             sent_ref.lock().unwrap().push(cmd.clone());
-            let parsed = crate::command::parse_command(&cmd).unwrap();
+            let parsed = crate::core::command::parse_command(&cmd).unwrap();
             let rc = parsed
                 .params
                 .get("return_code")
@@ -564,7 +570,7 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
     use tokio::net::TcpListener;
 
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".into(),
         "media-bot".into(),
         ClientOptions::default(),
@@ -613,6 +619,7 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
     let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
     let icon_name_for_mock = expected_icon_name.clone();
     let avatar_name_for_mock = expected_avatar_stored.clone();
+    client.inner.lock().unwrap().mock_transport = true;
     *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
@@ -621,7 +628,7 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
         let avatar_name_for_mock = avatar_name_for_mock.clone();
         Box::pin(async move {
             sent_ref.lock().unwrap().push(cmd.clone());
-            let parsed = crate::command::parse_command(&cmd).unwrap();
+            let parsed = crate::core::command::parse_command(&cmd).unwrap();
             let rc = parsed
                 .params
                 .get("return_code")
@@ -649,7 +656,7 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
                     assert_eq!(name, avatar_name_for_mock);
                     avatar_bytes.len()
                 };
-                let esc_name = crate::command::escape(&name).0;
+                let esc_name = crate::core::command::escape(&name).0;
                 inner.handle_command_lines(
                     &format!(
                         "notifyfileinfo cid=0 name={esc_name} size={size} datetime=1700000000\n\

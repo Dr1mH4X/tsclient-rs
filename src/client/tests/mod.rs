@@ -54,6 +54,7 @@ impl Client {
 
     #[cfg(feature = "open-protocol")]
     pub(crate) fn install_open_protocol_test_transport(&self, seen_cmds: Arc<Mutex<Vec<String>>>) {
+        self.inner.lock().unwrap().mock_transport = true;
         let inner = Arc::downgrade(&self.inner);
         *self.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
             seen_cmds.lock().unwrap().push(line.clone());
@@ -78,6 +79,7 @@ impl Client {
             + Sync
             + 'static,
     {
+        self.inner.lock().unwrap().mock_transport = true;
         *self.final_cmd_handler.lock().unwrap() = Arc::new(handler);
     }
 

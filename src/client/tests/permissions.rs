@@ -5,7 +5,7 @@ use super::super::*;
 #[tokio::test]
 async fn batch4_permissions_end_to_end() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".into(),
         "perm-bot".into(),
         ClientOptions::default(),
@@ -26,6 +26,7 @@ async fn batch4_permissions_end_to_end() {
     let inner_ref = Arc::clone(&client.inner);
     let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
 
+    client.inner.lock().unwrap().mock_transport = true;
     *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let empty_ref = Arc::clone(&empty_ref);
@@ -37,7 +38,7 @@ async fn batch4_permissions_end_to_end() {
                 .rsplit_once(" return_code=")
                 .map(|(head, _)| head.to_string())
                 .unwrap_or_else(|| cmd.clone());
-            let rc = crate::command::parse_command(&cmd)
+            let rc = crate::core::command::parse_command(&cmd)
                 .and_then(|c| c.params.get("return_code").cloned())
                 .unwrap_or_default();
             sent_ref.lock().unwrap().push(clean.clone());

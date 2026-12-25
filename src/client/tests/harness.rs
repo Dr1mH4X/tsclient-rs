@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use crate::transport::PacketType;
+use crate::client::transport::PacketType;
 
 use super::super::*;
 
@@ -51,7 +51,7 @@ pub(super) fn make_voice_packet(
     data.push(codec);
     data.extend_from_slice(audio);
     Packet {
-        type_flagged: (p_type as u8) | crate::transport::PacketFlags::Unencrypted,
+        type_flagged: (p_type as u8) | crate::client::transport::PacketFlags::Unencrypted,
         id: 0,
         client_id: 0,
         generation_id: 0,
@@ -64,7 +64,7 @@ pub(super) fn build_s2c_init1_step3_datagram(level: u32) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(11 + 233);
     pkt.extend_from_slice(b"TS3INIT1");
     pkt.extend_from_slice(&101u16.to_be_bytes());
-    pkt.push((PacketType::Init1 as u8) | crate::transport::PacketFlags::Unencrypted);
+    pkt.push((PacketType::Init1 as u8) | crate::client::transport::PacketFlags::Unencrypted);
     let mut payload = vec![0u8; 233];
     payload[0] = 0x03;
     payload[64] = 2; // x = 2
@@ -88,7 +88,7 @@ pub(super) fn build_s2c_encrypted_datagram(
     let (key, nonce) = server_crypt
         .get_key_nonce(true, packet_id, generation_id, packet_type as u8, dummy)
         .expect("server key/nonce");
-    let eax = crate::crypto::eax::EAX::new(&key).expect("eax");
+    let eax = crate::client::crypto::eax::EAX::new(&key).expect("eax");
     let (ciphertext, tag) = eax.encrypt(&nonce, &header, plaintext);
     let mut out = Vec::with_capacity(8 + 3 + ciphertext.len());
     out.extend_from_slice(&tag[..8]);
@@ -126,7 +126,7 @@ pub(super) fn decrypt_c2s_command_datagram(
     let (key, nonce) = server_crypt
         .get_key_nonce(false, packet_id, 0, ptype, false)
         .expect("c2s key/nonce");
-    let eax = crate::crypto::eax::EAX::new(&key).expect("eax");
+    let eax = crate::client::crypto::eax::EAX::new(&key).expect("eax");
     let plaintext = eax
         .decrypt(&nonce, header, ciphertext, tag)
         .expect("decrypt c2s packet");
@@ -145,7 +145,7 @@ pub(super) async fn complete_loopback_handshake(
     peer: std::net::SocketAddr,
     extra_lines: &str,
 ) -> Crypt {
-    let mut shared = Crypt::new(crate::crypto::generate_identity(0));
+    let mut shared = Crypt::new(crate::client::crypto::generate_identity(0));
     shared
         .set_shared_secret(&[7u8; 10], &[8u8; 54], &[9u8; 64])
         .unwrap();

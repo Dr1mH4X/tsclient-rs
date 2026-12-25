@@ -1,44 +1,67 @@
-//! Client lifecycle & connection management — mirrors `teamspeak-js/src/client.ts`
+//! Client lifecycle & connection management — mirrors `teamspeak-js/src/client/`
 
+pub mod capabilities;
+pub(crate) mod command_tracker;
 mod commands;
+pub(crate) mod connection_info;
+pub mod crypto;
+pub mod diagnostics;
+pub mod discovery;
 mod events;
 mod handle;
+pub(crate) mod handshake;
+pub(crate) mod hooks;
 mod inbound;
 mod reconnect;
 #[cfg(test)]
 mod tests;
+pub(crate) mod throttle;
+pub mod trace;
+pub mod transport;
+pub mod view;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 
 use crate::Error;
-use crate::commands::CommandTracker;
-use crate::crypto::{Crypt, Identity};
-use crate::discovery::Resolver;
-use crate::server_info::{ServerCapabilities, unknown_server_capabilities};
-use crate::throttle::CommandThrottle;
-use crate::transfer::FileTransferTracker;
-use crate::transport::{
-    Packet, PacketHandler, PacketLoss, PacketSender, RoundTrip, TrafficSnapshot,
+use crate::client::capabilities::{ServerCapabilities, unknown_server_capabilities};
+use crate::client::command_tracker::CommandTracker;
+use crate::client::crypto::{Crypt, Identity};
+use crate::client::discovery::{RESOLVE_BUDGET_MS, Resolver};
+use crate::client::hooks::call_hook;
+use crate::client::throttle::CommandThrottle;
+use crate::client::trace::{
+    AttemptFailedInfo, AttemptTrace, ClientTrace, ConnectDoneInfo, ConnectPhase,
+    DisconnectDoneInfo, DisconnectStartInfo, HandshakeDoneInfo, SessionEndInfo, SessionStartInfo,
+    TracedSession, WelcomeDoneInfo, describe_waiting, redact_init_server_params,
 };
-pub use crate::types::AbortSignal;
-pub use crate::types::ClientStatus;
-use crate::types::*;
-use crate::view::ViewStore;
+use crate::client::transport::{
+    Packet, PacketHandler, PacketLoss, PacketSender, PacketType, RoundTrip, TrafficSnapshot,
+};
+use crate::client::view::{ServerView, ViewStore};
+pub use crate::core::types::AbortSignal;
+pub use crate::core::types::ClientStatus;
+use crate::core::types::*;
+use crate::file::classic::transfer::FileTransferTracker;
 
-use crate::handshake::ClientInitOptions;
+use crate::client::handshake::ClientInitOptions;
 
-use self::events::{EventHandlers, LifecycleDispatcher, OrderedEventDispatcher};
+pub use self::events::{EventIterator, Unsubscribe};
+use self::events::{EventHandlers, OrderedEventDispatcher, VoiceDropTracker};
 use self::handle::ClientHandle as InnerClientHandle;
 #[cfg(feature = "stream")]
 pub(crate) use self::handle::ClientHandle;
 #[cfg(any(feature = "open-protocol", feature = "stream"))]
 pub(crate) use self::handle::ClientWeak;
 use self::reconnect::{ConnectContext, WeakConnectContext};
+
+/// How long `disconnect()` waits for the server to acknowledge `clientdisconnect`.
+const DISCONNECT_TIMEOUT_MS: u64 = 1_000;
 
 // ---- ClientInner (all private mutable state) ------------------------------------
 
@@ -55,21 +78,32 @@ pub(crate) struct ClientInner {
     /// Resolved server host of the active connection (populated on connect).
     pub(crate) connected_host: Option<String>,
     pub(crate) client_init_options: ClientInitOptions,
+    pub(crate) client_version_validation: Result<(), Error>,
+    pub(crate) socket_factory: Option<crate::client::transport::SocketFactory>,
     pub(crate) status: ClientStatus,
     pub(crate) connection_epoch: u64,
     pub(crate) session_count: u64,
     pub(crate) capabilities: ServerCapabilities,
     pub(crate) reconnect_options: Option<ReconnectOptions>,
+    pub(crate) trace: Option<ClientTrace>,
+    pub(crate) attempt_trace: Option<AttemptTrace>,
+    pub(crate) traced_session: Option<TracedSession>,
     /// Set by explicit `disconnect()` or `Drop` to prevent any reconnect loop from continuing.
     pub(crate) stopped: bool,
+    /// Monotonic counter incremented on every `disconnect()` call so a waiting `connect()` notices.
+    pub(crate) disconnect_seq: u64,
+    /// Active goodbye / teardown watch receiver shared by concurrent `disconnect()` and waiting `connect()`.
+    pub(crate) leaving: Option<watch::Receiver<bool>>,
+    /// Fired when our own `notifyclientleftview` arrives during `disconnect()`.
+    pub(crate) goodbye_answered: Option<oneshot::Sender<()>>,
     /// True while a background reconnect loop is active.
     pub(crate) reconnecting: bool,
     /// True while the connection attempt in progress was initiated by the reconnect loop.
     pub(crate) current_attempt_is_reconnect: bool,
     /// 1-based attempt number currently executed by the reconnect loop (`0` outside a loop).
     pub(crate) loop_attempt: u32,
-    /// Cached `(attempt, retry)` decision so `should_retry` is called once per failure.
-    pub(crate) cached_retry_answer: Option<(u32, bool)>,
+    /// Cached `(attempt, error_key, retry, panicked)` decision so `should_retry` is called once per failure.
+    pub(crate) cached_retry_answer: Option<(u32, String, bool, bool)>,
     /// Drop cause captured if a reconnect attempt connected and dropped before the loop resumed.
     pub(crate) last_drop: Option<Error>,
     pub(crate) reconnect_cancel_tx: Option<watch::Sender<bool>>,
@@ -81,27 +115,29 @@ pub(crate) struct ClientInner {
     pub(crate) view: Arc<RwLock<ViewStore>>,
     server_properties: Option<HashMap<String, String>>,
     pub(crate) connected_wakers: Vec<(u64, oneshot::Sender<Result<(), Error>>)>,
+    pending_connected_wakers: Vec<oneshot::Sender<Result<(), Error>>>,
+    pending_trace_hooks: Vec<Box<dyn FnOnce() + Send>>,
+    attempt_abort: Option<AbortSignal>,
+    pub(crate) session_down: AbortSignal,
+    pub(crate) last_disconnect_error: Option<Error>,
+    pub(crate) final_line_sender: Option<LineSender>,
     next_waker_id: u64,
     event_handlers: EventHandlers,
     ordered_events: OrderedEventDispatcher,
-    lifecycle: Option<LifecycleDispatcher>,
+    voice_drop_tracker: VoiceDropTracker,
     pending_disconnect_done: Option<watch::Receiver<bool>>,
     defer_events: bool,
-    deferred_events: Vec<Event>,
+    deferred_events: Vec<(Event, Option<watch::Sender<bool>>)>,
     pub(crate) cmd_middlewares: Vec<Box<dyn CommandMiddleware>>,
     pub(crate) event_middlewares: Vec<Box<dyn EventMiddleware>>,
     pub(crate) packet_rx: mpsc::UnboundedReceiver<Packet>,
     pub(crate) close_rx: mpsc::UnboundedReceiver<Option<Error>>,
     pub(crate) close_tx: mpsc::UnboundedSender<Option<Error>>,
-    /// Set when error 3329 is received — signals the bg task to perform
-    /// a deferred disconnect, matching JS `setImmediate(() => this.disconnect())`.
-    pub(crate) pending_disconnect: bool,
-    /// The server error behind a deferred disconnect (3329), delivered as the
-    /// `Disconnected` cause (JS beta.32).
-    pending_disconnect_error: Option<Error>,
     self_weak: Weak<Mutex<ClientInner>>,
     throttle: Arc<tokio::sync::Mutex<CommandThrottle>>,
     final_cmd_handler: Arc<Mutex<CommandHandler>>,
+    #[cfg(test)]
+    pub(crate) mock_transport: bool,
 }
 
 impl ClientInner {
@@ -112,7 +148,10 @@ impl ClientInner {
         identity: Identity,
         addr: String,
         client_init_options: ClientInitOptions,
+        client_version_validation: Result<(), Error>,
+        socket_factory: Option<crate::client::transport::SocketFactory>,
         reconnect_options: Option<ReconnectOptions>,
+        trace: Option<ClientTrace>,
         cmd_middlewares: Vec<Box<dyn CommandMiddleware>>,
         event_middlewares: Vec<Box<dyn EventMiddleware>>,
         close_tx: mpsc::UnboundedSender<Option<Error>>,
@@ -133,12 +172,20 @@ impl ClientInner {
             addr,
             connected_host: None,
             client_init_options,
+            client_version_validation,
+            socket_factory,
             status: ClientStatus::Disconnected,
             connection_epoch: 0,
             session_count: 0,
             capabilities: unknown_server_capabilities(),
             reconnect_options,
+            trace,
+            attempt_trace: None,
+            traced_session: None,
             stopped: false,
+            disconnect_seq: 0,
+            leaving: None,
+            goodbye_answered: None,
             reconnecting: false,
             current_attempt_is_reconnect: false,
             loop_attempt: 0,
@@ -153,10 +200,16 @@ impl ClientInner {
             view,
             server_properties: None,
             connected_wakers: Vec::new(),
+            pending_connected_wakers: Vec::new(),
+            pending_trace_hooks: Vec::new(),
+            attempt_abort: None,
+            session_down: AbortSignal::new(),
+            last_disconnect_error: None,
+            final_line_sender: None,
             next_waker_id: 0,
             event_handlers: EventHandlers::new(),
             ordered_events: OrderedEventDispatcher::new(),
-            lifecycle: None,
+            voice_drop_tracker: VoiceDropTracker::new(),
             pending_disconnect_done: None,
             defer_events: false,
             deferred_events: Vec::new(),
@@ -165,15 +218,109 @@ impl ClientInner {
             packet_rx,
             close_rx,
             close_tx,
-            pending_disconnect: false,
-            pending_disconnect_error: None,
             self_weak,
             throttle,
             final_cmd_handler,
+            #[cfg(test)]
+            mock_transport: false,
+        }
+    }
+
+    pub(crate) fn can_send(&self, handler: &Arc<Mutex<PacketHandler>>, internal: bool) -> bool {
+        #[cfg(test)]
+        if self.mock_transport {
+            return true;
+        }
+        let is_open = handler.lock().unwrap().is_open();
+        is_open && (internal || self.status == ClientStatus::Connected)
+    }
+
+    pub(crate) fn queue_trace_hook(&mut self, hook: impl FnOnce() + Send + 'static) {
+        self.pending_trace_hooks.push(Box::new(hook));
+    }
+
+    /// Run all queued trace hooks outside `ClientInner`'s mutex, then wake any resolved
+    /// `connected_wakers` so `session_start` always finishes before `connect()` resolves.
+    pub(crate) fn flush_trace_hooks_and_wakers(inner: &Arc<Mutex<ClientInner>>) {
+        loop {
+            let (hooks, wakers) = {
+                let mut guard = inner.lock().unwrap();
+                let hooks = std::mem::take(&mut guard.pending_trace_hooks);
+                let wakers = std::mem::take(&mut guard.pending_connected_wakers);
+                if hooks.is_empty() && wakers.is_empty() {
+                    break;
+                }
+                (hooks, wakers)
+            };
+            for hook in hooks {
+                hook();
+            }
+            for waker in wakers {
+                let _ = waker.send(Ok(()));
+            }
+        }
+    }
+
+    pub(crate) fn mark_connect_done(&mut self, local_addr: String) {
+        let Some(ref mut trace) = self.attempt_trace else {
+            return;
+        };
+        if trace.phase != ConnectPhase::Open {
+            return;
+        }
+        trace.phase = ConnectPhase::Handshake;
+        let attempt = trace.attempt;
+        let reconnect = trace.reconnect;
+        let target = trace.target.clone();
+        let duration_ms = trace.connect_elapsed_ms();
+        let hook = self.trace.as_ref().and_then(|t| t.connect_done.clone());
+        if hook.is_some() {
+            self.queue_trace_hook(move || {
+                call_hook(hook.as_ref(), || ConnectDoneInfo {
+                    attempt,
+                    reconnect,
+                    target,
+                    local_addr,
+                    duration_ms,
+                });
+            });
+        }
+    }
+
+    pub(crate) fn mark_handshake_done(&mut self, server_public_key: &str, resends: u64) {
+        let Some(ref mut trace) = self.attempt_trace else {
+            return;
+        };
+        if trace.phase != ConnectPhase::Handshake {
+            return;
+        }
+        trace.phase = ConnectPhase::Join;
+        let attempt = trace.attempt;
+        let reconnect = trace.reconnect;
+        let duration_ms = trace.connect_elapsed_ms();
+        let puzzle = crate::client::handshake::puzzle_of(&self.crypt);
+        let pubkey = server_public_key.to_string();
+        let hook = self.trace.as_ref().and_then(|t| t.handshake_done.clone());
+        if hook.is_some() {
+            self.queue_trace_hook(move || {
+                call_hook(hook.as_ref(), || HandshakeDoneInfo {
+                    attempt,
+                    reconnect,
+                    duration_ms,
+                    puzzle_level: puzzle.level,
+                    puzzle_duration_ms: puzzle.duration_ms,
+                    resends,
+                    server_public_key: pubkey,
+                });
+            });
         }
     }
 
     pub(crate) fn mark_connected(&mut self) {
+        self.mark_connected_with_params(&HashMap::new());
+    }
+
+    pub(crate) fn mark_connected_with_params(&mut self, init_server: &HashMap<String, String>) {
         if self.status == ClientStatus::Connected {
             return;
         }
@@ -184,10 +331,150 @@ impl ClientInner {
         if !self.client_init_options.privilege_key.is_empty() {
             self.client_init_options.privilege_key.clear();
         }
-        for (_, waker) in self.connected_wakers.drain(..) {
-            let _ = waker.send(Ok(()));
+        if let Some(ref mut trace) = self.attempt_trace {
+            trace.session_started = true;
+            let attempt = trace.attempt;
+            let reconnect = trace.reconnect;
+            let duration_ms = trace.connect_elapsed_ms();
+            let client_id = self.clid;
+            let nickname = init_server
+                .get("acn")
+                .cloned()
+                .unwrap_or_else(|| self.requested_nickname.clone());
+            let talk_power = init_server
+                .get("client_talk_power")
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            let capabilities = self.capabilities.clone();
+            let redacted = redact_init_server_params(init_server);
+            self.traced_session = Some(TracedSession {
+                client_id,
+                started_at: Instant::now(),
+                attempt,
+                reconnect,
+            });
+            let hook = self.trace.as_ref().and_then(|t| t.session_start.clone());
+            if hook.is_some() {
+                self.queue_trace_hook(move || {
+                    call_hook(hook.as_ref(), || SessionStartInfo {
+                        attempt,
+                        reconnect,
+                        client_id,
+                        nickname,
+                        talk_power,
+                        init_server: redacted,
+                        capabilities,
+                        duration_ms,
+                    });
+                });
+            }
         }
+        // Queue wakers after `session_start` so `flush_trace_hooks_and_wakers` runs `session_start`
+        // outside the mutex BEFORE resolving `connect()`.
+        if self.defer_events {
+            for (_, waker) in self.connected_wakers.drain(..) {
+                self.pending_connected_wakers.push(waker);
+            }
+        } else {
+            // Direct synchronous test calls without `defer_events`: resolve immediately.
+            for (_, waker) in self.connected_wakers.drain(..) {
+                let _ = waker.send(Ok(()));
+            }
+        }
+
         self.emit_connected(ConnectedEvent { reconnected });
+    }
+
+    pub(crate) fn mark_welcome_done(&mut self) {
+        if self.status != ClientStatus::Connected {
+            return;
+        }
+        let Some(ref mut trace) = self.attempt_trace else {
+            return;
+        };
+        if !trace.session_started || trace.welcome_done {
+            return;
+        }
+        trace.welcome_done = true;
+        let attempt = trace.attempt;
+        let reconnect = trace.reconnect;
+        let channels = trace.channels;
+        let duration_ms = trace.connect_elapsed_ms();
+        let (channel_id, clients) = {
+            let view = self.view.read().unwrap();
+            let cid = view.self_client().map(|c| c.channel_id).unwrap_or(0);
+            let count = view.clients().len();
+            (cid, count)
+        };
+        let hook = self.trace.as_ref().and_then(|t| t.welcome_done.clone());
+        if hook.is_some() {
+            self.queue_trace_hook(move || {
+                call_hook(hook.as_ref(), || WelcomeDoneInfo {
+                    attempt,
+                    reconnect,
+                    channel_id,
+                    channels,
+                    clients,
+                    duration_ms,
+                });
+            });
+        }
+    }
+
+    pub(crate) fn emit_attempt_failed(&mut self, error: &Error, client_ek_pending: bool) {
+        let Some(ref mut trace) = self.attempt_trace else {
+            return;
+        };
+        if trace.session_started || trace.failed_emitted {
+            return;
+        }
+        trace.failed_emitted = true;
+        let waiting_for = describe_waiting(trace, client_ek_pending);
+        let attempt = trace.attempt;
+        let reconnect = trace.reconnect;
+        let phase = trace.phase;
+        let target = trace.target.clone();
+        let duration_ms = trace.started_at.elapsed().as_secs_f64() * 1000.0;
+        let err_clone = error.clone();
+        self.logger.info(
+            &format!("connection attempt ended ({phase}, waiting for {waiting_for}): {error}"),
+            &[],
+        );
+        let hook = self.trace.as_ref().and_then(|t| t.attempt_failed.clone());
+        if hook.is_some() {
+            self.queue_trace_hook(move || {
+                call_hook(hook.as_ref(), || AttemptFailedInfo {
+                    attempt,
+                    reconnect,
+                    phase,
+                    error: err_clone,
+                    target,
+                    waiting_for,
+                    duration_ms,
+                });
+            });
+        }
+    }
+
+    pub(crate) fn end_session_trace(&mut self, error: Option<Error>) {
+        let logger = Arc::clone(&self.logger);
+        self.voice_drop_tracker.flush(logger.as_ref());
+        let Some(session) = self.traced_session.take() else {
+            return;
+        };
+        let duration_ms = session.started_at.elapsed().as_secs_f64() * 1000.0;
+        let hook = self.trace.as_ref().and_then(|t| t.session_end.clone());
+        if hook.is_some() {
+            self.queue_trace_hook(move || {
+                call_hook(hook.as_ref(), || SessionEndInfo {
+                    attempt: session.attempt,
+                    reconnect: session.reconnect,
+                    client_id: session.client_id,
+                    error,
+                    duration_ms,
+                });
+            });
+        }
     }
 
     pub(super) fn reset_session_metadata(&mut self) {
@@ -202,12 +489,13 @@ impl ClientInner {
     pub(crate) fn server_info(&self) -> Option<ServerInfo> {
         self.server_properties
             .as_ref()
-            .map(crate::server_info::build_server_info)
+            .map(crate::client::capabilities::build_server_info)
     }
 
     pub(crate) fn seed_server_info(&mut self, params: &HashMap<String, String>) {
-        let props = crate::server_info::extract_server_properties(params, true);
-        let info = crate::server_info::build_server_info(&props);
+        self.view.write().unwrap().seed_server(params);
+        let props = crate::client::capabilities::extract_server_properties(params, true);
+        let info = crate::client::capabilities::build_server_info(&props);
         self.server_properties = Some(props);
         self.dispatch_event(Event::ServerInfoUpdated(Box::new(info)));
     }
@@ -217,12 +505,17 @@ impl ClientInner {
         params: &HashMap<String, String>,
         include_counters: bool,
     ) -> Option<ServerInfo> {
+        if include_counters {
+            self.view.write().unwrap().patch_server(params);
+        } else {
+            self.view.write().unwrap().merge_server(params);
+        }
         if self.server_properties.is_none() && self.status == ClientStatus::Disconnected {
             return None;
         }
         let target = self.server_properties.get_or_insert_with(HashMap::new);
-        if crate::server_info::merge_server_properties(target, params, include_counters) {
-            Some(crate::server_info::build_server_info(target))
+        if crate::client::capabilities::merge_server_properties(target, params, include_counters) {
+            Some(crate::client::capabilities::build_server_info(target))
         } else {
             None
         }
@@ -318,8 +611,11 @@ pub struct Client {
     pub nickname: String,
     addr: String,
     resolver: Arc<dyn AddrResolver>,
+    #[cfg(test)]
     throttle: Arc<tokio::sync::Mutex<CommandThrottle>>,
     final_cmd_handler: Arc<Mutex<CommandHandler>>,
+    final_typed_cmd_handler: TypedCommandHandler,
+    final_line_sender: LineSender,
     final_event_handler: Arc<Mutex<EventHandler>>,
     view: Arc<RwLock<ViewStore>>,
     inner: Arc<Mutex<ClientInner>>,
@@ -328,15 +624,46 @@ pub struct Client {
 }
 
 impl Client {
+    /// Construct a `Client` and validate options eagerly (`client_version` and `reconnect`),
+    /// matching `teamspeak-js`'s `new Client(...)` constructor.
+    pub fn try_new(
+        identity: Identity,
+        addr: String,
+        nickname: String,
+        options: ClientOptions,
+    ) -> Result<Self, Error> {
+        if let Some(ref cv) = options.client_version {
+            crate::client::handshake::validate_client_version(cv)?;
+        }
+        if let Some(ref reconnect) = options.reconnect {
+            crate::core::reconnect::validate_reconnect_options(reconnect)?;
+        }
+        Ok(Self::new(identity, addr, nickname, options))
+    }
+
     pub fn new(identity: Identity, addr: String, nickname: String, options: ClientOptions) -> Self {
+        let client_version_validation = match &options.client_version {
+            Some(cv) => crate::client::handshake::validate_client_version(cv),
+            None => Ok(()),
+        };
+        let socket_factory = options.socket_factory.clone();
+        let trace = options.trace.clone();
         let client_init_options = ClientInitOptions::from(&options);
         let reconnect_options = options.reconnect;
         let logger: Arc<dyn Logger> = options.logger;
         let resolver: Arc<dyn AddrResolver> = match options.resolver {
             Some(r) => Arc::from(r),
-            None => Arc::new(Resolver::new()),
+            None => Arc::new(
+                Resolver::with_options(crate::client::discovery::ResolverOptions {
+                    nickname_lookup: options.nickname_lookup,
+                    ..crate::client::discovery::ResolverOptions::default()
+                })
+                .unwrap_or_else(|_| Resolver::new()),
+            ),
         };
         let cmd_middlewares = options.command_middleware;
+        let typed_cmd_middlewares = options.typed_command_middleware;
+        let line_middlewares = options.line_middleware;
         let event_middlewares = options.event_middleware;
 
         let crypt = Crypt::new(identity.clone());
@@ -363,7 +690,10 @@ impl Client {
                 identity,
                 addr.clone(),
                 client_init_options,
+                client_version_validation,
+                socket_factory,
                 reconnect_options,
+                trace,
                 cmd_middlewares,
                 event_middlewares,
                 close_tx,
@@ -388,6 +718,19 @@ impl Client {
             Arc::clone(&logger),
         );
 
+        let final_line_sender = Self::build_line_sender_chain(
+            &line_middlewares,
+            Arc::downgrade(&inner),
+            Arc::clone(&handler),
+            Arc::clone(&throttle),
+            Arc::clone(&final_cmd_handler),
+            Arc::clone(&logger),
+        );
+        let final_typed_cmd_handler = Self::build_typed_cmd_handler_chain(
+            &typed_cmd_middlewares,
+            Arc::clone(&final_line_sender),
+        );
+
         let ctx = ConnectContext {
             inner: Arc::clone(&inner),
             handler: Arc::clone(&handler),
@@ -397,7 +740,11 @@ impl Client {
             final_event_handler: Arc::clone(&final_event_handler),
             bg_task: Arc::clone(&bg_task),
         };
-        inner.lock().unwrap().connect_ctx = Some(WeakConnectContext::from_context(&ctx));
+        {
+            let mut guard = inner.lock().unwrap();
+            guard.connect_ctx = Some(WeakConnectContext::from_context(&ctx));
+            guard.final_line_sender = Some(Arc::clone(&final_line_sender));
+        }
 
         Self {
             handler,
@@ -405,8 +752,11 @@ impl Client {
             nickname,
             addr,
             resolver,
+            #[cfg(test)]
             throttle,
             final_cmd_handler,
+            final_typed_cmd_handler,
+            final_line_sender,
             final_event_handler,
             view,
             inner,
@@ -467,6 +817,11 @@ impl Client {
 
     pub fn channel_id(&self) -> u64 {
         self.handle.channel_id()
+    }
+
+    /// Read-only view handle mirroring `teamspeak-js` `client.view` (`ServerView`).
+    pub fn view(&self) -> ServerView {
+        ServerView::new(Arc::clone(&self.view))
     }
 
     /// Current view lifecycle state (Empty / Loading / Live / Stale).
@@ -564,8 +919,11 @@ impl Client {
         self.handler.lock().unwrap().traffic_snapshot()
     }
 
-    /// The keepalive round-trip time, or `None` before the first pong.
+    /// The keepalive round-trip time, or `None` when not connected or before the first pong.
     pub fn round_trip(&self) -> Option<RoundTrip> {
+        if self.inner.lock().unwrap().status != ClientStatus::Connected {
+            return None;
+        }
         self.handler.lock().unwrap().round_trip()
     }
 
@@ -578,36 +936,137 @@ impl Client {
     // ---- Connection -----------------------------------------------------------
 
     pub async fn connect(&mut self) -> Result<(), Error> {
-        self.connect_context().connect_once(false, None, None).await
+        self.connect_context()
+            .connect_once(false, 1, None, None, None)
+            .await
+    }
+
+    /// Connect with an optional [`AbortSignal`] that cancels the attempt if aborted
+    /// (mirrors JS `client.connect({ signal })`).
+    pub async fn connect_with_signal(&mut self, signal: Option<&AbortSignal>) -> Result<(), Error> {
+        self.connect_context()
+            .connect_once(false, 1, None, None, signal)
+            .await
     }
 
     pub async fn disconnect(&self) -> Result<(), Error> {
-        let (was_connected, was_active, reconnect_task, pending_done_rx) = {
+        self.disconnect_with_options(DisconnectOptions::default())
+            .await
+    }
+
+    /// Disconnect from the server with an optional custom reason message and abort signal
+    /// (mirrors JS `client.disconnect({ reasonMessage, signal })`).
+    ///
+    /// Sends `clientdisconnect reasonid=8 reasonmsg=<reason>` directly on the transport
+    /// (bypassing throttle and middleware), waits up to 1s or until own `notifyclientleftview`
+    /// arrives (or `signal` aborts), and resolves once `Disconnected` listeners finish.
+    pub async fn disconnect_with_options(&self, options: DisconnectOptions) -> Result<(), Error> {
+        let (
+            holds_session,
+            was_active,
+            existing_leaving,
+            leaving_tx,
+            goodbye_rx,
+            reconnect_task,
+            pending_done_rx,
+            trace,
+            deferred_connect_wakers,
+        ) = {
             let mut inner = self.inner.lock().unwrap();
             inner.stopped = true;
+            inner.disconnect_seq = inner.disconnect_seq.wrapping_add(1);
+            if let Some(ref attempt_abort) = inner.attempt_abort {
+                attempt_abort.abort_with_reason("not connected");
+            }
+            inner.session_down.abort_with_reason("not connected");
             if let Some(cancel_tx) = inner.reconnect_cancel_tx.take() {
                 let _ = cancel_tx.send(true);
             }
             let reconnect_task = inner.reconnect_task.take();
-            let was_active = inner.status != ClientStatus::Disconnected;
-            let was_connected = inner.status == ClientStatus::Connected;
-            if was_active {
-                inner.status = ClientStatus::Disconnected;
-                inner.current_attempt_is_reconnect = false;
-                inner.connection_epoch = inner.connection_epoch.wrapping_add(1);
-                for (_, waker) in inner.connected_wakers.drain(..) {
-                    let _ = waker.send(Err(Error::NotConnected));
+
+            if let Some(existing) = inner.leaving.clone() {
+                (
+                    false,
+                    false,
+                    Some(existing),
+                    None,
+                    None,
+                    reconnect_task,
+                    None,
+                    None,
+                    Vec::new(),
+                )
+            } else {
+                let was_active = inner.status != ClientStatus::Disconnected;
+                let holds_session = inner.status == ClientStatus::Connected
+                    || (inner.status == ClientStatus::Connecting
+                        && inner.crypt.crypto_init_complete);
+                if was_active {
+                    let was_connecting = inner.status == ClientStatus::Connecting;
+                    inner.status = ClientStatus::Disconnected;
+                    inner.current_attempt_is_reconnect = false;
+                    inner.connection_epoch = inner.connection_epoch.wrapping_add(1);
+                    if was_connecting {
+                        let client_ek_pending =
+                            self.handler.lock().unwrap().client_ek_pending();
+                        inner.emit_attempt_failed(&Error::NotConnected, client_ek_pending);
+                    }
+                    // Defer waking `connect()` until goodbye, socket close, and `Disconnected`
+                    // listeners finish, so `connect_once()` never closes the socket mid-goodbye.
+                    let deferred_connect_wakers: Vec<oneshot::Sender<Result<(), Error>>> = inner
+                        .connected_wakers
+                        .drain(..)
+                        .map(|(_, w)| w)
+                        .collect();
+                    let (leaving_tx, leaving_rx) = watch::channel(false);
+                    inner.leaving = Some(leaving_rx);
+                    let goodbye_rx = if holds_session {
+                        let (tx, rx) = oneshot::channel();
+                        inner.goodbye_answered = Some(tx);
+                        Some(rx)
+                    } else {
+                        None
+                    };
+                    let trace = inner.trace.clone();
+                    (
+                        holds_session,
+                        true,
+                        None,
+                        Some(leaving_tx),
+                        goodbye_rx,
+                        reconnect_task,
+                        None,
+                        trace,
+                        deferred_connect_wakers,
+                    )
+                } else {
+                    let pending_done_rx = inner.pending_disconnect_done.clone();
+                    (
+                        false,
+                        false,
+                        None,
+                        None,
+                        None,
+                        reconnect_task,
+                        pending_done_rx,
+                        None,
+                        Vec::new(),
+                    )
                 }
-                inner.defer_events = true;
-                inner.view.write().unwrap().end(None);
-                inner.announce_view_changed();
-                inner.reset_session_metadata();
             }
-            let pending_done_rx = (!was_active)
-                .then(|| inner.pending_disconnect_done.clone())
-                .flatten();
-            (was_connected, was_active, reconnect_task, pending_done_rx)
         };
+
+        if let Some(mut rx) = existing_leaving {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            if let Some(task) = reconnect_task {
+                let _ = task.await;
+            }
+            return Ok(());
+        }
 
         if !was_active {
             if let Some(task) = reconnect_task {
@@ -623,19 +1082,117 @@ impl Client {
             return Ok(());
         }
 
-        Self::flush_deferred_events(&self.inner, &self.final_event_handler);
+        struct LeavingGuard {
+            inner: Arc<Mutex<ClientInner>>,
+            tx: Option<watch::Sender<bool>>,
+            deferred_wakers: Vec<oneshot::Sender<Result<(), Error>>>,
+        }
+        impl Drop for LeavingGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(true);
+                }
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.leaving = None;
+                    inner.goodbye_answered = None;
+                }
+                for waker in self.deferred_wakers.drain(..) {
+                    let _ = waker.send(Err(Error::NotConnected));
+                }
+            }
+        }
+        let leaving_guard = LeavingGuard {
+            inner: Arc::clone(&self.inner),
+            tx: leaving_tx,
+            deferred_wakers: deferred_connect_wakers,
+        };
+
+        ClientInner::flush_trace_hooks_and_wakers(&self.inner);
 
         self.logger.info("disconnecting from server", &[]);
 
-        if was_connected {
-            let _ = self
-                .exec_command("clientdisconnect reasonmsg=Shutdown", 1000)
-                .await;
+        if holds_session {
+            let reason_msg = options
+                .reason_message
+                .as_deref()
+                .unwrap_or("Shutdown");
+            let reason_id = (Reason::Disconnect as i32).to_string();
+            let line = crate::core::command::build_command_ordered(
+                "clientdisconnect",
+                &[("reasonid", &reason_id), ("reasonmsg", reason_msg)],
+            );
+
+            call_hook(
+                trace.as_ref().and_then(|t| t.disconnect_start.as_ref()),
+                || DisconnectStartInfo {},
+            );
+            let goodbye_started = Instant::now();
+
+            let can_send_goodbye = !options.signal.as_ref().is_some_and(AbortSignal::is_aborted)
+                && self.inner.lock().unwrap().can_send(&self.handler, true);
+            let acknowledged = if !can_send_goodbye {
+                false
+            } else {
+                let (rc, mut cmd_rx) = self.inner.lock().unwrap().cmd_track.register_command(&line);
+                let line_with_rc = crate::client::command_tracker::append_return_code(&line, rc);
+                // Bypass throttle and line/command middleware so the goodbye goes out immediately.
+                self.handler.lock().unwrap().send_packet(
+                    PacketType::Command,
+                    line_with_rc.into_bytes(),
+                    0,
+                );
+
+                let sleep = tokio::time::sleep(Duration::from_millis(DISCONNECT_TIMEOUT_MS));
+                let ack = match (goodbye_rx, options.signal.as_ref()) {
+                    (Some(mut left_rx), Some(sig)) => {
+                        tokio::select! {
+                            biased;
+                            _ = sig.wait_for_abort() => false,
+                            res = &mut left_rx => res.is_ok(),
+                            res = &mut cmd_rx => res.is_ok_and(|r| r.err.is_none()),
+                            _ = sleep => false,
+                        }
+                    }
+                    (Some(mut left_rx), None) => {
+                        tokio::select! {
+                            biased;
+                            res = &mut left_rx => res.is_ok(),
+                            res = &mut cmd_rx => res.is_ok_and(|r| r.err.is_none()),
+                            _ = sleep => false,
+                        }
+                    }
+                    (None, Some(sig)) => {
+                        tokio::select! {
+                            biased;
+                            _ = sig.wait_for_abort() => false,
+                            res = &mut cmd_rx => res.is_ok_and(|r| r.err.is_none()),
+                            _ = sleep => false,
+                        }
+                    }
+                    (None, None) => {
+                        tokio::select! {
+                            res = &mut cmd_rx => res.is_ok_and(|r| r.err.is_none()),
+                            _ = sleep => false,
+                        }
+                    }
+                };
+                self.inner.lock().unwrap().cmd_track.unregister(rc);
+                ack
+            };
+
+            self.inner.lock().unwrap().goodbye_answered = None;
+            let duration_ms = goodbye_started.elapsed().as_secs_f64() * 1000.0;
+            call_hook(
+                trace.as_ref().and_then(|t| t.disconnect_done.as_ref()),
+                || DisconnectDoneInfo {
+                    acknowledged,
+                    duration_ms,
+                },
+            );
         }
 
         self.handler.lock().unwrap().close();
         {
-            // Drop the session's close_tx clone so the inbound loop's close_rx terminates cleanly.
             let (dummy_close_tx, _) = mpsc::unbounded_channel();
             self.inner.lock().unwrap().close_tx = dummy_close_tx;
         }
@@ -653,14 +1210,22 @@ impl Client {
             let _ = task.await;
         }
 
+        // Transition view to Stale and emit session_end / Disconnected AFTER the socket and
+        // inbound loop have stopped so no late `notifyclientleftview` mutates the Stale view.
         let done_rx = {
             let mut inner = self.inner.lock().unwrap();
+            inner.defer_events = true;
+            inner.view.write().unwrap().end(None);
+            inner.announce_view_changed();
+            inner.reset_session_metadata();
             inner.cmd_track.reset(Error::NotConnected);
+            inner.end_session_trace(None);
             inner.emit_disconnected(DisconnectedEvent {
                 error: None,
                 will_reconnect: false,
             })
         };
+        Self::flush_deferred_events(&self.inner, &self.final_event_handler);
         if let Some(mut rx) = done_rx {
             while !*rx.borrow() {
                 if rx.changed().await.is_err() {
@@ -668,6 +1233,7 @@ impl Client {
                 }
             }
         }
+        drop(leaving_guard);
 
         Ok(())
     }
@@ -703,8 +1269,12 @@ impl Client {
     /// Wait for the welcome stream to finish and the view to reach `ViewStatus::Live` (JS `view.whenReady`).
     /// In `Stale`, returns the disconnect reason; in `Empty` / `Loading`, waits until ready, disconnected, or the signal cancels.
     pub async fn wait_view_ready(&self, signal: Option<&AbortSignal>) -> Result<(), Error> {
-        if signal.is_some_and(AbortSignal::is_aborted) {
-            return Err(Error::Teamspeak("aborted".into()));
+        if let Some(sig) = signal
+            && sig.is_aborted()
+        {
+            return Err(Error::Teamspeak(
+                sig.reason().unwrap_or_else(|| "aborted".to_string()),
+            ));
         }
         let (mut rx, _guard) = {
             let mut view = self.view.write().unwrap();
@@ -723,10 +1293,12 @@ impl Client {
         };
         match signal {
             Some(sig) => {
-                let aborted = Error::Teamspeak("aborted".into());
                 tokio::select! {
+                    biased;
+                    _ = sig.wait_for_abort() => Err(Error::Teamspeak(
+                        sig.reason().unwrap_or_else(|| "aborted".to_string()),
+                    )),
                     r = &mut rx => r.unwrap_or(Err(Error::NotConnected)),
-                    _ = sig.wait_for_abort() => Err(aborted),
                 }
             }
             None => rx.await.unwrap_or(Err(Error::NotConnected)),
@@ -779,17 +1351,92 @@ impl Drop for Client {
 
 // ---- Free functions -----------------------------------------------------------
 
-async fn resolve_addr_impl(addr: &str, resolver: &dyn AddrResolver) -> String {
-    let addr_with_port = if addr.contains(':') {
-        addr.to_string()
+pub(super) struct ResolveOutcome {
+    pub(super) target: String,
+    pub(super) source: String,
+    pub(super) candidates: Vec<ResolvedAddr>,
+    pub(super) error: Option<Error>,
+}
+
+async fn resolve_addr_impl(
+    addr: &str,
+    resolver: &dyn AddrResolver,
+    signal: Option<&AbortSignal>,
+    logger: &dyn Logger,
+) -> Result<ResolveOutcome, Error> {
+    let (host, port) = crate::core::helpers::split_host_port(addr, "9987");
+    let port_num = port.parse::<u16>().unwrap_or(9987);
+    let fallback = crate::client::discovery::resolver::join_host_port(host, port_num);
+
+    if let Some(sig) = signal
+        && sig.is_aborted()
+    {
+        return Err(Error::Teamspeak(
+            sig.reason().unwrap_or_else(|| "aborted".to_string()),
+        ));
+    }
+
+    let lookup_signal = AbortSignal::new();
+    let resolve_fut = resolver.resolve(addr, Some(&lookup_signal));
+    let budget = tokio::time::sleep(Duration::from_millis(RESOLVE_BUDGET_MS));
+
+    let res = if let Some(sig) = signal {
+        tokio::select! {
+            biased;
+            _ = sig.wait_for_abort() => {
+                lookup_signal.abort();
+                return Err(Error::Teamspeak(
+                    sig.reason().unwrap_or_else(|| "aborted".to_string()),
+                ));
+            }
+            _ = budget => {
+                lookup_signal.abort_with_reason("address resolution took too long");
+                Err(Error::Teamspeak("address resolution took too long".into()))
+            }
+            r = resolve_fut => r,
+        }
     } else {
-        format!("{}:9987", addr)
+        tokio::select! {
+            biased;
+            _ = budget => {
+                lookup_signal.abort_with_reason("address resolution took too long");
+                Err(Error::Teamspeak("address resolution took too long".into()))
+            }
+            r = resolve_fut => r,
+        }
     };
-    match resolver.resolve(addr, None).await {
-        Ok(addrs) => addrs
-            .first()
-            .map(|a| a.addr.clone())
-            .unwrap_or(addr_with_port),
-        Err(_) => addr_with_port,
+
+    match res {
+        Ok(addrs) => {
+            let (target, source) = match addrs.first() {
+                Some(first) => (first.addr.clone(), first.source.clone()),
+                None => (fallback, String::new()),
+            };
+            Ok(ResolveOutcome {
+                target,
+                source,
+                candidates: addrs,
+                error: None,
+            })
+        }
+        Err(err) => {
+            if let Some(sig) = signal
+                && sig.is_aborted()
+            {
+                return Err(Error::Teamspeak(
+                    sig.reason().unwrap_or_else(|| "aborted".to_string()),
+                ));
+            }
+            logger.warn(
+                &format!("address resolution failed, falling back to direct: {err}"),
+                &[],
+            );
+            Ok(ResolveOutcome {
+                target: fallback,
+                source: String::new(),
+                candidates: Vec::new(),
+                error: Some(err),
+            })
+        }
     }
 }

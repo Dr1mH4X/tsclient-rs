@@ -17,7 +17,7 @@ type Responder = dyn Fn(Arc<Client>, &str, i32, &str) -> Pin<Box<dyn Future<Outp
 
 fn make_client() -> Arc<Client> {
     Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "Tester".to_string(),
         ClientOptions::default(),
@@ -722,6 +722,8 @@ async fn watch_validates_transport_handles_5635_and_conditional_withdraw() {
                                 id: ErrorCode::StreamNotFound.code().to_string(),
                                 server_message: "stream not found".to_string(),
                                 extra_message: None,
+                                failed_permission_id: None,
+                                failed_permission: None,
                             }),
                         );
                     });
@@ -1112,6 +1114,8 @@ async fn viewer_peer_kick_sends_command_and_ignores_nonfatal_errors_while_close_
                                 id: code.to_string(),
                                 server_message: "kick test error".to_string(),
                                 extra_message: None,
+                                failed_permission_id: None,
+                                failed_permission: None,
                             }),
                         );
                     } else {
@@ -1254,8 +1258,8 @@ async fn refresh_client_queries_on_demand_with_inflight_dedup_and_cooldown() {
 }
 
 #[tokio::test]
-async fn notifystreaminfo_mode_zero_clears_p2p_transport() {
-    let (client, _sent) = setup_connected_p2p_client(1);
+async fn notifystreaminfo_mode_zero_sets_unknown_transport_and_watch_refuses_it() {
+    let (client, sent) = setup_connected_p2p_client(1);
     let streams = Streams::new(&client, StreamsOptions::default());
     let mut sub = streams.subscribe();
 
@@ -1267,10 +1271,22 @@ async fn notifystreaminfo_mode_zero_clears_p2p_transport() {
 
     client.inject_stream_test_line(1, "notifystreaminfo id=s-m0 mode=0");
     match recv_within(&mut sub).await {
-        StreamsEvent::Updated(info) => assert_eq!(info.transport, None),
+        StreamsEvent::Updated(info) => {
+            assert_eq!(info.transport, Some(StreamTransport::Unknown(0)))
+        }
         other => panic!("expected Updated, got {other:?}"),
     }
-    assert_eq!(streams.get("s-m0").unwrap().transport, None);
+    assert_eq!(
+        streams.get("s-m0").unwrap().transport,
+        Some(StreamTransport::Unknown(0))
+    );
+    assert!(matches!(
+        streams.watch("s-m0", WatchOptions::default()).await,
+        Err(StreamError::TransportUnsupported(
+            StreamTransportUnsupportedError { transport: 0, .. }
+        ))
+    ));
+    assert!(sent.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1366,15 +1382,19 @@ async fn published_stream_with_unsubscribed_join_request_has_no_arc_cycle() {
 }
 
 #[tokio::test]
-async fn published_stream_stop_cleans_local_state_on_non_5635_server_error() {
+async fn published_stream_stop_keeps_local_state_on_non_5635_server_error() {
     let client = make_client();
     let sent = Arc::new(Mutex::new(Vec::new()));
+    let stop_error_code = Arc::new(Mutex::new(Some("2568")));
+    let code_ref = Arc::clone(&stop_error_code);
     install_mock_server(
         &client,
         Arc::clone(&sent),
-        Arc::new(|client, cmd, rc, _line| {
+        Arc::new(move |client, cmd, rc, _line| {
             let cmd = cmd.to_string();
+            let code_ref = Arc::clone(&code_ref);
             Box::pin(async move {
+                let err_id = *code_ref.lock().unwrap();
                 tokio::spawn(async move {
                     if cmd == "setupstream" {
                         client.inject_stream_test_line(
@@ -1383,14 +1403,20 @@ async fn published_stream_stop_cleans_local_state_on_non_5635_server_error() {
                         );
                         client.resolve_stream_test_rc(rc, None);
                     } else if cmd == "stopstream" {
-                        client.resolve_stream_test_rc(
-                            rc,
-                            Some(Error::ServerError {
-                                id: "2568".to_string(),
-                                server_message: "insufficient client permissions".to_string(),
-                                extra_message: None,
-                            }),
-                        );
+                        if let Some(code) = err_id {
+                            client.resolve_stream_test_rc(
+                                rc,
+                                Some(Error::ServerError {
+                                    id: code.to_string(),
+                                    server_message: "refused".to_string(),
+                                    extra_message: None,
+                                    failed_permission_id: None,
+                                    failed_permission: None,
+                                }),
+                            );
+                        } else {
+                            client.resolve_stream_test_rc(rc, None);
+                        }
                     } else {
                         client.resolve_stream_test_rc(rc, None);
                     }
@@ -1432,8 +1458,17 @@ async fn published_stream_stop_cleans_local_state_on_non_5635_server_error() {
     };
     let peer = req.accept("v=0\r\nm=audio 9", "").await.unwrap();
 
+    // Non-5635 failure leaves stream active locally (JS parity).
     let err = pub_stream.stop(2).await.unwrap_err();
     assert_eq!(err.server_error_code(), Some(2568));
+    assert!(!pub_stream.ended());
+    assert!(!peer.closed());
+    assert_eq!(pub_stream.viewers().len(), 1);
+    assert!(streams.get("pub-err").is_some());
+
+    // 5635 (StreamNotFound) counts as already stopped and cleans up local state.
+    *stop_error_code.lock().unwrap() = Some("5635");
+    pub_stream.stop(2).await.expect("5635 counts as stopped");
     assert!(pub_stream.ended());
     assert!(peer.closed());
     assert!(pub_stream.viewers().is_empty());
@@ -1527,7 +1562,7 @@ async fn client_enter_missing_streaming_flag_does_not_forget_unlike_explicit_zer
 }
 
 #[tokio::test]
-async fn viewer_reconnect_with_same_clid_closes_old_peer_and_delivers_new_request() {
+async fn duplicate_join_request_from_accepted_viewer_is_ignored_until_closed() {
     let client = make_client();
     let sent = Arc::new(Mutex::new(Vec::new()));
     install_mock_server(
@@ -1586,21 +1621,31 @@ async fn viewer_reconnect_with_same_clid_closes_old_peer_and_delivers_new_reques
     let mut peer1_sub = peer1.subscribe();
     assert_eq!(pub_stream.viewers().len(), 1);
 
-    // Same viewer_clid reconnects with a fresh notifyjoinstreamrequest before any left event.
+    // JS parity: a repeat notifyjoinstreamrequest from an already-accepted viewer is ignored.
+    client.inject_stream_test_line(
+        1,
+        "notifyjoinstreamrequest id=pub-reconn clid=40 msg=dup-while-open is_remove=0",
+    );
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert!(!peer1.closed());
+    assert_eq!(pub_stream.viewers().len(), 1);
+    assert!(pub_sub.try_recv().is_err());
+
+    // Once the peer closes locally, a subsequent join request IS delivered as a fresh request.
+    peer1.close().await.unwrap();
+    assert!(matches!(
+        recv_within(&mut peer1_sub).await,
+        PeerEvent::Closed(PeerClosed {
+            cause: PeerCloseCause::Closed,
+            reason: None,
+        })
+    ));
+    assert!(pub_stream.viewers().is_empty());
+
     client.inject_stream_test_line(
         1,
         "notifyjoinstreamrequest id=pub-reconn clid=40 msg=second is_remove=0",
     );
-    assert!(matches!(
-        recv_within(&mut peer1_sub).await,
-        PeerEvent::Closed(PeerClosed {
-            cause: PeerCloseCause::Left,
-            reason: None,
-        })
-    ));
-    assert!(peer1.closed());
-    assert!(pub_stream.viewers().is_empty());
-
     let req2 = match recv_within(&mut pub_sub).await {
         PublishedStreamEvent::Request(req) => req,
         other => panic!("expected second Request, got {other:?}"),
@@ -1628,7 +1673,7 @@ async fn viewer_reconnect_with_same_clid_closes_old_peer_and_delivers_new_reques
 
     client.inject_stream_test_line(
         1,
-        r#"notifystreamsignaling id=pub-reconn clid=40 json={"cmd":"answer","args":{"sdp":"v=ans2"}}"#,
+        r#"notifystreamsignaling id=pub-reconn clid=40 json={"cmd":"answer","args":{"answer":"v=ans2"}}"#,
     );
     assert!(matches!(
         recv_within(&mut peer2_sub).await,
@@ -1644,7 +1689,7 @@ async fn viewer_reconnect_with_same_clid_closes_old_peer_and_delivers_new_reques
 }
 
 #[tokio::test]
-async fn self_published_stream_is_exempt_from_forget_and_expire_gone() {
+async fn self_streaming_cleared_triggers_gone_grace_matching_js() {
     let client = make_client();
     let sent = Arc::new(Mutex::new(Vec::new()));
     install_mock_server(
@@ -1679,11 +1724,7 @@ async fn self_published_stream_is_exempt_from_forget_and_expire_gone() {
     );
     client.inject_stream_test_line(
         1,
-        "notifycliententerview cid=1 clid=1 client_nickname=Self client_is_streaming=0",
-    );
-    client.inject_stream_test_line(
-        1,
-        "notifycliententerview cid=1 clid=5 client_nickname=Remote client_is_streaming=1",
+        "notifycliententerview cid=1 clid=1 client_nickname=Self client_is_streaming=1",
     );
     client.inject_stream_test_line(1, "channellistfinished");
 
@@ -1697,45 +1738,172 @@ async fn self_published_stream_is_exempt_from_forget_and_expire_gone() {
         .publish(PublishOptions::new("OwnLive"))
         .await
         .expect("published");
-    client.inject_stream_test_line(1, "notifystreamstarted id=remote-5 clid=5 name=R5 mode=1");
-    wait_for(|| streams.get("own-live").is_some() && streams.get("remote-5").is_some()).await;
+    wait_for(|| streams.get("own-live").is_some()).await;
 
-    // 1. on_client_updated setting self_clid to 0 directly or flipping 1 -> 0 must not trigger 2s Gone cleanup.
+    // Clearing client_is_streaming=0 on self triggers the 2s gone grace timer and ends the published stream with Gone (JS parity).
     client.inject_stream_test_line(1, "notifyclientupdated clid=1 client_is_streaming=0");
-    client.inject_stream_test_line(1, "notifyclientupdated clid=1 client_is_streaming=1");
-    client.inject_stream_test_line(1, "notifyclientupdated clid=1 client_is_streaming=0");
-    tokio::time::sleep(Duration::from_millis(90)).await;
-    assert!(streams.get("own-live").is_some());
-    assert!(!pub_stream.ended());
+    wait_for(|| streams.get("own-live").is_none()).await;
+    assert!(pub_stream.ended());
+    assert!(!streams.test_has_published("own-live"));
 
-    // 2. scan_directory_snapshot via NotificationOverflow must exempt self_clid (is_streaming=Some(false)),
-    // while still forgetting a remote client whose directory flag is Some(false).
-    client.inject_stream_test_line(1, "notifyclientupdated clid=5 client_is_streaming=0");
-    client.trigger_stream_test_overflow();
-    wait_for(|| streams.get("remote-5").is_none()).await;
-    tokio::time::sleep(Duration::from_millis(90)).await;
-    assert!(streams.get("own-live").is_some());
-    assert!(!pub_stream.ended());
-
-    let mut stopped_ids = Vec::new();
+    let mut saw_gone = false;
     while let Ok(ev) = sub.try_recv() {
-        if let StreamsEvent::Stopped(stopped) = ev {
-            stopped_ids.push((stopped.info.id, stopped.cause));
+        if matches!(
+            ev,
+            StreamsEvent::Stopped(StreamStoppedEvent {
+                ref info,
+                cause: StreamEndCause::Gone,
+                reason: 0,
+            }) if info.id == "own-live"
+        ) {
+            saw_gone = true;
+            break;
         }
     }
-    assert_eq!(
-        stopped_ids,
-        vec![("remote-5".to_string(), StreamEndCause::Gone)]
+    assert!(saw_gone);
+}
+
+#[tokio::test]
+async fn step7_js_parity_family_per_event_buffers_publish_drop_reset_and_warnings() {
+    // 1. StreamsUnsupportedError carries ServerFamily and matches JS Display text.
+    let client = make_client();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    install_mock_server(&client, Arc::clone(&sent), default_responder());
+    let streams = Streams::new(&client, StreamsOptions::default());
+    let err = streams.publish(PublishOptions::new("X")).await.unwrap_err();
+    match err {
+        StreamError::Unsupported(u) => {
+            assert_eq!(u.family, crate::ServerFamily::Unknown);
+            assert!(u.to_string().contains("this is an unknown server"));
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+
+    client.inject_stream_test_line(1, "initserver aclid=1 virtualserver_version=3.13.8");
+    client.set_stream_test_connected(1);
+    let err_ts3 = streams.publish(PublishOptions::new("X")).await.unwrap_err();
+    match err_ts3 {
+        StreamError::Unsupported(u) => {
+            assert_eq!(u.family, crate::ServerFamily::Ts3);
+            assert!(u.to_string().contains("this is ts3 (3.13.8)"));
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+    streams.dispose();
+
+    // 2. Per-event subscription on PeerEventName::Closed does NOT drain buffered Candidate events,
+    //    StreamView::close() leaves, and disconnect clears closed_views AFTER ending views.
+    let (client2, sent2) = setup_connected_p2p_client(1);
+    let streams2 = Streams::new(&client2, StreamsOptions::default());
+    client2.inject_stream_test_line(1, "notifystreamstarted id=s-buf clid=5 name=Buf mode=1");
+    wait_for(|| streams2.get("s-buf").is_some()).await;
+    let s2 = streams2.clone();
+    let w = tokio::spawn(async move { s2.watch("s-buf", WatchOptions::default()).await });
+    wait_for(|| {
+        sent2
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("joinstreamrequest id=s-buf"))
+    })
+    .await;
+    client2.inject_stream_test_line(
+        1,
+        r#"notifystreamsignaling id=s-buf clid=5 json={"cmd":"iceCandidate","args":{"sdp":"cand-1","mid":"0","mLine":0}}"#,
     );
+    client2.inject_stream_test_line(
+        1,
+        "notifyrespondjoinstreamrequest id=s-buf clid=5 decision=1 offer=v=0\\r\\nm=audio\\s9 msg=",
+    );
+    let view = w.await.unwrap().unwrap();
+    // Subscribe ONLY to Closed first; Candidate must remain buffered until subscribed!
+    let mut closed_sub = view.subscribe_event(PeerEventName::Closed);
+    assert!(closed_sub.try_recv().is_err());
+    let mut cand_sub = view.subscribe_event(PeerEventName::Candidate);
+    assert!(matches!(
+        recv_within(&mut cand_sub).await,
+        PeerEvent::Candidate(IceCandidate { candidate, .. }) if candidate == "cand-1"
+    ));
 
-    // 3. Direct forget / expire_gone checks for both self_clid and active state.published entries.
-    streams.test_forget(1);
-    assert!(!streams.test_has_gone_timer(1));
+    // Disconnect clears closed_views AFTER ending views so closed_views is empty.
+    client2.trigger_stream_test_disconnect(None);
+    assert!(matches!(
+        recv_within(&mut closed_sub).await,
+        PeerEvent::Closed(PeerClosed {
+            cause: PeerCloseCause::Disconnected,
+            reason: None,
+        })
+    ));
+    assert!(!streams2.test_has_closed_views());
 
-    let synthetic_pub_info = StreamInfo {
-        id: "pub-other-clid".to_string(),
-        client_id: 99,
-        name: "SyntheticPub".to_string(),
+    // 3. PublishGuard stops an orphaned stream if the publish() future is dropped mid-await.
+    let client3 = make_client();
+    let sent3 = Arc::new(Mutex::new(Vec::new()));
+    let setup_rc = Arc::new(Mutex::new(None::<i32>));
+    let setup_rc_ref = Arc::clone(&setup_rc);
+    install_mock_server(
+        &client3,
+        Arc::clone(&sent3),
+        Arc::new(move |client, cmd, rc, _line| {
+            let cmd = cmd.to_string();
+            let setup_rc_ref = Arc::clone(&setup_rc_ref);
+            Box::pin(async move {
+                if cmd == "setupstream" {
+                    *setup_rc_ref.lock().unwrap() = Some(rc);
+                } else {
+                    tokio::spawn(async move {
+                        client.resolve_stream_test_rc(rc, None);
+                    });
+                }
+                Ok(())
+            })
+        }),
+    );
+    client3.inject_stream_test_line(
+        1,
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
+    );
+    client3.set_stream_test_connected(1);
+    let streams3 = Streams::new(&client3, StreamsOptions::default());
+    {
+        let pub_fut = streams3.publish(PublishOptions::new("Dropped"));
+        tokio::select! {
+            _ = pub_fut => panic!("publish should not resolve before server replies"),
+            _ = wait_for(|| setup_rc.lock().unwrap().is_some()) => {}
+        }
+    }
+    let rc = setup_rc.lock().unwrap().unwrap();
+    client3.inject_stream_test_line(
+        1,
+        &format!("notifystreamstarted id=drop-orphan clid=1 name=Dropped mode=1 return_code={rc}"),
+    );
+    client3.resolve_stream_test_rc(rc, None);
+    wait_for(|| {
+        sent3
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("stopstream id=drop-orphan"))
+    })
+    .await;
+
+    // 4. JoinRequest lowercase state message & ViewerPeer::send_offer warns even when closed.
+    let (client4, _sent4) = setup_connected_p2p_client(1);
+    client4.inject_stream_test_line(
+        1,
+        "channellist cid=1 pid=0 channel_order=0 channel_name=Default",
+    );
+    client4.inject_stream_test_line(
+        1,
+        "notifycliententerview cid=1 clid=40 client_unique_identifier=u-40 client_nickname=V40",
+    );
+    client4.inject_stream_test_line(1, "channellistfinished");
+    let streams4 = Streams::new(&client4, StreamsOptions::default());
+    let mut warn_sub = streams4.subscribe_event(StreamsEventName::Warning);
+    let pub4 = streams4.test_adopt_published(StreamInfo {
+        id: "p4".into(),
+        client_id: 1,
+        name: "P4".into(),
         source: Some(StreamSource::Screen),
         audio: false,
         bitrate: Some(1_500_000),
@@ -1743,21 +1911,107 @@ async fn self_published_stream_is_exempt_from_forget_and_expire_gone() {
         transport: Some(StreamTransport::P2p),
         viewer_limit: Some(0),
         viewers: Some(0),
+    });
+    let mut pub4_sub = pub4.subscribe();
+    client4.inject_stream_test_line(1, "notifyjoinstreamrequest id=p4 clid=40 msg= is_remove=0");
+    let req = match recv_within(&mut pub4_sub).await {
+        PublishedStreamEvent::Request(r) => r,
+        other => panic!("expected Request, got {other:?}"),
     };
-    let synthetic_pub = streams.test_adopt_published(synthetic_pub_info);
-    streams.test_forget(99);
-    assert!(!streams.test_has_gone_timer(99));
+    let peer = req.accept("v=0\r\nm=audio 9", "").await.unwrap();
+    let again_err = req.deny("late").await.unwrap_err();
+    assert!(
+        again_err
+            .to_string()
+            .contains("the request cannot be answered: it is accepted"),
+        "unexpected error: {again_err}"
+    );
+    peer.close().await.unwrap();
+    let closed_offer_err = peer.send_offer("v=0\r\nm=video 9").await.unwrap_err();
+    assert!(closed_offer_err.to_string().contains("the peer is closed"));
+    assert!(matches!(
+        recv_within(&mut warn_sub).await,
+        StreamsEvent::Warning(StreamWarning {
+            code: StreamWarningCode::OfferWithoutAudio,
+            ..
+        })
+    ));
+}
 
-    // Even if a gone timer entry for 99 existed, expire_gone must not end the active published stream,
-    // while still ending a non-published stream belonging to 99.
+#[tokio::test]
+async fn started_listener_can_query_streams_list_and_get_during_publish_without_deadlock() {
+    let client = make_client();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    install_mock_server(
+        &client,
+        Arc::clone(&sent),
+        Arc::new(|client, cmd, rc, _line| {
+            let cmd = cmd.to_string();
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    if cmd == "setupstream" {
+                        client.inject_stream_test_line(
+                            1,
+                            &format!(
+                                "notifystreamstarted id=s-nodl clid=1 name=NoDeadlock mode=1 return_code={rc}"
+                            ),
+                        );
+                    }
+                    client.resolve_stream_test_rc(rc, None);
+                });
+                Ok(())
+            })
+        }),
+    );
     client.inject_stream_test_line(
         1,
-        "notifystreamstarted id=remote-99 clid=99 name=R99 mode=1",
+        "initserver aclid=1 virtualserver_version=6.0.0 virtualserver_capability_extensions=STREAM_P2P",
     );
-    wait_for(|| streams.get("remote-99").is_some()).await;
-    streams.test_expire_gone_with_timer(99, 777);
-    assert!(streams.get("remote-99").is_none());
-    assert!(streams.get("pub-other-clid").is_some());
-    assert!(!synthetic_pub.ended());
-    assert!(streams.test_has_published("pub-other-clid"));
+    client.set_stream_test_connected(1);
+    let streams = Streams::new(&client, StreamsOptions::default());
+
+    let seen_in_listener = Arc::new(Mutex::new(Vec::<String>::new()));
+    let streams_for_cb = streams.clone();
+    let seen_for_cb = Arc::clone(&seen_in_listener);
+    let _unsub = streams.on(StreamsEventName::Started, move |ev| {
+        if let StreamsEvent::Started(info) = ev {
+            // Re-entrant calls into `streams.list()` and `streams.get()` must not deadlock.
+            let list = streams_for_cb.list();
+            let got = streams_for_cb.get(&info.id);
+            if list.iter().any(|s| s.id == info.id) && got.is_some() {
+                seen_for_cb.lock().unwrap().push(info.id);
+            }
+        }
+    });
+
+    // 1. Directly exercise `adopt()`'s own Started emission path (stream not yet in `infos`).
+    let direct = streams.test_adopt_published(StreamInfo {
+        id: "s-adopt".into(),
+        client_id: 1,
+        name: "DirectAdopt".into(),
+        source: Some(StreamSource::Screen),
+        audio: false,
+        bitrate: Some(1_500_000),
+        accessibility: Some(StreamAccessibility::Public),
+        transport: Some(StreamTransport::P2p),
+        viewer_limit: Some(0),
+        viewers: Some(0),
+    });
+
+    // 2. Full `publish()` flow with re-entrant `Started` listener.
+    let published = tokio::time::timeout(
+        Duration::from_secs(2),
+        streams.publish(PublishOptions::new("NoDeadlock")),
+    )
+    .await
+    .expect("publish must not deadlock when Started listener queries streams")
+    .expect("publish ok");
+
+    assert_eq!(
+        *seen_in_listener.lock().unwrap(),
+        vec!["s-adopt".to_string(), published.id().to_string()]
+    );
+    direct.stop(0).await.unwrap();
+    published.stop(0).await.unwrap();
+    streams.dispose();
 }

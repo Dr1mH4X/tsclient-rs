@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::api::build_plugin_command_line;
-use crate::types::PluginCommandTarget;
+use crate::core::api::build_plugin_command_line;
+use crate::core::types::PluginCommandTarget;
 
 use super::types::{
     BotCommand, BotCommandList, CAP_CHAT_SLASH_COMMANDS, COMMANDS_PLUGIN, ClientKind,
@@ -520,7 +520,7 @@ mod tests {
             Some(65535),
         )
         .expect("valid wire line");
-        let sent_line = crate::commands::append_return_code(&wire, i32::MAX);
+        let sent_line = crate::client::command_tracker::append_return_code(&wire, i32::MAX);
         assert!(
             sent_line.len() < MAX_PAYLOAD_BYTES,
             "escaped wire line with return_code must stay < 1024, got {}",
@@ -573,7 +573,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            crate::commands::append_return_code(&trimmed_wire, i32::MAX).len() < MAX_PAYLOAD_BYTES
+            crate::client::command_tracker::append_return_code(&trimmed_wire, i32::MAX).len() < MAX_PAYLOAD_BYTES
         );
         let Some(InboundMessage::CommandsListAck(trimmed_decoded)) =
             parse_inbound_message(COMMANDS_PLUGIN, &trimmed_json)
@@ -601,7 +601,7 @@ mod tests {
             Some(65535),
         )
         .unwrap();
-        assert!(crate::commands::append_return_code(&wire, i32::MAX).len() < MAX_PAYLOAD_BYTES);
+        assert!(crate::client::command_tracker::append_return_code(&wire, i32::MAX).len() < MAX_PAYLOAD_BYTES);
         let Some(InboundMessage::IdentityAnnounceAck(decoded)) =
             parse_inbound_message(IDENTITY_PLUGIN, &ack)
         else {

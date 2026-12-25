@@ -4,8 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use crate::client::capabilities::{ServerCapabilities, unknown_server_capabilities};
 use crate::client::{ClientHandle, ClientStatus};
-use crate::{ServerInfo, ViewStatus};
+use crate::core::command::CommandOptions;
+use crate::{AbortSignal, ViewStatus};
 
 use super::super::errors::{StreamError, StreamsUnsupportedError, is_not_connected_client_error};
 use super::super::types::{StreamEndCause, StreamsEvent};
@@ -17,32 +19,31 @@ impl StreamsInner {
         let _ = self.hub.emit(StreamsEvent::Error(error));
     }
 
-    pub(super) fn server_info(&self) -> Option<ServerInfo> {
-        self.client.upgrade()?.server_info()
+    pub(super) fn capabilities(&self) -> ServerCapabilities {
+        self.client
+            .upgrade()
+            .map(|h| h.server_capabilities())
+            .unwrap_or_else(unknown_server_capabilities)
     }
 
     pub(super) fn supported(&self) -> bool {
-        self.server_info()
-            .is_some_and(|info| info.supports_stream_p2p())
+        self.capabilities().supports_stream_p2p()
     }
 
     pub(super) fn assert_usable(&self) -> Result<(), StreamError> {
         if self.state.lock().unwrap().disposed {
             return Err(StreamError::Disposed);
         }
-        let server_info = self.server_info();
-        match server_info {
-            Some(info) if info.supports_stream_p2p() => Ok(()),
-            Some(info) => Err(StreamsUnsupportedError {
-                version: info.version,
-                extensions: info.extensions,
+        let caps = self.capabilities();
+        if caps.supports_stream_p2p() {
+            Ok(())
+        } else {
+            Err(StreamsUnsupportedError {
+                family: caps.family,
+                version: caps.version,
+                extensions: caps.extensions,
             }
-            .into()),
-            None => Err(StreamsUnsupportedError {
-                version: String::new(),
-                extensions: Vec::new(),
-            }
-            .into()),
+            .into())
         }
     }
 
@@ -50,34 +51,63 @@ impl StreamsInner {
         &self,
         cmd: &str,
         stream_id: Option<&str>,
-        timeout_ms: u64,
+        default_timeout_ms: u64,
         sent_flag: Option<&AtomicBool>,
+        options: Option<&CommandOptions>,
     ) -> Result<(), StreamError> {
+        if options
+            .and_then(|o| o.signal.as_ref())
+            .is_some_and(AbortSignal::is_aborted)
+        {
+            return Err(StreamError::Aborted);
+        }
         let Some(handle) = self.client.upgrade() else {
             return Err(StreamError::NotConnected);
         };
         handle
-            .exec_command_for_stream(cmd, timeout_ms, sent_flag)
+            .exec_command_for_stream(cmd, default_timeout_ms, sent_flag, options)
             .await
             .map(|_| ())
-            .map_err(|err| translate_stream_error(err, stream_id))
+            .map_err(|err| {
+                if options
+                    .and_then(|o| o.signal.as_ref())
+                    .is_some_and(AbortSignal::is_aborted)
+                {
+                    StreamError::Aborted
+                } else {
+                    translate_stream_error(err, stream_id)
+                }
+            })
     }
 
     pub(super) async fn stop_on_server(
         &self,
         stream_id: &str,
         reason: u32,
+        options: Option<&CommandOptions>,
     ) -> Result<(), StreamError> {
+        if options
+            .and_then(|o| o.signal.as_ref())
+            .is_some_and(AbortSignal::is_aborted)
+        {
+            return Err(StreamError::Aborted);
+        }
         let Some(handle) = self.client.upgrade() else {
             return Err(StreamError::NotConnected);
         };
         let cmd = build_stop_command(stream_id, reason)?;
         match handle
-            .exec_command_for_stream(&cmd, crate::api::CMD_TIMEOUT_MS, None)
+            .exec_command_for_stream(&cmd, crate::core::api::CMD_TIMEOUT_MS, None, options)
             .await
         {
             Ok(_) => Ok(()),
             Err(err) => {
+                if options
+                    .and_then(|o| o.signal.as_ref())
+                    .is_some_and(AbortSignal::is_aborted)
+                {
+                    return Err(StreamError::Aborted);
+                }
                 if is_not_connected_client_error(&err) {
                     return Err(StreamError::NotConnected);
                 }
@@ -95,10 +125,17 @@ impl StreamsInner {
         &self,
         stream_id: &str,
         streamer: i32,
+        options: Option<&CommandOptions>,
     ) -> Result<(), StreamError> {
         let cmd = build_join_command(stream_id, streamer, "", true)?;
         match self
-            .send_checked_command(&cmd, Some(stream_id), crate::api::CMD_TIMEOUT_MS, None)
+            .send_checked_command(
+                &cmd,
+                Some(stream_id),
+                crate::core::api::CMD_TIMEOUT_MS,
+                None,
+                options,
+            )
             .await
         {
             Ok(()) | Err(StreamError::Ended(_)) | Err(StreamError::NotConnected) => Ok(()),
@@ -179,7 +216,7 @@ impl StreamsInner {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let res = handle
-                .exec_command_for_stream(&cmd, crate::api::CMD_TIMEOUT_MS, None)
+                .exec_command_for_stream(&cmd, crate::core::api::CMD_TIMEOUT_MS, None, None)
                 .await;
             if let Some(streams) = weak.upgrade() {
                 let mut report_err = None;
@@ -257,7 +294,7 @@ impl StreamsInner {
             .collect();
         let stopped_ids: Vec<i32> = clients
             .iter()
-            .filter(|c| c.is_streaming == Some(false) && c.id != self_clid)
+            .filter(|c| c.is_streaming == Some(false))
             .map(|c| c.id)
             .collect();
 
@@ -265,16 +302,6 @@ impl StreamsInner {
             let mut state = self.state.lock().unwrap();
             for clid in &streaming_ids {
                 state.asked.remove(clid);
-            }
-        }
-        {
-            let mut state = self.state.lock().unwrap();
-            for c in &clients {
-                if c.id != self_clid
-                    && let Some(streaming) = c.is_streaming
-                {
-                    state.known_client_streaming.insert(c.id, streaming);
-                }
             }
         }
         for clid in streaming_ids {
@@ -289,15 +316,14 @@ impl StreamsInner {
     }
 
     pub(super) fn forget(self: &Arc<Self>, clid: i32) {
-        let self_clid = self.client.upgrade().map_or(0, |h| h.client_id());
-        if clid == 0 || (self_clid != 0 && clid == self_clid) {
+        if clid == 0 {
             return;
         }
         let mut state = self.state.lock().unwrap();
         state.asked.remove(&clid);
         if state.disposed
             || state.gone_timers.contains_key(&clid)
-            || !state.has_forgettable_streams_for_client(clid)
+            || !state.has_streams_for_client(clid)
         {
             return;
         }
@@ -321,7 +347,6 @@ impl StreamsInner {
     }
 
     pub(super) fn expire_gone(&self, clid: i32, token: u64) {
-        let self_clid = self.client.upgrade().map_or(0, |h| h.client_id());
         let stream_ids: Vec<String> = {
             let mut state = self.state.lock().unwrap();
             if state
@@ -332,13 +357,13 @@ impl StreamsInner {
                 return;
             }
             state.gone_timers.remove(&clid);
-            if clid == 0 || (self_clid != 0 && clid == self_clid) {
+            if clid == 0 {
                 return;
             }
             state
                 .infos
                 .values()
-                .filter(|info| info.client_id == clid && !state.published.contains_key(&info.id))
+                .filter(|info| info.client_id == clid)
                 .map(|info| info.id.clone())
                 .collect()
         };

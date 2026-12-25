@@ -6,18 +6,21 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 use crate::Error;
-use crate::command::parse_command;
-use crate::commands;
-use crate::connection_info::build_set_connection_info;
-use crate::errors::{HandshakeError, RemovedError};
-use crate::helpers::split_command_rows;
-use crate::notifications::{NotificationResult, handle_notification};
-use crate::transfer::FtNotification;
-use crate::transport::{Packet, PacketSender, PacketType};
-use crate::types::{
-    ClientStatus, DisconnectedEvent, Event, EventHandler, KickedEvent, ViewReadyEvent, VoiceData,
+use crate::client::command_tracker as commands;
+use crate::client::connection_info::build_set_connection_info;
+use crate::client::diagnostics::{IncomingTrace, incoming_channel};
+use crate::client::trace::HandshakeStage;
+use crate::client::transport::{Packet, PacketSender, PacketType};
+use crate::client::view;
+use crate::core::command::parse_command;
+use crate::core::errors::{ErrorCode, HandshakeError, RemovedError};
+use crate::core::helpers::split_command_rows;
+use crate::core::notifications::{NotificationResult, handle_notification};
+use crate::core::types::{
+    ClientStatus, DisconnectedEvent, Event, EventHandler, KickedEvent, NotificationEvent,
+    ViewReadyEvent, VoiceData,
 };
-use crate::view;
+use crate::file::classic::transfer::FtNotification;
 
 use super::{Client, ClientInner};
 
@@ -40,76 +43,109 @@ impl Client {
                 let close_rx = std::mem::replace(&mut i.close_rx, cr);
                 (packet_rx, close_rx)
             };
+            let puzzle_abort = crate::core::types::AbortSignal::new();
 
             loop {
                 tokio::select! {
                     biased;
                     Some(packet) = packet_rx.recv() => {
-                        let (pending, ended) = {
+                        let mut async_puzzle: Option<(crate::client::crypto::Crypt, Vec<u8>, u32, u64)> = None;
+                        let ended = {
                             let mut i = inner.lock().unwrap();
                             i.defer_events = true;
-                            i.process_packet(&sender, packet);
-                            let pending = if i.pending_disconnect {
-                                i.pending_disconnect = false;
-                                Some(i.pending_disconnect_error.take())
+                            if crate::client::transport::packet_type(&packet) == Some(PacketType::Init1)
+                                && !i.crypt.crypto_init_complete
+                                && packet.data.first() == Some(&3)
+                            {
+                                match crate::client::handshake::crypt_handshake::prepare_step3_challenge(
+                                    &mut i.crypt,
+                                    &packet.data,
+                                ) {
+                                    Ok(crate::client::handshake::crypt_handshake::Step3Preparation::Ignore) => {}
+                                    Ok(crate::client::handshake::crypt_handshake::Step3Preparation::Cached(resp)) => {
+                                        sender.set_crypt(i.crypt.clone());
+                                        sender.send_packet(PacketType::Init1, resp, 0);
+                                        if let Some(ref mut trace) = i.attempt_trace {
+                                            trace.stage = HandshakeStage::PuzzleAnswered;
+                                        }
+                                    }
+                                    Ok(crate::client::handshake::crypt_handshake::Step3Preparation::Solve { level }) => {
+                                        if let Some(ref mut trace) = i.attempt_trace {
+                                            trace.stage = HandshakeStage::PuzzleSolving;
+                                        }
+                                        async_puzzle = Some((i.crypt.clone(), packet.data.clone(), level, i.connection_epoch));
+                                    }
+                                    Err(err) => {
+                                        i.fail_connection(err, Some(&sender));
+                                    }
+                                }
                             } else {
-                                None
-                            };
-                            (pending, i.status == ClientStatus::Disconnected)
+                                i.process_packet(&sender, packet);
+                            }
+                            i.status == ClientStatus::Disconnected && i.goodbye_answered.is_none()
                         };
                         Self::flush_deferred_events(&inner, &final_event_handler);
-                        if ended {
-                            break;
+                        if let Some((crypt_snapshot, challenge_data, level, epoch)) = async_puzzle {
+                            let inner_c = Arc::clone(&inner);
+                            let ev_c = Arc::clone(&final_event_handler);
+                            let sender_c = sender.clone();
+                            let abort_c = puzzle_abort.clone();
+                            tokio::spawn(async move {
+                                let started = std::time::Instant::now();
+                                let res = crypt_snapshot
+                                    .solve_rsa_challenge_async(
+                                        &challenge_data,
+                                        1,
+                                        level,
+                                        Some(&abort_c),
+                                    )
+                                    .await;
+                                let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                let mut need_flush = false;
+                                {
+                                    let mut i = inner_c.lock().unwrap();
+                                    if i.connection_epoch == epoch
+                                        && !i.crypt.crypto_init_complete
+                                        && i.status == ClientStatus::Connecting
+                                    {
+                                        i.crypt.solving_init1_challenge = false;
+                                        match res {
+                                            Ok(y) => {
+                                                let resp = crate::client::handshake::crypt_handshake::finish_init1_step4_packet(
+                                                    &mut i.crypt,
+                                                    &challenge_data,
+                                                    &y,
+                                                    level,
+                                                    duration_ms,
+                                                );
+                                                sender_c.set_crypt(i.crypt.clone());
+                                                sender_c.send_packet(PacketType::Init1, resp, 0);
+                                                if let Some(ref mut trace) = i.attempt_trace {
+                                                    trace.stage = HandshakeStage::PuzzleAnswered;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                if !abort_c.is_aborted() {
+                                                    i.defer_events = true;
+                                                    i.fail_connection(err, Some(&sender_c));
+                                                    need_flush = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if need_flush {
+                                    Client::flush_deferred_events(&inner_c, &ev_c);
+                                }
+                            });
                         }
-                        if let Some(cause) = pending {
-                            let was_connected = {
-                                let mut i = inner.lock().unwrap();
-                                if i.status == ClientStatus::Disconnected {
-                                    None
-                                } else {
-                                    let was_connected = i.status == ClientStatus::Connected;
-                                    i.status = ClientStatus::Disconnected;
-                                    i.current_attempt_is_reconnect = false;
-                                    i.connection_epoch = i.connection_epoch.wrapping_add(1);
-                                    i.cmd_track.reset(cause.clone().unwrap_or(Error::NotConnected));
-                                    i.defer_events = true;
-                                    i.view.write().unwrap().end(cause.clone());
-                                    i.announce_view_changed();
-                                    i.reset_session_metadata();
-                                    Some(was_connected)
-                                }
-                            };
-                            Self::flush_deferred_events(&inner, &final_event_handler);
-                            let Some(was_connected) = was_connected else {
-                                break;
-                            };
-                            if was_connected {
-                                let cmd_sender = sender.create_command_sender();
-                                cmd_sender(b"clientdisconnect reasonmsg=Shutdown".to_vec());
-                            }
-                            sender.close();
-                            {
-                                let mut i = inner.lock().unwrap();
-                                let retry_cause = cause
-                                    .clone()
-                                    .unwrap_or_else(|| Error::Teamspeak("connection closed".into()));
-                                i.cached_retry_answer = None;
-                                let next_attempt = i.loop_attempt + 1;
-                                let will_reconnect =
-                                    i.evaluate_will_reconnect(&retry_cause, next_attempt);
-                                i.last_drop = Some(retry_cause.clone());
-                                i.emit_disconnected(DisconnectedEvent {
-                                    error: cause,
-                                    will_reconnect,
-                                });
-                                if will_reconnect {
-                                    i.maybe_spawn_reconnect(retry_cause);
-                                }
-                            }
+                        if ended {
+                            puzzle_abort.abort();
                             break;
                         }
                     }
                     Some(err) = close_rx.recv() => {
+                        puzzle_abort.abort();
                         {
                             let mut i = inner.lock().unwrap();
                             i.defer_events = true;
@@ -118,7 +154,10 @@ impl Client {
                         Self::flush_deferred_events(&inner, &final_event_handler);
                         break;
                     }
-                    else => break,
+                    else => {
+                        puzzle_abort.abort();
+                        break;
+                    }
                 }
             }
         })
@@ -129,7 +168,7 @@ impl ClientInner {
     // ---- Packet processing -------------------------------------------------------
 
     pub(super) fn process_packet(&mut self, sender: &PacketSender, p: Packet) {
-        let Some(p_type) = crate::transport::packet_type(&p) else {
+        let Some(p_type) = crate::client::transport::packet_type(&p) else {
             return;
         };
         match p_type {
@@ -137,10 +176,14 @@ impl ClientInner {
                 if self.crypt.crypto_init_complete {
                     return;
                 }
-                match crate::handshake::process_init1(&mut self.crypt, Some(&p.data)) {
+                let step = p.data.first().copied().unwrap_or(0x7f);
+                match crate::client::handshake::process_init1(&mut self.crypt, Some(&p.data)) {
                     Ok(Some(response)) => {
                         sender.set_crypt(self.crypt.clone());
                         sender.send_packet(PacketType::Init1, response, 0);
+                        if let Some(ref mut trace) = self.attempt_trace {
+                            trace.init1_step = if step == 0x7f { -1 } else { step as i16 };
+                        }
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -170,7 +213,10 @@ impl ClientInner {
         whisper: bool,
         received_at: std::time::Instant,
     ) {
-        if self.event_handlers.voice_data.is_empty() && self.event_middlewares.is_empty() {
+        if self.event_handlers.voice_data.is_empty()
+            && self.event_handlers.voice_iterators.is_empty()
+            && self.event_middlewares.is_empty()
+        {
             return;
         }
 
@@ -242,6 +288,31 @@ impl ClientInner {
                 continue;
             }
 
+            if incoming_channel().has_subscribers() {
+                incoming_channel().publish(&IncomingTrace {
+                    command: cmd.name.clone(),
+                    client_id: self.clid,
+                    address: self.addr.clone(),
+                });
+            }
+
+            // A nameless row carries data only (e.g., command response row).
+            if cmd.name.is_empty() {
+                if !cmd.params.is_empty() {
+                    self.cmd_track.buffer(cmd.params);
+                }
+                continue;
+            }
+
+            // The server answers our goodbye by announcing that we left (not with an error line).
+            if cmd.name == "notifyclientleftview"
+                && self.clid != 0
+                && cmd.params.get("clid").map(String::as_str) == Some(&self.clid.to_string())
+                && let Some(tx) = self.goodbye_answered.take()
+            {
+                let _ = tx.send(());
+            }
+
             if cmd.name.starts_with("notify") {
                 if cmd.name == "notifyconnectioninforequest" {
                     self.answer_connection_info_request(sender);
@@ -301,6 +372,14 @@ impl ClientInner {
                         self.process_notification_result(other, sender);
                     }
                 }
+                if self.event_handlers.has_notification_listeners()
+                    || !self.event_middlewares.is_empty()
+                {
+                    self.dispatch_event(Event::Notification(NotificationEvent {
+                        name: cmd.name.clone(),
+                        params: cmd.params.clone(),
+                    }));
+                }
                 continue;
             }
 
@@ -308,7 +387,7 @@ impl ClientInner {
                 "clientinitiv" => {
                     if !self.crypt.crypto_init_complete {
                         if let Err(err) =
-                            crate::handshake::handle_handshake_init_iv(self, sender, &cmd.params)
+                            crate::client::handshake::handle_handshake_init_iv(self, sender, &cmd.params)
                         {
                             self.fail_connection(err, Some(sender));
                             return;
@@ -318,7 +397,7 @@ impl ClientInner {
                 "initivexpand2" => {
                     if !self.crypt.crypto_init_complete {
                         if let Err(err) =
-                            crate::handshake::handle_handshake_expand2(self, sender, &cmd.params)
+                            crate::client::handshake::handle_handshake_expand2(self, sender, &cmd.params)
                         {
                             self.fail_connection(err, Some(sender));
                             return;
@@ -328,7 +407,7 @@ impl ClientInner {
                 "initserver" => {
                     if self.status == ClientStatus::Connecting && self.crypt.crypto_init_complete {
                         if let Err(err) =
-                            crate::handshake::handle_init_server(self, sender, &cmd.params)
+                            crate::client::handshake::handle_init_server(self, sender, &cmd.params)
                         {
                             self.fail_connection(err, Some(sender));
                             return;
@@ -336,10 +415,15 @@ impl ClientInner {
                     }
                 }
                 "channellist" => {
+                    if let Some(ref mut trace) = self.attempt_trace
+                        && !trace.welcome_done
+                    {
+                        trace.channels += 1;
+                    }
                     if let Some(channel) = view::parse_channel(&cmd.params) {
                         self.view.write().unwrap().collect_channel(channel);
                     }
-                    self.cmd_track.buffer(cmd.params.clone());
+                    self.cmd_track.buffer_named("channellist", cmd.params.clone());
                 }
                 "channellistfinished" => {
                     if self.status == ClientStatus::Connected {
@@ -348,24 +432,24 @@ impl ClientInner {
                             self.dispatch_event(Event::ViewReady(ViewReadyEvent { revision }));
                         }
                         self.cmd_track.signal_welcome_complete();
+                        self.mark_welcome_done();
                     }
                 }
                 "error" => {
                     self.handle_error(&cmd.params, sender);
                 }
                 _ => {
-                    let params = if cmd.name.contains('=') {
+                    if cmd.name.contains('=') {
                         let eq_idx = cmd.name.find('=').unwrap();
-                        let k = crate::command::unescape(&cmd.name[..eq_idx]);
-                        let v = crate::command::unescape(&cmd.name[eq_idx + 1..]);
+                        let k = crate::core::command::unescape(&cmd.name[..eq_idx]);
+                        let v = crate::core::command::unescape(&cmd.name[eq_idx + 1..]);
                         let mut p = HashMap::new();
                         p.insert(k, v);
                         p.extend(cmd.params);
-                        p
+                        self.cmd_track.buffer(p);
                     } else {
-                        cmd.params
-                    };
-                    self.cmd_track.buffer(params);
+                        self.cmd_track.buffer_named(&cmd.name, cmd.params);
+                    }
                 }
             }
         }
@@ -393,8 +477,6 @@ impl ClientInner {
 
     pub(super) fn handle_error(&mut self, params: &HashMap<String, String>, sender: &PacketSender) {
         let (err, rc) = commands::parse_server_error(params);
-        let id = params.get("id").map(|s| s.as_str()).unwrap_or("0");
-        let banned_error = (id == "3329").then(|| err.clone()).flatten();
         match rc {
             Some(rc) => self.cmd_track.resolve(rc, err.clone()),
             // Reply to a command sent without `return_code`: it contributed no
@@ -403,19 +485,23 @@ impl ClientInner {
         }
 
         // A server error before the handshake finishes fails the connection attempt immediately.
-        if let Some(connect_err) = err
+        if let Some(connect_err) = err.clone()
             && self.status == ClientStatus::Connecting
         {
             self.fail_connection(connect_err, Some(sender));
             return;
         }
 
-        if id == "3329" && self.status == ClientStatus::Connected {
-            self.pending_disconnect_error = banned_error;
-            // JS: `setImmediate(() => this.disconnect().catch(() => {}))`
-            // Defer the disconnect to after process_packet returns and the
-            // inner lock is released. The bg task checks this flag.
-            self.pending_disconnect = true;
+        // Banned while connected (code 3329): close immediately via removed-by-server path
+        // without sending `clientdisconnect` (matching JS `#removedByServer`).
+        if let Some(ref server_err) = err
+            && server_err.server_error_code() == Some(ErrorCode::ConnectFailedBanned as u32)
+            && self.status == ClientStatus::Connected
+        {
+            self.logger
+                .warn("banned by the server, closing the connection", &[]);
+            self.handle_connection_closed(Some(server_err.clone()));
+            sender.close();
         }
     }
 
@@ -433,10 +519,20 @@ impl ClientInner {
         );
         let throttle = Arc::clone(&self.throttle);
         let final_cmd_handler = Arc::clone(&self.final_cmd_handler);
+        let final_line_sender = self.final_line_sender.clone();
         let weak_inner = self.self_weak.clone();
         let logger = Arc::clone(&self.logger);
         tokio::spawn(async move {
             let send_result: Result<(), Error> = async {
+                if let Some(line_sender) = final_line_sender {
+                    crate::client::commands::send_no_wait_through_line_chain(
+                        &line_sender,
+                        line,
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 throttle.lock().await.wait(None).await?;
                 let still_connected = weak_inner
                     .upgrade()
@@ -606,6 +702,8 @@ impl ClientInner {
         self.current_attempt_is_reconnect = false;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         let reset_err = err.clone().unwrap_or(Error::NotConnected);
+        self.last_disconnect_error = Some(reset_err.clone());
+        self.session_down.abort_with_reason("not connected");
         self.cmd_track.reset(reset_err);
         {
             self.view.write().unwrap().end(err.clone());
@@ -613,6 +711,7 @@ impl ClientInner {
         self.announce_view_changed();
         self.reset_session_metadata();
         let cause = err.unwrap_or_else(|| Error::Teamspeak("connection closed".into()));
+        self.end_session_trace(Some(cause.clone()));
         self.cached_retry_answer = None;
         let next_attempt = self.loop_attempt + 1;
         let will_reconnect = self.evaluate_will_reconnect(&cause, next_attempt);
@@ -630,6 +729,8 @@ impl ClientInner {
         if self.status == ClientStatus::Connected {
             return;
         }
+        let client_ek_pending = sender.is_some_and(PacketSender::client_ek_pending);
+        self.emit_attempt_failed(&err, client_ek_pending);
         self.cmd_track.reset(err.clone());
         for (_, waker) in self.connected_wakers.drain(..) {
             let _ = waker.send(Err(err.clone()));
@@ -640,6 +741,8 @@ impl ClientInner {
         self.status = ClientStatus::Disconnected;
         self.current_attempt_is_reconnect = false;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
+        self.last_disconnect_error = Some(err.clone());
+        self.session_down.abort_with_reason("not connected");
         if let Some(sender) = sender {
             sender.close();
         }

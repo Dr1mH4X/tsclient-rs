@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
-use crate::types::{PluginCommandEvent, PluginCommandTarget};
+use crate::core::types::{PluginCommandEvent, PluginCommandTarget};
 
 use super::codec::{
     InboundMessage, effective_identity, encode_commands_ack, encode_commands_req,

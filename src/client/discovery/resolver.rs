@@ -1,0 +1,776 @@
+//! SRV / TSDNS / nickname address resolver — mirrors `teamspeak-js/src/client/discovery/resolver.ts`.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hickory_resolver::TokioResolver;
+use hickory_resolver::config::{GOOGLE, ResolverConfig, ResolverOpts};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::rr::RData;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::Error;
+use crate::core::errors::InvalidAddressError;
+use crate::core::helpers::split_host_port as split_host_port_str;
+use crate::core::types::{AbortSignal, AddrResolver, ResolveSource, ResolvedAddr};
+
+const TS_DEFAULT_PORT: u16 = 9987;
+const TS_DNS_DEFAULT_PORT: u16 = 41144;
+const PORT_PLACEHOLDER: &str = ":$PORT";
+const NICKNAME_LOOKUP_URL: &str = "https://named.myteamspeak.com/lookup";
+const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Total resolution budget before falling back to `Direct` (10 seconds, matching JS `RESOLVE_BUDGET_MS`).
+pub const RESOLVE_BUDGET_MS: u64 = 10_000;
+
+/// Single TSDNS server timeout (3 seconds, matching JS `TSDNS_TIMEOUT_MS`).
+const TSDNS_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Maximum bytes read from a TSDNS server or nickname service (8 KiB, matching JS `MAX_DISCOVERY_RESPONSE`).
+pub const MAX_DISCOVERY_RESPONSE: usize = 8 * 1024;
+
+/// An SRV record, mirroring `teamspeak-js` `SrvRecord`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrvRecord {
+    pub name: String,
+    pub port: u16,
+    pub priority: u16,
+    pub weight: u16,
+}
+
+/// Custom SRV lookup function signature for [`ResolverOptions`].
+pub type SrvLookupFn = Arc<
+    dyn Fn(String, Option<AbortSignal>) -> Pin<Box<dyn Future<Output = Result<Vec<SrvRecord>, Error>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Configuration for [`Resolver`], mirroring `teamspeak-js` `ResolverOptions`.
+#[derive(Clone, Default)]
+pub struct ResolverOptions {
+    /// Look dot-less names up at `named.myteamspeak.com`; defaults to `false` (opt-in).
+    pub nickname_lookup: bool,
+    /// Optional custom `http:` or `https:` nickname lookup endpoint URL.
+    pub nickname_service: Option<String>,
+    /// Optional custom SRV lookup function.
+    pub resolve_srv: Option<SrvLookupFn>,
+    /// Optional custom `reqwest::Client` for nickname lookups.
+    pub http_client: Option<reqwest::Client>,
+}
+
+impl std::fmt::Debug for ResolverOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolverOptions")
+            .field("nickname_lookup", &self.nickname_lookup)
+            .field("nickname_service", &self.nickname_service)
+            .field("resolve_srv", &self.resolve_srv.as_ref().map(|_| "<fn>"))
+            .field("http_client", &self.http_client.as_ref().map(|_| "<client>"))
+            .finish()
+    }
+}
+
+pub(crate) fn is_ip_address(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().is_ok()
+}
+
+pub(crate) fn split_host_port(addr: &str) -> (&str, u16) {
+    let (host, port_str) = split_host_port_str(addr, "9987");
+    let port = port_str.parse::<u16>().unwrap_or(TS_DEFAULT_PORT);
+    (host, port)
+}
+
+pub(crate) fn join_host_port(host: &str, port: u16) -> String {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+fn get_domain_list(host: &str) -> Vec<String> {
+    let parts: Vec<&str> = host.split('.').collect();
+    let mut list = Vec::new();
+    for i in 0..parts.len().saturating_sub(1) {
+        list.push(parts[i..].join("."));
+    }
+    list.truncate(3);
+    list
+}
+
+/// Normalize TSDNS target entries: replace `:$PORT` with `port` and default bare hosts to `:9987`.
+pub fn normalize_tsdns_entries(entries: &[String], port: u16) -> Vec<String> {
+    entries
+        .iter()
+        .map(|entry| {
+            if let Some(prefix) = entry.strip_suffix(PORT_PLACEHOLDER) {
+                let (host, _) = split_host_port_str(prefix, "9987");
+                join_host_port(host, port)
+            } else {
+                let (host, p) = split_host_port(entry);
+                join_host_port(host, p)
+            }
+        })
+        .collect()
+}
+
+/// Order SRV records per RFC 2782: ascending priority, then weighted random selection
+/// within each priority (weight 0 records follow weighted records in original order).
+pub fn order_srv_records<F>(records: &[SrvRecord], mut random: F) -> Vec<SrvRecord>
+where
+    F: FnMut() -> f64,
+{
+    let mut by_priority: std::collections::BTreeMap<u16, Vec<SrvRecord>> =
+        std::collections::BTreeMap::new();
+    for record in records {
+        by_priority
+            .entry(record.priority)
+            .or_default()
+            .push(record.clone());
+    }
+
+    let mut ordered = Vec::with_capacity(records.len());
+    for (_priority, group) in by_priority {
+        let mut weighted: Vec<SrvRecord> = group.iter().filter(|r| r.weight > 0).cloned().collect();
+        let unweighted: Vec<SrvRecord> = group.into_iter().filter(|r| r.weight == 0).collect();
+        let mut sum: u64 = weighted.iter().map(|r| u64::from(r.weight)).sum();
+        while !weighted.is_empty() {
+            let target = random().clamp(0.0, 0.999_999_999) * (sum as f64);
+            let mut running = 0u64;
+            let mut pick = weighted.len() - 1;
+            for (i, rec) in weighted.iter().enumerate() {
+                running += u64::from(rec.weight);
+                if (running as f64) > target {
+                    pick = i;
+                    break;
+                }
+            }
+            let chosen = weighted.remove(pick);
+            sum = sum.saturating_sub(u64::from(chosen.weight));
+            ordered.push(chosen);
+        }
+        ordered.extend(unweighted);
+    }
+    ordered
+}
+
+fn validate_nickname_service_url(raw: &str) -> Result<reqwest::Url, Error> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|_| Error::Teamspeak(format!("nicknameService is not a URL: {raw}")))?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(Error::Teamspeak(format!(
+            "nicknameService is an http: or https: URL, not {}:",
+            url.scheme()
+        )));
+    }
+    Ok(url)
+}
+
+async fn resolve_nickname(
+    nickname: &str,
+    service: &reqwest::Url,
+    http_client: &reqwest::Client,
+    signal: Option<&AbortSignal>,
+) -> Option<String> {
+    let mut url = service.clone();
+    url.query_pairs_mut().append_pair("name", nickname);
+
+    let fetch = async {
+        let mut response = http_client.get(url).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let mut buf = Vec::new();
+        while buf.len() < MAX_DISCOVERY_RESPONSE {
+            match response.chunk().await.ok()? {
+                Some(chunk) => {
+                    let take = (MAX_DISCOVERY_RESPONSE - buf.len()).min(chunk.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                None => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let line = text.lines().next()?.trim().to_string();
+        if line.is_empty() { None } else { Some(line) }
+    };
+
+    match signal {
+        Some(sig) => {
+            if sig.is_aborted() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = sig.wait_for_abort() => None,
+                r = fetch => r,
+            }
+        }
+        None => fetch.await,
+    }
+}
+
+struct CachedResult {
+    addrs: Vec<ResolvedAddr>,
+    expires_at: Instant,
+}
+
+pub struct Resolver {
+    cache: Mutex<HashMap<String, CachedResult>>,
+    dns: TokioResolver,
+    nickname_lookup: bool,
+    nickname_service: reqwest::Url,
+    resolve_srv: Option<SrvLookupFn>,
+    http_client: reqwest::Client,
+}
+
+impl Default for Resolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Resolver {
+    fn new_dns_resolver() -> TokioResolver {
+        // Prefer system DNS (handles local/LAN/split-horizon DNS), falling back to Google DNS.
+        if let Ok(builder) = TokioResolver::builder_tokio() {
+            if let Ok(resolver) = builder.build() {
+                return resolver;
+            }
+        }
+        TokioResolver::builder_with_config(
+            ResolverConfig::udp_and_tcp(&GOOGLE),
+            TokioRuntimeProvider::default(),
+        )
+        .with_options(ResolverOpts::default())
+        .build()
+        .expect("default DNS resolver configuration must be valid")
+    }
+
+    /// Create a default resolver (`nickname_lookup: false`, system DNS).
+    pub fn new() -> Self {
+        Self::with_options(ResolverOptions::default())
+            .expect("default ResolverOptions must be valid")
+    }
+
+    /// Create a resolver with custom [`ResolverOptions`], validating `nickname_service` URL.
+    pub fn with_options(options: ResolverOptions) -> Result<Self, Error> {
+        let nickname_service = validate_nickname_service_url(
+            options
+                .nickname_service
+                .as_deref()
+                .unwrap_or(NICKNAME_LOOKUP_URL),
+        )?;
+        let http_client = match options.http_client {
+            Some(c) => c,
+            None => reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|e| Error::Teamspeak(e.to_string()))?,
+        };
+        Ok(Self {
+            cache: Mutex::new(HashMap::new()),
+            dns: Self::new_dns_resolver(),
+            nickname_lookup: options.nickname_lookup,
+            nickname_service,
+            resolve_srv: options.resolve_srv,
+            http_client,
+        })
+    }
+
+    fn get_valid_cache(&self, key: &str) -> Option<Vec<ResolvedAddr>> {
+        let guard = self.cache.lock().ok()?;
+        let entry = guard.get(key)?;
+        if Instant::now() > entry.expires_at {
+            return None;
+        }
+        Some(entry.addrs.clone())
+    }
+
+    fn set_cache(&self, key: String, addrs: Vec<ResolvedAddr>) -> Vec<ResolvedAddr> {
+        let expires_at = Instant::now() + CACHE_TTL;
+        let result: Vec<ResolvedAddr> = addrs
+            .into_iter()
+            .map(|r| ResolvedAddr {
+                addr: r.addr,
+                source: r.source,
+                expiry: expires_at,
+            })
+            .collect();
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.insert(
+                key,
+                CachedResult {
+                    addrs: result.clone(),
+                    expires_at,
+                },
+            );
+        }
+        result
+    }
+
+    async fn lookup_srv_records(
+        &self,
+        name: &str,
+        signal: Option<&AbortSignal>,
+    ) -> Option<Vec<SrvRecord>> {
+        let fut = async {
+            if let Some(custom) = &self.resolve_srv {
+                custom(name.to_string(), signal.cloned()).await.ok()
+            } else {
+                let response = self.dns.srv_lookup(name.to_string()).await.ok()?;
+                let records: Vec<SrvRecord> = response
+                    .answers()
+                    .iter()
+                    .filter_map(|record| {
+                        let RData::SRV(srv) = &record.data else {
+                            return None;
+                        };
+                        Some(SrvRecord {
+                            name: srv.target.to_string().trim_end_matches('.').to_string(),
+                            port: srv.port,
+                            priority: srv.priority,
+                            weight: srv.weight,
+                        })
+                    })
+                    .collect();
+                Some(records)
+            }
+        };
+
+        let records = match signal {
+            Some(sig) => {
+                if sig.is_aborted() {
+                    return None;
+                }
+                tokio::select! {
+                    biased;
+                    _ = sig.wait_for_abort() => return None,
+                    r = fut => r?,
+                }
+            }
+            None => fut.await?,
+        };
+        if records.is_empty() {
+            None
+        } else {
+            Some(order_srv_records(&records, rand::random::<f64>))
+        }
+    }
+
+    async fn resolve_srv(
+        &self,
+        host: &str,
+        signal: Option<&AbortSignal>,
+    ) -> Option<Vec<ResolvedAddr>> {
+        let lookup_name = format!("_ts3._udp.{host}");
+        let ordered = self.lookup_srv_records(&lookup_name, signal).await?;
+        let expiry = Instant::now() + CACHE_TTL;
+        Some(
+            ordered
+                .into_iter()
+                .map(|srv| ResolvedAddr {
+                    addr: join_host_port(srv.name.trim_end_matches('.'), srv.port),
+                    source: ResolveSource::SRV.as_str().to_string(),
+                    expiry,
+                })
+                .collect(),
+        )
+    }
+
+    async fn resolve_tsdns_srv(
+        &self,
+        domains: &[String],
+        query_host: &str,
+        port: u16,
+        signal: Option<&AbortSignal>,
+    ) -> Vec<String> {
+        for domain in domains {
+            if signal.is_some_and(AbortSignal::is_aborted) {
+                return Vec::new();
+            }
+            let lookup_name = format!("_tsdns._tcp.{domain}");
+            let Some(ordered) = self.lookup_srv_records(&lookup_name, signal).await else {
+                continue;
+            };
+            for srv in ordered {
+                let tsdns_addr = join_host_port(srv.name.trim_end_matches('.'), srv.port);
+                if let Ok(entries) = lookup_tsdns_all(&tsdns_addr, query_host, signal).await {
+                    let normalized = normalize_tsdns_entries(&entries, port);
+                    if !normalized.is_empty() {
+                        return normalized;
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    async fn resolve_tsdns_direct(
+        domains: &[String],
+        query_host: &str,
+        port: u16,
+        signal: Option<&AbortSignal>,
+    ) -> Vec<String> {
+        if domains.is_empty() {
+            return Vec::new();
+        }
+        let mut handles = Vec::with_capacity(domains.len());
+        for domain in domains {
+            let tsdns_addr = join_host_port(domain, TS_DNS_DEFAULT_PORT);
+            let qhost = query_host.to_string();
+            let sig = signal.cloned();
+            handles.push(tokio::spawn(async move {
+                match lookup_tsdns_all(&tsdns_addr, &qhost, sig.as_ref()).await {
+                    Ok(entries) => normalize_tsdns_entries(&entries, port),
+                    Err(_) => Vec::new(),
+                }
+            }));
+        }
+        for handle in handles {
+            if let Ok(entries) = handle.await {
+                if !entries.is_empty() {
+                    return entries;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn resolve_inner<'a>(
+        &'a self,
+        addr: &'a str,
+        signal: Option<&'a AbortSignal>,
+        allow_nicknames: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ResolvedAddr>, Error>> + Send + 'a>> {
+        Box::pin(async move {
+            check_aborted(signal)?;
+
+            if let Some(cached) = self.get_valid_cache(addr) {
+                return Ok(cached);
+            }
+
+            let (host, port) = split_host_port(addr);
+
+            if is_ip_address(host) {
+                return Ok(vec![ResolvedAddr {
+                    addr: join_host_port(host, port),
+                    source: ResolveSource::Direct.as_str().to_string(),
+                    expiry: Instant::now(),
+                }]);
+            }
+
+            if allow_nicknames
+                && self.nickname_lookup
+                && !host.contains('.')
+                && host != "localhost"
+            {
+                let nick =
+                    resolve_nickname(host, &self.nickname_service, &self.http_client, signal).await;
+                check_aborted(signal)?;
+                if let Some(nick_addr) = nick {
+                    return self.resolve_inner(&nick_addr, signal, false).await;
+                }
+            }
+
+            if let Some(srv_results) = self.resolve_srv(host, signal).await {
+                return Ok(self.set_cache(addr.to_string(), srv_results));
+            }
+            check_aborted(signal)?;
+
+            let domain_list = get_domain_list(host);
+
+            let tsdns_srv = self
+                .resolve_tsdns_srv(&domain_list, host, port, signal)
+                .await;
+            check_aborted(signal)?;
+            if !tsdns_srv.is_empty() {
+                let now = Instant::now();
+                return Ok(self.set_cache(
+                    addr.to_string(),
+                    tsdns_srv
+                        .into_iter()
+                        .map(|a| ResolvedAddr {
+                            addr: a,
+                            source: ResolveSource::TSDNSSRV.as_str().to_string(),
+                            expiry: now,
+                        })
+                        .collect(),
+                ));
+            }
+
+            let tsdns_direct =
+                Self::resolve_tsdns_direct(&domain_list, host, port, signal).await;
+            check_aborted(signal)?;
+            if !tsdns_direct.is_empty() {
+                let now = Instant::now();
+                return Ok(self.set_cache(
+                    addr.to_string(),
+                    tsdns_direct
+                        .into_iter()
+                        .map(|a| ResolvedAddr {
+                            addr: a,
+                            source: ResolveSource::TSDNSDirect.as_str().to_string(),
+                            expiry: now,
+                        })
+                        .collect(),
+                ));
+            }
+
+            check_aborted(signal)?;
+            let fallback = vec![ResolvedAddr {
+                addr: join_host_port(host, port),
+                source: ResolveSource::Direct.as_str().to_string(),
+                expiry: Instant::now(),
+            }];
+            Ok(self.set_cache(addr.to_string(), fallback))
+        })
+    }
+}
+
+fn check_aborted(signal: Option<&AbortSignal>) -> Result<(), Error> {
+    if let Some(sig) = signal {
+        if sig.is_aborted() {
+            return Err(Error::Teamspeak(
+                sig.reason().unwrap_or_else(|| "aborted".to_string()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_tsdns_answer(bytes: &[u8]) -> Vec<String> {
+    let line = String::from_utf8_lossy(bytes).trim().to_string();
+    if line.is_empty() || line == "404" || line == "errors" {
+        Vec::new()
+    } else {
+        line.split_whitespace().map(str::to_string).collect()
+    }
+}
+
+/// Query a TSDNS server for `query_host` and return all reported targets (`Vec<String>`),
+/// matching `teamspeak-js` `lookupTSDNS` (3s timeout, 8 KiB response cap, IPv4+IPv6, EOF `404` check).
+pub async fn lookup_tsdns_all(
+    tsdns_addr: &str,
+    query_host: &str,
+    signal: Option<&AbortSignal>,
+) -> Result<Vec<String>, Error> {
+    check_aborted(signal)?;
+    let (host, port_str) = split_host_port_str(tsdns_addr, "41144");
+    let port = port_str.parse::<u16>().unwrap_or(TS_DNS_DEFAULT_PORT);
+    let host_owned = host.to_string();
+    let qhost = query_host.to_string();
+    let server_label = tsdns_addr.to_string();
+
+    let work = async move {
+        let mut stream = tokio::net::TcpStream::connect((host_owned.as_str(), port))
+            .await
+            .map_err(|e| Error::Teamspeak(e.to_string()))?;
+
+        stream
+            .write_all(format!("{qhost}\n").as_bytes())
+            .await
+            .map_err(|e| Error::Teamspeak(e.to_string()))?;
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut read_buf = [0u8; 1024];
+        loop {
+            let n = stream
+                .read(&mut read_buf)
+                .await
+                .map_err(|e| Error::Teamspeak(e.to_string()))?;
+            if n == 0 {
+                return Ok(parse_tsdns_answer(&buf));
+            }
+            buf.extend_from_slice(&read_buf[..n]);
+            if let Some(nl_idx) = buf.iter().position(|&b| b == b'\n') {
+                if nl_idx < MAX_DISCOVERY_RESPONSE {
+                    return Ok(parse_tsdns_answer(&buf[..nl_idx]));
+                }
+            }
+            if buf.len() >= MAX_DISCOVERY_RESPONSE {
+                return Err(Error::Teamspeak(format!(
+                    "the TSDNS server {server_label} sent {MAX_DISCOVERY_RESPONSE} bytes without ending its answer"
+                )));
+            }
+        }
+    };
+
+    let timed = tokio::time::timeout(TSDNS_TIMEOUT, work);
+    let res = match signal {
+        Some(sig) => {
+            tokio::select! {
+                biased;
+                _ = sig.wait_for_abort() => return Err(Error::Teamspeak(
+                    sig.reason().unwrap_or_else(|| "aborted".to_string()),
+                )),
+                r = timed => r,
+            }
+        }
+        None => timed.await,
+    };
+
+    match res {
+        Ok(inner) => inner,
+        Err(_) => Err(Error::Teamspeak(format!(
+            "the TSDNS server {tsdns_addr} did not answer in time"
+        ))),
+    }
+}
+
+/// Legacy single-entry TSDNS helper returning the first target if present.
+pub async fn lookup_tsdns(
+    tsdns_addr: &str,
+    query_host: &str,
+    signal: Option<&AbortSignal>,
+) -> Option<String> {
+    lookup_tsdns_all(tsdns_addr, query_host, signal)
+        .await
+        .ok()
+        .and_then(|v| v.into_iter().next())
+}
+
+#[async_trait::async_trait]
+impl AddrResolver for Resolver {
+    async fn resolve(
+        &self,
+        addr: &str,
+        signal: Option<&AbortSignal>,
+    ) -> Result<Vec<ResolvedAddr>, Error> {
+        if addr.is_empty() {
+            return Err(Error::InvalidAddress(InvalidAddressError::new(
+                addr,
+                "empty address",
+            )));
+        }
+        check_aborted(signal)?;
+
+        match tokio::time::timeout(
+            Duration::from_millis(RESOLVE_BUDGET_MS),
+            self.resolve_inner(addr, signal, true),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                check_aborted(signal)?;
+                let (host, port) = split_host_port(addr);
+                Ok(vec![ResolvedAddr {
+                    addr: join_host_port(host, port),
+                    source: ResolveSource::Direct.as_str().to_string(),
+                    expiry: Instant::now(),
+                }])
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_and_ipv6_host_port_helpers_handle_brackets_and_bare_ipv6() {
+        assert!(is_ip_address("127.0.0.1"));
+        assert!(is_ip_address("::1"));
+        assert!(is_ip_address("[::1]"));
+        assert!(!is_ip_address("999.999.999.999"));
+        assert!(!is_ip_address("[garbage]"));
+
+        assert_eq!(split_host_port("::1"), ("::1", 9987));
+        assert_eq!(split_host_port("[::1]:9988"), ("::1", 9988));
+        assert_eq!(split_host_port("[::1]"), ("::1", 9987));
+        assert_eq!(join_host_port("::1", 9987), "[::1]:9987");
+        assert_eq!(join_host_port("[::1]", 9987), "[::1]:9987");
+    }
+
+    #[test]
+    fn normalize_tsdns_entries_applies_port_placeholder_and_default_port() {
+        let entries = vec![
+            "a.example.com".to_string(),
+            "b.example.com:$PORT".to_string(),
+            "c.example.com:1234".to_string(),
+            "[::1]:$PORT".to_string(),
+        ];
+        assert_eq!(
+            normalize_tsdns_entries(&entries, 9999),
+            vec![
+                "a.example.com:9987",
+                "b.example.com:9999",
+                "c.example.com:1234",
+                "[::1]:9999",
+            ]
+        );
+    }
+
+    #[test]
+    fn order_srv_records_follows_rfc2782_priority_and_weights() {
+        let records = vec![
+            SrvRecord {
+                name: "slow.example.com".into(),
+                port: 9987,
+                priority: 20,
+                weight: 10,
+            },
+            SrvRecord {
+                name: "zero.example.com".into(),
+                port: 9987,
+                priority: 10,
+                weight: 0,
+            },
+            SrvRecord {
+                name: "heavy.example.com".into(),
+                port: 9987,
+                priority: 10,
+                weight: 90,
+            },
+            SrvRecord {
+                name: "light.example.com".into(),
+                port: 9987,
+                priority: 10,
+                weight: 10,
+            },
+        ];
+        // random = 0.0 picks the first weighted record (heavy) before light, then zero, then priority 20.
+        let ordered = order_srv_records(&records, || 0.0);
+        let names: Vec<&str> = ordered.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "heavy.example.com",
+                "light.example.com",
+                "zero.example.com",
+                "slow.example.com"
+            ]
+        );
+    }
+
+    #[test]
+    fn resolver_options_rejects_non_http_nickname_service() {
+        assert!(
+            Resolver::with_options(ResolverOptions {
+                nickname_service: Some("ftp://example.com/lookup".into()),
+                ..ResolverOptions::default()
+            })
+            .is_err()
+        );
+        assert!(
+            Resolver::with_options(ResolverOptions {
+                nickname_service: Some("https://example.com/lookup".into()),
+                ..ResolverOptions::default()
+            })
+            .is_ok()
+        );
+    }
+}

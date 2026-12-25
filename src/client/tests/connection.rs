@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::command::parse_command;
-use crate::transport::PacketType;
+use crate::core::command::parse_command;
+use crate::client::transport::PacketType;
 
 use super::super::*;
 use super::harness::{
@@ -15,26 +15,38 @@ use super::harness::{
 #[tokio::test]
 async fn banned_error_is_kept_as_disconnect_cause() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
     );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    client.on_disconnected(Arc::new(move |ev| {
+        if let Event::Disconnected(d) = ev {
+            let _ = tx.send(d);
+        }
+    }));
     let sender = client.handler.lock().unwrap().create_packet_sender();
-    let mut inner = client.inner.lock().unwrap();
-    inner.status = ClientStatus::Connected;
-    inner.handle_error(
-        &HashMap::from([
-            ("id".to_string(), "3329".to_string()),
-            (
-                "msg".to_string(),
-                "connection failed, you are banned".to_string(),
-            ),
-        ]),
-        &sender,
-    );
-    assert!(inner.pending_disconnect);
-    match inner.pending_disconnect_error.take() {
+    {
+        let mut inner = client.inner.lock().unwrap();
+        inner.status = ClientStatus::Connected;
+        inner.handle_error(
+            &HashMap::from([
+                ("id".to_string(), "3329".to_string()),
+                (
+                    "msg".to_string(),
+                    "connection failed, you are banned".to_string(),
+                ),
+            ]),
+            &sender,
+        );
+        assert_eq!(inner.status, ClientStatus::Disconnected);
+    }
+    let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("disconnected timeout")
+        .unwrap();
+    match ev.error {
         Some(Error::ServerError { id, .. }) => assert_eq!(id, "3329"),
         other => panic!("expected ServerError cause, got {other:?}"),
     }
@@ -43,7 +55,7 @@ async fn banned_error_is_kept_as_disconnect_cause() {
 #[tokio::test]
 async fn pre_init_commands_drop_forged_notifications_and_initserver_before_crypto_init() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -83,7 +95,6 @@ async fn pre_init_commands_drop_forged_notifications_and_initserver_before_crypt
             &sender,
         );
         assert_eq!(inner.status, ClientStatus::Disconnected);
-        assert!(!inner.pending_disconnect);
     }
     match connect_rx.await.unwrap() {
         Err(Error::ServerError { id, .. }) => assert_eq!(id, "3329"),
@@ -103,7 +114,7 @@ async fn connect_rejects_invalid_address_without_mutating_state_or_emitting_disc
         "127.0.0.1:abc",
     ] {
         let mut client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             bad.to_string(),
             "bot".to_string(),
             ClientOptions::default(),
@@ -138,12 +149,12 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
         let server_task = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             let (_, peer) = server.recv_from(&mut buf).await.unwrap();
-            let step3 = build_s2c_init1_step3_datagram(crate::crypto::MAX_RSA_CHALLENGE_LEVEL + 1);
+            let step3 = build_s2c_init1_step3_datagram(crate::client::crypto::MAX_RSA_CHALLENGE_LEVEL + 1);
             let _ = server.send_to(&step3, peer).await;
         });
 
         let mut client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             addr,
             "bot".to_string(),
             ClientOptions::default(),
@@ -162,7 +173,7 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let server_task = tokio::spawn(async move {
-            let mut server_crypt = Crypt::new(crate::crypto::generate_identity(0));
+            let mut server_crypt = Crypt::new(crate::client::crypto::generate_identity(0));
             let mut buf = [0u8; 2048];
             let (_, peer) = server.recv_from(&mut buf).await.unwrap();
             let step3 = build_s2c_init1_step3_datagram(1);
@@ -183,7 +194,7 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
         });
 
         let mut client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             addr,
             "bot".to_string(),
             ClientOptions::default(),
@@ -204,7 +215,7 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let server_task = tokio::spawn(async move {
-            let mut server_crypt = Crypt::new(crate::crypto::generate_identity(0));
+            let mut server_crypt = Crypt::new(crate::client::crypto::generate_identity(0));
             let mut buf = [0u8; 2048];
             let (_, peer) = server.recv_from(&mut buf).await.unwrap();
             let step3 = build_s2c_init1_step3_datagram(1);
@@ -223,7 +234,7 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
         });
 
         let mut client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             addr,
             "bot".to_string(),
             ClientOptions::default(),
@@ -246,7 +257,7 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let server_task = tokio::spawn(async move {
-            let server_id = crate::crypto::generate_identity(0);
+            let server_id = crate::client::crypto::generate_identity(0);
             let server_omega = server_id.public_key_base64().to_string();
             let mut server_crypt = Crypt::new(server_id);
             let mut buf = [0u8; 2048];
@@ -262,7 +273,7 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
                 }
             };
             let cmd_str = std::str::from_utf8(&buf[13 + 301..n]).unwrap();
-            let parsed = crate::command::parse_command(cmd_str).unwrap();
+            let parsed = crate::core::command::parse_command(cmd_str).unwrap();
             let alpha_b64 = parsed.params["alpha"].clone();
             let client_omega_b64 = parsed.params["omega"].clone();
             let alpha_bytes = base64::engine::general_purpose::STANDARD
@@ -307,7 +318,7 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
         });
 
         let mut client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             addr,
             "bot".to_string(),
             ClientOptions::default(),
@@ -332,7 +343,7 @@ async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_send
     let (extra_cmd_tx, mut extra_cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
     let server_task = tokio::spawn(async move {
-        let server_id = crate::crypto::generate_identity(0);
+        let server_id = crate::client::crypto::generate_identity(0);
         let server_omega = server_id.public_key_base64().to_string();
         let mut server_crypt = Crypt::new(server_id);
         let mut buf = [0u8; 2048];
@@ -350,7 +361,7 @@ async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_send
             }
         };
         let cmd_str = std::str::from_utf8(&buf[13 + 301..n]).unwrap();
-        let parsed = crate::command::parse_command(cmd_str).unwrap();
+        let parsed = crate::core::command::parse_command(cmd_str).unwrap();
         let alpha_b64 = parsed.params["alpha"].clone();
         let client_omega_b64 = parsed.params["omega"].clone();
         let alpha_bytes = base64::engine::general_purpose::STANDARD
@@ -390,7 +401,7 @@ async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_send
             if ptype != PacketType::Command as u8 {
                 continue;
             }
-            let is_fragmented = (buf[12] & crate::transport::PacketFlags::Fragmented) != 0;
+            let is_fragmented = (buf[12] & crate::client::transport::PacketFlags::Fragmented) != 0;
             let (pid, chunk) = decrypt_c2s_command_datagram(&mut server_crypt, &buf[..n]);
             let ack_pkt = build_s2c_encrypted_datagram(
                 &mut server_crypt,
@@ -443,9 +454,9 @@ async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_send
         }
     });
 
-    let identity = crate::crypto::generate_identity(0);
-    let expected_sha1_uid = identity.uid(crate::crypto::UidAlgorithm::Sha1);
-    let expected_sha256_uid = identity.uid(crate::crypto::UidAlgorithm::Sha256);
+    let identity = crate::client::crypto::generate_identity(0);
+    let expected_sha1_uid = identity.uid(crate::client::crypto::UidAlgorithm::Sha1);
+    let expected_sha256_uid = identity.uid(crate::client::crypto::UidAlgorithm::Sha256);
     assert_ne!(expected_sha1_uid, expected_sha256_uid);
 
     let mut client = Client::new(
@@ -461,7 +472,7 @@ async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_send
     // Before connect: unknown capabilities and SHA-1 fallback UID.
     assert_eq!(
         client.server_capabilities().family,
-        crate::server_info::ServerFamily::Unknown
+        crate::client::capabilities::ServerFamily::Unknown
     );
     assert_eq!(client.uid(), expected_sha1_uid);
 
@@ -481,34 +492,34 @@ async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_send
     assert_eq!(client.session(), 1);
 
     let caps = client.server_capabilities();
-    assert_eq!(caps.family, crate::server_info::ServerFamily::Ts6);
+    assert_eq!(caps.family, crate::client::capabilities::ServerFamily::Ts6);
     assert_eq!(caps.major, 6);
-    assert_eq!(caps.uid_algorithm, crate::crypto::UidAlgorithm::Sha256);
+    assert_eq!(caps.uid_algorithm, crate::client::crypto::UidAlgorithm::Sha256);
     assert_eq!(caps.server_id, 1);
     assert_eq!(caps.server_uid, "serverUidTs6=");
     assert_eq!(caps.welcome_message, "Welcome TS6");
     assert_eq!(caps.host_message, "Notice");
     assert_eq!(caps.host_message_mode, 2);
-    assert!(caps.has_extension(crate::server_info::STREAM_P2P_EXTENSION));
+    assert!(caps.has_extension(crate::client::capabilities::STREAM_P2P_EXTENSION));
     assert!(caps.supports_stream_p2p());
     assert_eq!(client.uid(), expected_sha256_uid);
 
     let sent_init = client_init_rx.await.unwrap();
-    let parsed_init = crate::command::parse_command(&sent_init).unwrap();
+    let parsed_init = crate::core::command::parse_command(&sent_init).unwrap();
     assert_eq!(parsed_init.name, "clientinit");
     assert_eq!(
         parsed_init
             .params
             .get("client_server_password")
             .map(String::as_str),
-        Some(crate::helpers::hash_password("secret").as_str())
+        Some(crate::core::helpers::hash_password("secret").as_str())
     );
     assert_eq!(
         parsed_init
             .params
             .get("client_default_channel_password")
             .map(String::as_str),
-        Some(crate::helpers::hash_password("chanpass").as_str())
+        Some(crate::core::helpers::hash_password("chanpass").as_str())
     );
 
     server_task.await.unwrap();
@@ -525,7 +536,7 @@ async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_send
 async fn client_options_custom_version_platform_meta_data_and_one_time_privilege_key() {
     let custom_sign = "A".repeat(86) + "==";
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "TS Bot".to_string(),
         ClientOptions {
@@ -542,8 +553,8 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
     // The first clientinit carries the full connection parameters and the one-shot privilege key, and does not clear privilege_key before initserver.
     let first_cmd = {
         let mut inner = client.inner.lock().unwrap();
-        let cmd = crate::handshake::build_client_init_command(&inner);
-        crate::handshake::send_client_init(&mut inner, &sender);
+        let cmd = crate::client::handshake::build_client_init_command(&inner);
+        crate::client::handshake::send_client_init(&mut inner, &sender);
         assert_eq!(inner.client_init_options.privilege_key, "abc DEF+/=");
         cmd
     };
@@ -597,7 +608,7 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
     let second_cmd = {
         let inner = client.inner.lock().unwrap();
         assert!(inner.client_init_options.privilege_key.is_empty());
-        crate::handshake::build_client_init_command(&inner)
+        crate::client::handshake::build_client_init_command(&inner)
     };
     let parsed_second = parse_command(&second_cmd).expect("valid second clientinit");
     assert_eq!(
@@ -631,13 +642,13 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
 
     // Default options fall back to the built-in Windows version, an empty token, and empty meta_data.
     let default_client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "Bot".to_string(),
         ClientOptions::default(),
     );
     let default_cmd =
-        crate::handshake::build_client_init_command(&default_client.inner.lock().unwrap());
+        crate::client::handshake::build_client_init_command(&default_client.inner.lock().unwrap());
     let parsed_default = parse_command(&default_cmd).expect("valid default clientinit");
     assert_eq!(
         parsed_default
@@ -677,7 +688,7 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
         server: &tokio::net::UdpSocket,
         previous_peer: Option<std::net::SocketAddr>,
     ) -> (std::net::SocketAddr, Crypt, String, u16) {
-        let server_id = crate::crypto::generate_identity(0);
+        let server_id = crate::client::crypto::generate_identity(0);
         let server_omega = server_id.public_key_base64().to_string();
         let mut server_crypt = Crypt::new(server_id);
         let mut buf = [0u8; 2048];
@@ -705,7 +716,7 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
             }
         };
         let cmd_str = std::str::from_utf8(&buf[13 + 301..n]).unwrap();
-        let parsed = crate::command::parse_command(cmd_str).unwrap();
+        let parsed = crate::core::command::parse_command(cmd_str).unwrap();
         let alpha_b64 = parsed.params["alpha"].clone();
         let client_omega_b64 = parsed.params["omega"].clone();
         let alpha_bytes = base64::engine::general_purpose::STANDARD
@@ -737,7 +748,7 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
             if p != peer || n < 13 || (buf[12] & 0x0f) != PacketType::Command as u8 {
                 continue;
             }
-            let is_fragmented = (buf[12] & crate::transport::PacketFlags::Fragmented) != 0;
+            let is_fragmented = (buf[12] & crate::client::transport::PacketFlags::Fragmented) != 0;
             let (pid, chunk) = decrypt_c2s_command_datagram(&mut server_crypt, &buf[..n]);
             let ack_pkt = build_s2c_encrypted_datagram(
                 &mut server_crypt,
@@ -834,7 +845,7 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
     });
 
     let mut client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         addr,
         "Bot".to_string(),
         ClientOptions {
@@ -846,6 +857,7 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
                 factor: 1.0,
                 jitter: 0.0,
                 max_attempts: 2,
+            backoff: None,
                 should_retry: None,
             }),
             ..ClientOptions::default()
@@ -873,7 +885,7 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
         Duration::from_secs(3),
         client
             .connect_context()
-            .connect_once(false, Some(Duration::from_millis(120)), None),
+            .connect_once(false, 1, Some(Duration::from_millis(120)), None, None),
     )
     .await
     .expect("attempt 2 outer timeout")
@@ -958,7 +970,7 @@ async fn inbound_loop_prioritizes_terminal_packet_over_close_signal() {
     // `biased;` must deterministically process the terminal packet ahead of close_rx.
     for _ in 0..30 {
         let client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             "127.0.0.1:9987".to_string(),
             "Bot".to_string(),
             ClientOptions::default(),
@@ -1007,7 +1019,7 @@ async fn inbound_loop_prioritizes_terminal_packet_over_close_signal() {
     // Also verify Connected state: a terminal kick in packet_rx beats close_rx and delivers RemovedError + Kicked.
     for _ in 0..30 {
         let client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             "127.0.0.1:9987".to_string(),
             "Bot".to_string(),
             ClientOptions::default(),
@@ -1074,4 +1086,259 @@ async fn inbound_loop_prioritizes_terminal_packet_over_close_signal() {
             Some(Error::Removed(ref r)) if r.reason_id == 5 && r.reason_msg == "kicked"
         ));
     }
+}
+
+#[tokio::test]
+async fn disconnect_sends_reasonid_8_bypasses_throttle_and_exits_early_on_leftview() {
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+
+    let milestones = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let disc_ack = Arc::new(Mutex::new(None::<bool>));
+    let mut trace = crate::client::trace::ClientTrace::default();
+    {
+        let m = Arc::clone(&milestones);
+        trace.resolve_start = Some(Arc::new(move |_| m.lock().unwrap().push("resolve_start")));
+    }
+    {
+        let m = Arc::clone(&milestones);
+        trace.resolve_done = Some(Arc::new(move |_| m.lock().unwrap().push("resolve_done")));
+    }
+    {
+        let m = Arc::clone(&milestones);
+        trace.connect_start = Some(Arc::new(move |_| m.lock().unwrap().push("connect_start")));
+    }
+    {
+        let m = Arc::clone(&milestones);
+        trace.connect_done = Some(Arc::new(move |_| m.lock().unwrap().push("connect_done")));
+    }
+    {
+        let m = Arc::clone(&milestones);
+        trace.session_start = Some(Arc::new(move |_| m.lock().unwrap().push("session_start")));
+    }
+    {
+        let m = Arc::clone(&milestones);
+        trace.welcome_done = Some(Arc::new(move |_| m.lock().unwrap().push("welcome_done")));
+    }
+    {
+        let m = Arc::clone(&milestones);
+        trace.disconnect_start = Some(Arc::new(move |_| {
+            m.lock().unwrap().push("disconnect_start")
+        }));
+    }
+    {
+        let m = Arc::clone(&milestones);
+        let ack = Arc::clone(&disc_ack);
+        trace.disconnect_done = Some(Arc::new(move |info| {
+            m.lock().unwrap().push("disconnect_done");
+            *ack.lock().unwrap() = Some(info.acknowledged);
+        }));
+    }
+    {
+        let m = Arc::clone(&milestones);
+        trace.session_end = Some(Arc::new(move |_| m.lock().unwrap().push("session_end")));
+    }
+
+    let mut client = Client::new(
+        crate::client::crypto::generate_identity(0),
+        server_addr.to_string(),
+        "bot".to_string(),
+        ClientOptions {
+            trace: Some(trace),
+            ..ClientOptions::default()
+        },
+    );
+
+    // Before connecting, commands fail fast with NotConnected and round_trip is None.
+    assert!(matches!(
+        client.exec_command("whoami", 1000).await,
+        Err(Error::NotConnected)
+    ));
+    assert!(matches!(
+        client.send_command_no_wait("whoami").await,
+        Err(Error::NotConnected)
+    ));
+    assert!(client.round_trip().is_none());
+
+    let inner = Arc::clone(&client.inner);
+    let handler = Arc::clone(&client.handler);
+    let (res, (peer, mut server_crypt)) = tokio::join!(client.connect(), async {
+        let peer = super::harness::recv_init1_from_new_peer(&server, None).await;
+        let crypt = super::harness::complete_loopback_handshake(
+            &inner,
+            &handler,
+            &server,
+            peer,
+            " virtualserver_name=TraceSrv\nchannellist cid=1 pid=0 channel_name=Lobby\nchannellistfinished",
+        )
+        .await;
+        (peer, crypt)
+    });
+    res.expect("connect must succeed");
+
+    // ServerView holds virtual server properties and retains them across Stale.
+    let view = client.view();
+    view.when_ready(None).await.unwrap();
+    assert_eq!(view.server().name, "TraceSrv");
+
+    // Hold throttle for 5s — disconnect() must bypass throttle and complete early on notifyclientleftview.
+    client.throttle.lock().await.hold(Duration::from_secs(5));
+
+    let started = std::time::Instant::now();
+    let (disc_res, sent_goodbye) = tokio::join!(
+        client.disconnect_with_options(DisconnectOptions {
+            reason_message: Some("Leaving now".to_string()),
+            signal: None,
+        }),
+        async {
+            let mut buf = [0u8; 2048];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let (n, from) = tokio::time::timeout_at(deadline, server.recv_from(&mut buf))
+                    .await
+                    .expect("expected clientdisconnect packet")
+                    .unwrap();
+                if from != peer {
+                    continue;
+                }
+                let ptype = buf[12] & 0x0f;
+                if ptype != PacketType::Command as u8 {
+                    continue;
+                }
+                let (_, cmd) = decrypt_c2s_command_datagram(&mut server_crypt, &buf[..n]);
+                if cmd.starts_with("clientdisconnect ") {
+                    let left = build_s2c_encrypted_datagram(
+                        &mut server_crypt,
+                        PacketType::Command,
+                        1,
+                        0,
+                        b"notifyclientleftview clid=7 reasonid=8 reasonmsg=Leaving\\snow",
+                        false,
+                    );
+                    server.send_to(&left, peer).await.unwrap();
+                    return cmd;
+                }
+            }
+        }
+    );
+    disc_res.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "disconnect should resolve immediately upon own notifyclientleftview, took {elapsed:?}"
+    );
+    assert!(sent_goodbye.contains("reasonid=8"));
+    assert!(sent_goodbye.contains("reasonmsg=Leaving\\snow"));
+
+    // View is now Stale and still preserves view.server()!
+    assert_eq!(view.status(), ViewStatus::Stale);
+    assert_eq!(view.server().name, "TraceSrv");
+    assert_eq!(*disc_ack.lock().unwrap(), Some(true));
+    assert_eq!(
+        *milestones.lock().unwrap(),
+        vec![
+            "resolve_start",
+            "resolve_done",
+            "connect_start",
+            "connect_done",
+            "session_start",
+            "welcome_done",
+            "disconnect_start",
+            "disconnect_done",
+            "session_end",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn trace_hooks_read_client_getters_without_deadlock_and_session_start_precedes_connect_return()
+{
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+
+    let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let inner_slot: Arc<Mutex<Option<Arc<Mutex<ClientInner>>>>> = Arc::new(Mutex::new(None));
+
+    let mut trace = crate::client::trace::ClientTrace::default();
+    {
+        let obs = Arc::clone(&observed);
+        let slot = Arc::clone(&inner_slot);
+        trace.connect_done = Some(Arc::new(move |_| {
+            let status = slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|inner| inner.lock().unwrap().status);
+            obs.lock().unwrap().push(format!("connect_done:{status:?}"));
+        }));
+    }
+    {
+        let obs = Arc::clone(&observed);
+        let slot = Arc::clone(&inner_slot);
+        trace.handshake_done = Some(Arc::new(move |_| {
+            let status = slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|inner| inner.lock().unwrap().status);
+            obs.lock()
+                .unwrap()
+                .push(format!("handshake_done:{status:?}"));
+        }));
+    }
+    {
+        let obs = Arc::clone(&observed);
+        let slot = Arc::clone(&inner_slot);
+        trace.session_start = Some(Arc::new(move |info| {
+            let guard = slot.lock().unwrap();
+            let inner = guard.as_ref().expect("client inner set").lock().unwrap();
+            assert_eq!(inner.status, ClientStatus::Connected);
+            assert_eq!(inner.clid, info.client_id);
+            let _caps = &inner.capabilities;
+            obs.lock()
+                .unwrap()
+                .push(format!("session_start:clid={}", inner.clid));
+        }));
+    }
+
+    let mut client = Client::new(
+        crate::client::crypto::generate_identity(0),
+        server_addr.to_string(),
+        "bot".to_string(),
+        ClientOptions {
+            trace: Some(trace),
+            ..ClientOptions::default()
+        },
+    );
+    *inner_slot.lock().unwrap() = Some(Arc::clone(&client.inner));
+
+    let inner = Arc::clone(&client.inner);
+    let handler = Arc::clone(&client.handler);
+    let (res, _crypt) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(3), client.connect()),
+        async {
+            let peer = super::harness::recv_init1_from_new_peer(&server, None).await;
+            super::harness::complete_loopback_handshake(
+                &inner,
+                &handler,
+                &server,
+                peer,
+                "\nchannellistfinished",
+            )
+            .await
+        }
+    );
+    res.expect("connect must not deadlock").expect("connect ok");
+
+    // `session_start` must have already completed before `connect()` resolved.
+    let snapshot = observed.lock().unwrap().clone();
+    assert_eq!(
+        snapshot,
+        vec![
+            "connect_done:Some(Connecting)".to_string(),
+            "session_start:clid=7".to_string(),
+        ]
+    );
+
+    client.disconnect().await.unwrap();
 }

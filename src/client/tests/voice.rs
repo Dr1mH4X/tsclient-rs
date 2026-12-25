@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::transport::PacketType;
+use crate::client::transport::PacketType;
 
 use super::super::events::MAX_QUEUED_SERIAL_EVENTS;
 use super::super::*;
@@ -12,7 +12,7 @@ use super::harness::make_voice_packet;
 #[tokio::test]
 async fn voice_packet_parses_seq_whisper_received_at_and_empty_tail_frame() {
     let client = Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -53,7 +53,7 @@ async fn voice_packet_parses_seq_whisper_received_at_and_empty_tail_frame() {
             &sender,
             Packet {
                 type_flagged: (PacketType::Voice as u8)
-                    | crate::transport::PacketFlags::Unencrypted,
+                    | crate::client::transport::PacketFlags::Unencrypted,
                 id: 0,
                 client_id: 0,
                 generation_id: 0,
@@ -144,7 +144,7 @@ async fn voice_data_passes_through_event_middleware() {
         client_ref: Arc::clone(&client_ref),
     }));
     let client = Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         opts,
@@ -195,7 +195,7 @@ async fn voice_data_passes_through_event_middleware() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn voice_data_handlers_run_serially_in_arrival_order_and_drop_oldest_above_256() {
     let client = Arc::new(Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -289,7 +289,7 @@ async fn voice_data_handlers_run_serially_in_arrival_order_and_drop_oldest_above
 #[tokio::test]
 async fn send_voice_validates_connected_state_and_484_byte_frame_limit() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -313,7 +313,7 @@ async fn send_voice_validates_connected_state_and_484_byte_frame_limit() {
     client.handler.lock().unwrap().start_with_socket(socket);
     client.inner.lock().unwrap().status = ClientStatus::Connected;
 
-    let oversize = vec![0xabu8; crate::transport::MAX_VOICE_FRAME_SIZE + 1];
+    let oversize = vec![0xabu8; crate::client::transport::MAX_VOICE_FRAME_SIZE + 1];
     assert!(matches!(
         client.send_voice(oversize, 4),
         Err(Error::VoiceFrameTooLarge {
@@ -322,7 +322,7 @@ async fn send_voice_validates_connected_state_and_484_byte_frame_limit() {
         })
     ));
     assert!(client.send_voice(Vec::new(), 4).is_ok());
-    let max_frame = vec![0xcdu8; crate::transport::MAX_VOICE_FRAME_SIZE];
+    let max_frame = vec![0xcdu8; crate::client::transport::MAX_VOICE_FRAME_SIZE];
     assert!(client.send_voice(max_frame, 4).is_ok());
 
     client.handler.lock().unwrap().close();
@@ -331,7 +331,7 @@ async fn send_voice_validates_connected_state_and_484_byte_frame_limit() {
 #[tokio::test]
 async fn voice_data_session_increments_across_reconnects() {
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
@@ -391,7 +391,7 @@ async fn client_and_handle_send_whisper_and_group_whisper_enforce_state_and_targ
     let sink_addr = sink.local_addr().unwrap().to_string();
 
     let client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         sink_addr.clone(),
         "Bot".to_string(),
         ClientOptions::default(),

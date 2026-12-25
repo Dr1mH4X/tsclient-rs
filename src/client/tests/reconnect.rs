@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::transport::PacketType;
+use crate::client::transport::PacketType;
 
 use super::super::*;
 use super::harness::{
@@ -16,7 +16,7 @@ async fn reconnect_loop_reports_events_transitions_view_and_stops_on_disconnect(
     let addr = server.local_addr().unwrap().to_string();
 
     let mut client = Client::new(
-        crate::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity(0),
         addr,
         "Bot".to_string(),
         ClientOptions {
@@ -26,6 +26,7 @@ async fn reconnect_loop_reports_events_transitions_view_and_stops_on_disconnect(
                 factor: 1.0,
                 jitter: 0.0,
                 max_attempts: 0,
+            backoff: None,
                 should_retry: None,
             }),
             ..Default::default()
@@ -115,7 +116,7 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let mut client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             addr,
             "Bot".to_string(),
             ClientOptions {
@@ -125,6 +126,7 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
                     factor: 1.0,
                     jitter: 0.0,
                     max_attempts: 0,
+            backoff: None,
                     should_retry: None,
                 }),
                 ..Default::default()
@@ -164,7 +166,7 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
         let asked = Arc::new(Mutex::new(Vec::<u32>::new()));
         let asked_cb = Arc::clone(&asked);
         let mut client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             addr,
             "Bot".to_string(),
             ClientOptions {
@@ -174,6 +176,7 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
                     factor: 1.0,
                     jitter: 0.0,
                     max_attempts: 5,
+            backoff: None,
                     should_retry: Some(Arc::new(move |_err, attempt| {
                         asked_cb.lock().unwrap().push(attempt);
                         false
@@ -211,7 +214,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let mut client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             addr,
             "Bot".to_string(),
             ClientOptions {
@@ -221,6 +224,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
                     factor: 1.0,
                     jitter: 0.0,
                     max_attempts: 0,
+            backoff: None,
                     should_retry: None,
                 }),
                 ..Default::default()
@@ -263,7 +267,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let mut client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             addr,
             "Bot".to_string(),
             ClientOptions {
@@ -273,6 +277,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
                     factor: 1.0,
                     jitter: 0.0,
                     max_attempts: 0,
+            backoff: None,
                     should_retry: None,
                 }),
                 ..Default::default()
@@ -306,7 +311,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let mut client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             addr,
             "Bot".to_string(),
             ClientOptions {
@@ -316,6 +321,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
                     factor: 1.0,
                     jitter: 0.0,
                     max_attempts: 3,
+            backoff: None,
                     should_retry: None,
                 }),
                 ..Default::default()
@@ -351,7 +357,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let mut client = Client::new(
-            crate::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity(0),
             addr,
             "Bot".to_string(),
             ClientOptions {
@@ -361,6 +367,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
                     factor: 1.0,
                     jitter: 0.0,
                     max_attempts: 2,
+            backoff: None,
                     should_retry: None,
                 }),
                 ..Default::default()
@@ -389,7 +396,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         for attempt_idx in 1..=2 {
             let peer = recv_init1_from_new_peer(&server, Some(last_peer)).await;
             last_peer = peer;
-            let mut dummy_crypt = Crypt::new(crate::crypto::generate_identity(0));
+            let mut dummy_crypt = Crypt::new(crate::client::crypto::generate_identity(0));
             let err_pkt = build_s2c_encrypted_datagram(
                 &mut dummy_crypt,
                 PacketType::Command,

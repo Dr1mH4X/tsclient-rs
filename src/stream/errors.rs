@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{Error, ErrorCode, ServerError};
+use crate::{Error, ErrorCode, ServerError, ServerFamily};
 
 /// Maximum bytes of one stream command line the TeamSpeak 6 server accepts (excluding the
 /// trailing ` return_code=<N>` suffix; measured in escaped UTF-8 bytes).
@@ -9,12 +9,17 @@ pub const MAX_COMMAND_LINE_BYTES: usize = 9_150;
 /// The current server does not declare `STREAM_P2P` in `virtualserver_capability_extensions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamsUnsupportedError {
+    pub family: ServerFamily,
     pub version: String,
     pub extensions: Vec<String>,
 }
 
 impl fmt::Display for StreamsUnsupportedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let server = match self.family {
+            ServerFamily::Unknown => "an unknown server",
+            other => other.as_str(),
+        };
         let named = if self.extensions.is_empty() {
             "none".to_string()
         } else {
@@ -23,12 +28,12 @@ impl fmt::Display for StreamsUnsupportedError {
         if self.version.is_empty() {
             write!(
                 f,
-                "streams need a server that names STREAM_P2P among its extensions; current server names {named}"
+                "streams need a server that names STREAM_P2P among its extensions; this is {server}, which names {named}"
             )
         } else {
             write!(
                 f,
-                "streams need a server that names STREAM_P2P among its extensions; server ({}) names {named}",
+                "streams need a server that names STREAM_P2P among its extensions; this is {server} ({}), which names {named}",
                 self.version
             )
         }
@@ -81,10 +86,10 @@ impl fmt::Display for StreamPayloadTooLargeError {
 impl std::error::Error for StreamPayloadTooLargeError {}
 
 /// The stream ended, is unknown, or the server returned `5635` (`StreamNotFound`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamEndedError {
     pub stream_id: String,
-    pub cause: Option<ServerError>,
+    pub cause: Option<Box<ServerError>>,
 }
 
 impl fmt::Display for StreamEndedError {
@@ -93,7 +98,13 @@ impl fmt::Display for StreamEndedError {
     }
 }
 
-impl std::error::Error for StreamEndedError {}
+impl std::error::Error for StreamEndedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
 
 /// The stream uses a transport mode other than the supported peer-to-peer mode (`mode=1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +168,7 @@ impl StreamError {
     /// Parse the numeric server error code when the error came from the server.
     pub fn server_error_code(&self) -> Option<u32> {
         match self {
-            Self::Ended(e) => e.cause.as_ref().and_then(ServerError::code),
+            Self::Ended(e) => e.cause.as_deref().and_then(ServerError::code),
             Self::Client(err) => err.server_error_code(),
             _ => None,
         }

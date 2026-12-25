@@ -11,16 +11,16 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
-use crate::Event;
 use crate::client::{Client, ClientStatus, ClientWeak};
+use crate::{Event, EventName, Unsubscribe};
 
 use super::emitter::{EventHub, MAX_KEPT, StreamSubscription};
 use super::errors::{StreamEndedError, StreamError, is_not_connected_client_error};
 use super::peer::StreamView;
 use super::published::PublishedStream;
 use super::types::{
-    PublishOptions, StreamEndCause, StreamInfo, StreamsEvent, StreamsOptions, WatchOptions,
-    WatchTarget,
+    PublishOptions, StreamEndCause, StreamInfo, StreamsEvent, StreamsEventName, StreamsOptions,
+    WatchOptions, WatchTarget,
 };
 
 const DEFAULT_PUBLISH_TIMEOUT_MS: u64 = 10_000;
@@ -84,15 +84,32 @@ struct GoneTimerEntry {
     handle: tokio::task::JoinHandle<()>,
 }
 
+struct PublishAttemptState {
+    tx: Option<oneshot::Sender<Result<PublishedStream, StreamError>>>,
+    abandoned: bool,
+    reset: bool,
+    adopted_id: Option<String>,
+}
+
 struct PublishAttempt {
-    tx: Mutex<Option<oneshot::Sender<Result<PublishedStream, StreamError>>>>,
-    abandoned: Mutex<bool>,
-    reset: Mutex<bool>,
+    state: Mutex<PublishAttemptState>,
 }
 
 impl PublishAttempt {
+    fn new(tx: oneshot::Sender<Result<PublishedStream, StreamError>>) -> Self {
+        Self {
+            state: Mutex::new(PublishAttemptState {
+                tx: Some(tx),
+                abandoned: false,
+                reset: false,
+                adopted_id: None,
+            }),
+        }
+    }
+
     fn resolve(&self, value: Result<PublishedStream, StreamError>) {
-        if let Some(tx) = self.tx.lock().unwrap().take() {
+        let tx = self.state.lock().unwrap().tx.take();
+        if let Some(tx) = tx {
             let _ = tx.send(value);
         }
     }
@@ -118,12 +135,12 @@ impl WatchEntry {
 struct StreamsState {
     disposed: bool,
     remember_denied: bool,
+    subscriptions: Vec<Unsubscribe>,
     infos: HashMap<String, StreamInfo>,
     info_order: Vec<String>,
     asked: HashSet<i32>,
     discover_in_flight: HashMap<i32, usize>,
     last_discover_at: HashMap<i32, tokio::time::Instant>,
-    known_client_streaming: HashMap<i32, bool>,
     next_gone_token: u64,
     gone_timers: HashMap<i32, GoneTimerEntry>,
     published: HashMap<String, PublishedStream>,
@@ -142,12 +159,12 @@ impl StreamsState {
         Self {
             disposed: false,
             remember_denied,
+            subscriptions: Vec::new(),
             infos: HashMap::new(),
             info_order: Vec::new(),
             asked: HashSet::new(),
             discover_in_flight: HashMap::new(),
             last_discover_at: HashMap::new(),
-            known_client_streaming: HashMap::new(),
             next_gone_token: 0,
             gone_timers: HashMap::new(),
             published: HashMap::new(),
@@ -178,10 +195,8 @@ impl StreamsState {
         removed
     }
 
-    fn has_forgettable_streams_for_client(&self, clid: i32) -> bool {
-        self.infos
-            .values()
-            .any(|info| info.client_id == clid && !self.published.contains_key(&info.id))
+    fn has_streams_for_client(&self, clid: i32) -> bool {
+        self.infos.values().any(|info| info.client_id == clid)
     }
 
     fn list_infos(&self) -> Vec<StreamInfo> {
@@ -192,15 +207,15 @@ impl StreamsState {
     }
 }
 
-fn streams_event_bucket(event: &StreamsEvent) -> Option<usize> {
+fn streams_event_bucket(event: &StreamsEvent) -> usize {
     match event {
-        StreamsEvent::Error(_) => Some(0),
-        StreamsEvent::Warning(_) => Some(1),
-        StreamsEvent::Started(_)
-        | StreamsEvent::Updated(_)
-        | StreamsEvent::Stopped(_)
-        | StreamsEvent::ViewerJoined(_)
-        | StreamsEvent::ViewerLeft(_) => None,
+        StreamsEvent::Error(_) => StreamsEventName::Error.bucket(),
+        StreamsEvent::Warning(_) => StreamsEventName::Warning.bucket(),
+        StreamsEvent::Started(_) => StreamsEventName::Started.bucket(),
+        StreamsEvent::Updated(_) => StreamsEventName::Updated.bucket(),
+        StreamsEvent::Stopped(_) => StreamsEventName::Stopped.bucket(),
+        StreamsEvent::ViewerJoined(_) => StreamsEventName::ViewerJoined.bucket(),
+        StreamsEvent::ViewerLeft(_) => StreamsEventName::ViewerLeft.bucket(),
     }
 }
 
@@ -210,10 +225,14 @@ fn server_error_of(err: &crate::Error) -> Option<crate::ServerError> {
             id,
             server_message,
             extra_message,
+            failed_permission_id,
+            failed_permission,
         } => Some(crate::ServerError {
             id: id.clone(),
             server_message: server_message.clone(),
             extra_message: extra_message.clone(),
+            failed_permission_id: *failed_permission_id,
+            failed_permission: failed_permission.clone(),
         }),
         _ => None,
     }
@@ -229,7 +248,7 @@ fn translate_stream_error(err: crate::Error, stream_id: Option<&str>) -> StreamE
     {
         return StreamEndedError {
             stream_id: id.to_string(),
-            cause: Some(server_err),
+            cause: Some(Box::new(server_err)),
         }
         .into();
     }
@@ -247,6 +266,9 @@ pub(crate) struct StreamsInner {
 impl Drop for StreamsInner {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap();
+        for unsub in state.subscriptions.drain(..) {
+            unsub.unsubscribe();
+        }
         for (_, entry) in state.gone_timers.drain() {
             entry.handle.abort();
         }
@@ -310,24 +332,15 @@ impl Streams {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_forget(&self, clid: i32) {
-        self.inner.forget(clid);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_has_gone_timer(&self, clid: i32) -> bool {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .gone_timers
-            .contains_key(&clid)
-    }
-
-    #[cfg(test)]
     pub(crate) fn test_adopt_published(&self, info: StreamInfo) -> PublishedStream {
-        let mut state = self.inner.state.lock().unwrap();
-        self.inner.adopt(&mut state, info)
+        let (published, event) = {
+            let mut state = self.inner.state.lock().unwrap();
+            self.inner.adopt(&mut state, info)
+        };
+        if let Some(ev) = event {
+            let _ = self.inner.hub.emit(ev);
+        }
+        published
     }
 
     #[cfg(test)]
@@ -336,18 +349,8 @@ impl Streams {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_expire_gone_with_timer(&self, clid: i32, token: u64) {
-        {
-            let mut state = self.inner.state.lock().unwrap();
-            state.gone_timers.insert(
-                clid,
-                GoneTimerEntry {
-                    token,
-                    handle: tokio::spawn(async {}),
-                },
-            );
-        }
-        self.inner.expire_gone(clid, token);
+    pub(crate) fn test_has_closed_views(&self) -> bool {
+        !self.inner.state.lock().unwrap().closed_views.set.is_empty()
     }
 
     fn build(
@@ -359,7 +362,7 @@ impl Streams {
         let inner = Arc::new(StreamsInner {
             client: client.weak_handle(),
             state: Mutex::new(StreamsState::new(options.remember_denied)),
-            hub: EventHub::new(2, streams_event_bucket),
+            hub: EventHub::new(7, 2, streams_event_bucket),
             gone_grace,
             refresh_cooldown,
         });
@@ -371,127 +374,155 @@ impl Streams {
     }
 
     fn register_client_hooks(client: &Client, inner: &Arc<StreamsInner>) {
-        let weak = Arc::downgrade(inner);
-        client.on_connected(Arc::new(move |_| {
-            if let Some(streams) = weak.upgrade() {
-                streams.scan_view_clients(false);
-            }
-        }));
+        let mut subs = Vec::with_capacity(9);
 
         let weak = Arc::downgrade(inner);
-        client.on_view_ready(Arc::new(move |event| {
-            if let Some(streams) = weak.upgrade()
-                && matches!(event, Event::ViewReady(_))
-            {
-                streams.scan_view_clients(false);
-            }
-        }));
+        subs.push(client.on(
+            EventName::Connected,
+            Arc::new(move |_| {
+                if let Some(streams) = weak.upgrade()
+                    && !streams.state.lock().unwrap().disposed
+                {
+                    streams.scan_view_clients(false);
+                }
+            }),
+        ));
 
         let weak = Arc::downgrade(inner);
-        client.on_view_changed(Arc::new(move |event| {
-            if let Some(streams) = weak.upgrade()
-                && matches!(event, Event::ViewChanged(_))
-            {
-                streams.scan_view_clients(false);
-            }
-        }));
+        subs.push(client.on(
+            EventName::ViewReady,
+            Arc::new(move |event| {
+                if let Some(streams) = weak.upgrade()
+                    && !streams.state.lock().unwrap().disposed
+                    && matches!(event, Event::ViewReady(_))
+                {
+                    streams.scan_view_clients(false);
+                }
+            }),
+        ));
 
         let weak = Arc::downgrade(inner);
-        client.on_client_enter(Arc::new(move |event| {
-            let Some(streams) = weak.upgrade() else {
-                return;
-            };
-            if let Event::ClientEnter(ev) = event {
-                let info = ev.client;
-                let self_clid = streams.client.upgrade().map_or(0, |h| h.client_id());
-                if self_clid != 0 && info.id == self_clid {
+        subs.push(client.on(
+            EventName::ViewChanged,
+            Arc::new(move |event| {
+                if let Some(streams) = weak.upgrade()
+                    && !streams.state.lock().unwrap().disposed
+                    && matches!(event, Event::ViewChanged(_))
+                {
+                    streams.scan_view_clients(false);
+                }
+            }),
+        ));
+
+        let weak = Arc::downgrade(inner);
+        subs.push(client.on(
+            EventName::ClientEnter,
+            Arc::new(move |event| {
+                let Some(streams) = weak.upgrade() else {
+                    return;
+                };
+                if streams.state.lock().unwrap().disposed {
                     return;
                 }
-                if let Some(streaming) = info.is_streaming {
-                    streams
-                        .state
-                        .lock()
-                        .unwrap()
-                        .known_client_streaming
-                        .insert(info.id, streaming);
-                    if streaming {
-                        streams.cancel_gone(info.id);
-                        streams.discover(info.id);
-                    } else {
-                        streams.forget(info.id);
+                if let Event::ClientEnter(ev) = event {
+                    let info = ev.client;
+                    if let Some(streaming) = info.is_streaming {
+                        if streaming {
+                            streams.cancel_gone(info.id);
+                            streams.discover(info.id);
+                        } else {
+                            streams.forget(info.id);
+                        }
                     }
                 }
-            }
-        }));
+            }),
+        ));
 
         let weak = Arc::downgrade(inner);
-        client.on_client_updated(Arc::new(move |event| {
-            let Some(streams) = weak.upgrade() else {
-                return;
-            };
-            if let Event::ClientUpdated(ev) = event {
-                let self_clid = streams.client.upgrade().map_or(0, |h| h.client_id());
-                if self_clid != 0 && ev.id == self_clid {
+        subs.push(client.on(
+            EventName::ClientUpdated,
+            Arc::new(move |event| {
+                let Some(streams) = weak.upgrade() else {
+                    return;
+                };
+                if streams.state.lock().unwrap().disposed {
                     return;
                 }
-                if let Some(&streaming) = ev.changes.is_streaming.value() {
-                    let prev = streams
-                        .state
-                        .lock()
-                        .unwrap()
-                        .known_client_streaming
-                        .insert(ev.id, streaming);
+                if let Event::ClientUpdated(ev) = event
+                    && let Some(&streaming) = ev.changes.is_streaming.value()
+                {
                     if streaming {
                         streams.cancel_gone(ev.id);
                         streams.discover(ev.id);
-                    } else if prev != Some(false) {
+                    } else {
                         streams.forget(ev.id);
                     }
                 }
-            }
-        }));
+            }),
+        ));
 
         let weak = Arc::downgrade(inner);
-        client.on_client_leave(Arc::new(move |event| {
-            let Some(streams) = weak.upgrade() else {
-                return;
-            };
-            if let Event::ClientLeave(leave) = event {
-                let published: Vec<PublishedStream> = {
-                    let mut state = streams.state.lock().unwrap();
-                    state.asked.remove(&leave.id);
-                    state.last_discover_at.remove(&leave.id);
-                    state.known_client_streaming.remove(&leave.id);
-                    state.published.values().cloned().collect()
+        subs.push(client.on(
+            EventName::ClientLeave,
+            Arc::new(move |event| {
+                let Some(streams) = weak.upgrade() else {
+                    return;
                 };
-                for stream in published {
-                    stream.inner.drop_pending(leave.id);
+                if let Event::ClientLeave(leave) = event {
+                    let published: Vec<PublishedStream> = {
+                        let mut state = streams.state.lock().unwrap();
+                        if state.disposed {
+                            return;
+                        }
+                        state.asked.remove(&leave.id);
+                        state.last_discover_at.remove(&leave.id);
+                        state.published.values().cloned().collect()
+                    };
+                    for stream in published {
+                        stream.inner.drop_pending(leave.id);
+                    }
                 }
-            }
-        }));
+            }),
+        ));
 
         let weak = Arc::downgrade(inner);
-        client.on_raw_notification(Arc::new(move |event| {
+        subs.push(client.on(
+            EventName::Notification,
+            Arc::new(move |event| {
+                let Some(streams) = weak.upgrade() else {
+                    return;
+                };
+                if let Event::Notification(ev) = event {
+                    streams.on_notification(&ev.name, &ev.params);
+                }
+            }),
+        ));
+
+        let weak = Arc::downgrade(inner);
+        subs.push(client.on_raw_notification_unsub(Arc::new(move |event| {
             let Some(streams) = weak.upgrade() else {
                 return;
             };
-            match event {
-                Event::RawNotification { name, items } => {
-                    streams.on_raw_notification(&name, &items);
-                }
-                Event::NotificationOverflow { .. } => {
-                    streams.scan_view_clients(true);
-                }
-                _ => {}
+            if !streams.state.lock().unwrap().disposed
+                && matches!(event, Event::NotificationOverflow { .. })
+            {
+                streams.scan_view_clients(true);
             }
-        }));
+        })));
 
         let weak = Arc::downgrade(inner);
-        client.on_disconnected(Arc::new(move |_| {
-            if let Some(streams) = weak.upgrade() {
-                streams.reset(StreamEndCause::Disconnected);
-            }
-        }));
+        subs.push(client.on(
+            EventName::Disconnected,
+            Arc::new(move |_| {
+                if let Some(streams) = weak.upgrade()
+                    && !streams.state.lock().unwrap().disposed
+                {
+                    streams.reset(StreamEndCause::Disconnected);
+                }
+            }),
+        ));
+
+        inner.state.lock().unwrap().subscriptions = subs;
     }
 
     /// Whether the current server declares the `STREAM_P2P` capability extension.
@@ -519,6 +550,20 @@ impl Streams {
         self.inner.hub.subscribe()
     }
 
+    /// Subscribe to a single [`StreamsEventName`] bucket without draining other buffered buckets.
+    pub fn subscribe_event(&self, event: StreamsEventName) -> StreamSubscription<StreamsEvent> {
+        self.inner.hub.subscribe_bucket(event.bucket())
+    }
+
+    /// Register a callback for a single [`StreamsEventName`] bucket (replaying buffered events for that bucket only).
+    pub fn on(
+        &self,
+        event: StreamsEventName,
+        listener: impl Fn(StreamsEvent) + Send + Sync + 'static,
+    ) -> Unsubscribe {
+        self.inner.hub.on_bucket(event.bucket(), Arc::new(listener))
+    }
+
     /// Start a new screen/window/camera stream.
     pub async fn publish(&self, options: PublishOptions) -> Result<PublishedStream, StreamError> {
         self.inner.publish(options).await
@@ -536,8 +581,16 @@ impl Streams {
     /// Stop listening to clients and clean up every local stream session; while still connected it makes a best effort to send
     /// `stopstream` and `joinstreamrequest is_remove=1`.
     pub fn dispose(&self) {
-        if self.inner.state.lock().unwrap().disposed {
-            return;
+        let subs = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.disposed {
+                return;
+            }
+            state.disposed = true;
+            std::mem::take(&mut state.subscriptions)
+        };
+        for unsub in subs {
+            unsub.unsubscribe();
         }
         self.inner.reset(StreamEndCause::Disposed);
     }

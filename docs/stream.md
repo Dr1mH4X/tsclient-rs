@@ -4,7 +4,7 @@
 
 `tsclient_rs::stream` is the control-plane wrapper for TeamSpeak 6 screen sharing (`setupstream`, watch requests, SDP/ICE pass-through, lifecycle cleanup). It contains no WebRTC, codec, or media code; SDP and ICE go to the caller's WebRTC stack.
 
-Types, defaults, and error definitions live in [`src/stream/types.rs`](../src/stream/types.rs), [`src/stream/errors.rs`](../src/stream/errors.rs), and [`src/errors.rs`](../src/errors.rs). Runnable examples: [`examples/stream_publish.rs`](../examples/stream_publish.rs) and [`examples/stream_watch.rs`](../examples/stream_watch.rs).
+Types, defaults, and error definitions live in [`src/stream/types.rs`](../src/stream/types.rs), [`src/stream/errors.rs`](../src/stream/errors.rs), and [`src/core/errors.rs`](../src/core/errors.rs). Runnable examples: [`examples/stream_publish.rs`](../examples/stream_publish.rs) and [`examples/stream_watch.rs`](../examples/stream_watch.rs).
 
 ## Enable and prerequisites
 
@@ -16,7 +16,7 @@ version = "0.4.0"
 features = ["stream"]
 ```
 
-- The server must declare `STREAM_P2P` (`STREAM_P2P_EXTENSION`) in `virtualserver_capability_extensions`. `Streams::supported()` reads cached `ServerInfo` (returns `false` before `ServerInfo` is ready or if the extension is missing; cache can survive disconnect, but sends still return `NotConnected`).
+- The server must declare `STREAM_P2P` (`STREAM_P2P_EXTENSION`) in `virtualserver_capability_extensions`. `Streams::supported()` reads `ServerCapabilities`; missing `STREAM_P2P` fails `publish`/`watch` with `StreamsUnsupportedError` (including `ServerFamily`, `version`, and `extensions`) without sending anything.
 - Without any feature, `ClientInfo.is_streaming: Option<bool>` distinguishes unreported (`None`) from explicit `0` (`Some(false)`).
 
 ## Runnable examples
@@ -56,12 +56,12 @@ Verified against TeamSpeak 6 clients (see [FlSpeak](https://github.com/Dr1mH4X/F
 
 - **Mount scan**: if the client is connected and `ViewStatus::Live` when `Streams::new` runs, it immediately scans for `is_streaming == Some(true)` and sends `requeststreaminfo`.
 - **Publishing**: transport mode is fixed to `mode=1` (P2P). `publish` validates `source`/`accessibility` (rejects `Unknown`) and `bitrate <= i32::MAX`, then awaits `setupstream` and `notifystreamstarted` matching `return_code`.
-- **`JoinRequest`**: `accept(offer, message)` requires non-empty `offer`; on send failure state becomes `Failed` and the peer ends with `PeerCloseCause::Closed`. `deny(reason)` sends `decision=0` with empty `offer` (required by protocol); with `remember_denied`, up to 1024 denied UIDs are suppressed. A repeat request from the same `viewer_clid` closes the old `ViewerPeer` with `PeerCloseCause::Left` before dispatching the new request. `accept` and `deny` are single-use.
-- **`ViewerPeer` / `PublishedStream::stop`**: `send_offer` emits `StreamWarningCode::OfferWithoutAudio` when `m=audio` is absent, then still sends. `close()` is local-only; `kick()` sends `removeclientfromstream` and ignores `StreamNotFound`, `StreamNotParticipating`, and `CommandNotFound`. `stop()` cleans up local stream and viewer state even on non-`5635` errors or timeout; stopping an ended stream returns `Ok(())`.
-- **Watching**: `refresh_client(client_id)` deduplicates in-flight queries and cools down for 2 seconds (`REFRESH_COOLDOWN_MS`), silently ignoring self, `clid == 0`, disconnected, or unsupported servers. `watch` accepts `&str`, `&String`, or `&StreamInfo`; rejects unknown IDs (`Ended`), non-P2P (`TransportUnsupported`), and duplicate watches (`Client`). Early signaling before publisher decision buffers up to 256 entries (drops oldest and emits `StreamsEvent::Error`). `StreamView::offer()` holds the initial offer; it is not re-emitted as `PeerEvent::Offer`.
-- **Disconnect & `dispose()`**: disconnect and `dispose()` end handles with `Disconnected` / `Disposed` without emitting per-stream `StreamsEvent::Stopped`. `dispose()` makes a best-effort `stopstream` / `joinstreamrequest is_remove=1` while connected and clears deny memory; dropping `Streams` alone sends nothing.
-- **2-second grace period (`GONE_GRACE_MS`)**: when `client_is_streaming` turns `false`, wait 2s for `notifystreamstopped` (`StreamEndCause::Server` with `reason`); otherwise clean up with `StreamEndCause::Gone`. A new `notifystreamstarted` or `is_streaming == Some(true)` cancels the timer. Local `clid` and locally published stream IDs are exempt from `Gone`.
-- **Pre-subscriber retention**: `StreamsEvent::{Error, Warning}` and `PublishedStreamEvent::{Request, Ended}` each retain up to 256 entries before the first subscriber.
+- **`JoinRequest`**: `accept(offer, message)` / `accept_with_options(offer, options)` require non-empty `offer`; on send failure state becomes `Failed` and the peer ends with `PeerCloseCause::Closed`. `deny(reason)` / `deny_with_options(options)` send `decision=0` with empty `offer` (required by protocol); with `remember_denied`, up to 1024 denied UIDs are suppressed. A repeat `notifyjoinstreamrequest` from an already-accepted viewer is ignored (matching `teamspeak-js`); a viewer may request again only after its prior `ViewerPeer` closes or leaves. `accept` and `deny` are single-use.
+- **`ViewerPeer` / `PublishedStream::stop`**: `send_offer` emits `StreamWarningCode::OfferWithoutAudio` whenever `m=audio` is absent (even if the peer is closed), then sends or fails with closed error. `close()` is local-only; `kick()` sends `removeclientfromstream` and ignores `StreamNotFound`, `StreamNotParticipating`, and `CommandNotFound`. `stop(reason)` / `stop_with_options(options)` treat `5635` (`StreamNotFound`) as already stopped and leave local stream state active on non-`5635` errors or timeout; stopping an ended stream returns `Ok(())`.
+- **Watching**: `refresh_client(client_id)` deduplicates in-flight queries and cools down for 2 seconds (`REFRESH_COOLDOWN_MS`), silently ignoring self, `clid == 0`, disconnected, or unsupported servers. `watch` accepts `&str`, `&String`, or `&StreamInfo`; rejects unknown IDs (`Ended`), non-P2P modes including `mode=0` (`TransportUnsupported`), and duplicate watches (`Client`). `joinstreamrequest` uses the 10s command timeout, followed by a separate `options.timeout_ms` (default 60s) wait for the publisher's decision. Early signaling before publisher decision buffers up to 256 entries (drops oldest and emits `StreamsEvent::Error`). `StreamView::offer()` holds the initial offer; `StreamView::close()` is an alias of `leave()`.
+- **Disconnect & `dispose()`**: disconnect and `dispose()` end handles with `Disconnected` / `Disposed` without emitting per-stream `StreamsEvent::Stopped`, and clear `closed_views` after ending views. `dispose()` unsubscribes all client listeners, makes a best-effort `stopstream` / `joinstreamrequest is_remove=1` while connected, and clears deny memory; dropping `Streams` unsubscribes listeners and aborts timers without sending commands.
+- **2-second grace period (`GONE_GRACE_MS`)**: when `client_is_streaming` turns `false` for any client (including self, matching `teamspeak-js`), wait 2s for `notifystreamstopped` (`StreamEndCause::Server` with `reason`); otherwise clean up with `StreamEndCause::Gone`. A subsequent `is_streaming == Some(true)` (or all of that client's streams ending) cancels the timer.
+- **Per-event pre-subscriber retention**: `StreamsEvent::{Error, Warning}`, `PublishedStreamEvent::{Request, Ended}`, `PeerEvent::*`, and `JoinRequestEvent::Closed` retain up to 256 entries per event bucket. Subscribing to a single event via `subscribe_event(...)` or `on(...)` replays and drains only that bucket, leaving other buffered event buckets intact.
 
 ## Wire protocol
 
@@ -76,6 +76,6 @@ Verified against TeamSpeak 6 clients (see [FlSpeak](https://github.com/Dr1mH4X/F
 | `requeststreaminfo` | C→S | Query client's active stream |
 | `notifystream*` | S→C | Stream state and signaling notifications |
 
-- Escaped UTF-8 byte count is checked against `MAX_COMMAND_LINE_BYTES` (9,150 bytes, excluding the appended `return_code` suffix) before sending.
-- `parse_signal` accepts `offer` / `reconnectOffer` (`args` as string or object with `offer`/`sdp`), `answer` (`answer`, fallback `sdp`), `iceCandidate` (`sdp` fallback `candidate`; `mid`/`sdpMid` string or number; `mLine`/`sdpMLineIndex` number or numeric string clamped to `u16`). Unrecognized shapes pass through as `ParsedSignal::Raw(RawSignal)`.
-- Outbound candidates omit `None` `sdp_mid` and `sdp_m_line_index` so peers do not fail parsing `null`.
+- Escaped UTF-8 byte count is checked against `MAX_COMMAND_LINE_BYTES` (9,150 bytes, excluding the appended `return_code` suffix) before sending. Command and notification name enums are exported as `StreamCommandName` and `StreamNotificationName`.
+- `parse_signal` matches `teamspeak-js`: `offer` / `reconnectOffer` accept `args` as a string or object with `offer`/`sdp`; `answer` accepts `args.answer` string only; `iceCandidate` accepts `args.sdp` string, `args.mid` string (else `None`), and `args.mLine` uint16 number (else `None`). Unrecognized shapes pass through as `ParsedSignal::Raw(RawSignal)`.
+- Outbound candidates always emit `sdp`, `mid` (string or `null`), and `mLine` (number or `null`), matching `teamspeak-js`.
