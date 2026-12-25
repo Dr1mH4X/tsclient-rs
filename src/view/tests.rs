@@ -1,3 +1,5 @@
+use crate::types::Patch;
+
 use super::*;
 
 fn row(values: &[(&str, &str)]) -> HashMap<String, String> {
