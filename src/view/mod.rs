@@ -845,7 +845,7 @@ pub fn parse_channel_changes(params: &HashMap<String, String>) -> ChannelChanges
         c.needed_talk_power = Patch::Set(parse_i32_num(v));
     }
     if let Some(v) = params.get("channel_icon_id") {
-        c.icon_id = match parse_nonzero_icon_id(v) {
+        c.icon_id = match parse_icon_id(v) {
             Some(id) => Patch::Set(id),
             None => Patch::Clear,
         };
@@ -980,7 +980,7 @@ pub fn parse_server_group(params: &HashMap<String, String>) -> Option<ServerGrou
             .get("type")
             .map(|v| parse_i32_num(v))
             .unwrap_or_default(),
-        icon_id: params.get("iconid").and_then(|v| parse_nonzero_icon_id(v)),
+        icon_id: params.get("iconid").and_then(|v| parse_icon_id(v)),
         save_db: params.get("savedb").map(|v| parse_flag(v)).unwrap_or(false),
         sort_id: params
             .get("sortid")
@@ -1018,7 +1018,7 @@ pub fn parse_channel_group(params: &HashMap<String, String>) -> Option<ChannelGr
             .get("type")
             .map(|v| parse_i32_num(v))
             .unwrap_or_default(),
-        icon_id: params.get("iconid").and_then(|v| parse_nonzero_icon_id(v)),
+        icon_id: params.get("iconid").and_then(|v| parse_icon_id(v)),
         save_db: params.get("savedb").map(|v| parse_flag(v)).unwrap_or(false),
         sort_id: params
             .get("sortid")
@@ -1217,7 +1217,7 @@ pub fn parse_client_changes(params: &HashMap<String, String>) -> ClientChanges {
         };
     }
     if let Some(v) = params.get("client_icon_id") {
-        c.icon_id = match parse_nonzero_icon_id(v) {
+        c.icon_id = match parse_icon_id(v) {
             Some(id) => Patch::Set(id),
             None => Patch::Clear,
         };
@@ -1355,7 +1355,8 @@ pub fn apply_client_changes(entry: &ClientInfo, changes: &ClientChanges) -> Clie
 
 // ---- Parsing helpers -----------------------------------------------------------
 
-/// Channel and server icon parsing: an explicit `0` stays `Some(0)`; signed 32-bit and sign-extended 64-bit forms are accepted.
+/// Icon ID parsing aligned with JS `parseIconID`: `0` and invalid values normalize to `None`;
+/// signed 32-bit and sign-extended 64-bit forms convert to unsigned `u32`.
 pub(crate) fn parse_icon_id(value: &str) -> Option<u32> {
     let value = value.trim().parse::<i128>().ok()?;
     const SIGN_EXTENDED_MIN: i128 = (u64::MAX as i128) - (1 << 31) + 1;
@@ -1367,12 +1368,8 @@ pub(crate) fn parse_icon_id(value: &str) -> Option<u32> {
     if !(-(1i128 << 31)..(1i128 << 32)).contains(&value) {
         return None;
     }
-    Some(value as i64 as u32)
-}
-
-/// Client, channel, and group icon parsing: 0 and invalid values mean no icon (`None`), aligned with JS `parseIconID`.
-fn parse_nonzero_icon_id(value: &str) -> Option<u32> {
-    parse_icon_id(value).filter(|&id| id != 0)
+    let id = value as i64 as u32;
+    (id != 0).then_some(id)
 }
 
 fn parse_client_id(params: &HashMap<String, String>) -> Option<i32> {

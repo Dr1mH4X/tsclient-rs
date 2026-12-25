@@ -103,8 +103,8 @@ pub use discovery::{Resolver, lookup_tsdns, lookup_tsdns as lookupTSDNS};
 pub use reconnect::{
     DEFAULT_RECONNECT_FACTOR, DEFAULT_RECONNECT_INITIAL_DELAY_MS, DEFAULT_RECONNECT_JITTER,
     DEFAULT_RECONNECT_MAX_ATTEMPTS, DEFAULT_RECONNECT_MAX_DELAY_MS, backoff_delay,
-    backoff_delay as backoffDelay, default_should_retry,
-    default_should_retry as defaultShouldRetry, validate_reconnect_options,
+    backoff_delay as backoffDelay, default_client_should_retry,
+    default_client_should_retry as defaultClientShouldRetry, validate_reconnect_options,
 };
 
 pub use view::{
@@ -140,7 +140,8 @@ pub use api::{
     ApiKeyOwner, AvatarTransferOptions, ClientDatabaseEditOptions, ClientDatabaseEntry,
     ClientDatabasePageOptions, ClientDatabasePager, ClientPermissionOptions, ClientPermissionValue,
     Complaint, ComplaintListOptions, CustomProperty, CustomPropertyMatch,
-    DEFAULT_CLIENT_DB_PAGE_SIZE, DEFAULT_FILE_TREE_MAX_DEPTH, DownloadFileOptions, LogPage,
+    DEFAULT_CLIENT_DB_PAGE_SIZE, DEFAULT_FILE_TREE_MAX_DEPTH, DownloadFileOptions, FileTransfer,
+    FileTransferDefaults, LogPage,
     LogViewOptions, MessageFlags, OfflineMessage, OwnPermission, PagingOptions, PermissionEntry,
     PermissionIdMapping, PermissionInfo, PermissionKey, PermissionKey as Permission,
     PermissionListOptions, PermissionLocation, PermissionOverviewEntry, PermissionValue,
@@ -166,7 +167,9 @@ pub use api::{
     add_server_group_permissions_by_type,
     add_server_group_permissions_by_type as addServerGroupPermissionsByType, add_temp_password,
     add_temp_password as addTempPassword, avatar_file_name, avatar_file_name as avatarFileName,
-    ban_client, ban_client as banClient, ban_clients, ban_clients as banClients, client_kick,
+    ban_client, ban_client as banClient, ban_clients, ban_clients as banClients,
+    classic_avatar_path, classic_avatar_path as classicAvatarPath, classic_icon_path,
+    classic_icon_path as classicIconPath, client_kick,
     client_kick as clientKick, client_kick as kickClient, client_move, client_move as clientMove,
     client_move as moveClient, client_update, client_update as clientUpdate, close_private_chat,
     close_private_chat as closePrivateChat, copy_channel_group,
@@ -311,18 +314,20 @@ pub use api::{
 
 #[cfg(feature = "s3")]
 pub use api::{
-    DownloadS3FileOptions, S3AvatarOptions, S3DownloadDataOptions, S3TransferOptions,
-    UploadS3FileOptions, complete_s3_file_upload, complete_s3_file_upload as completeS3FileUpload,
-    delete_s3_file, delete_s3_file as deleteS3File, download_s3_avatar,
-    download_s3_avatar as downloadS3Avatar, download_s3_file, download_s3_file as downloadS3File,
-    download_s3_file_data, download_s3_file_data as downloadS3FileData, download_s3_file_to_writer,
+    DownloadS3FileOptions, S3AvatarOptions, S3Defaults, S3DownloadDataOptions, S3Files,
+    S3TransferOptions, UploadS3FileOptions, complete_s3_file_upload,
+    complete_s3_file_upload as completeS3FileUpload, delete_s3_file,
+    delete_s3_file as deleteS3File, download_s3_avatar, download_s3_avatar as downloadS3Avatar,
+    download_s3_file, download_s3_file as downloadS3File, download_s3_file_data,
+    download_s3_file_data as downloadS3FileData, download_s3_file_to_writer,
     download_s3_file_to_writer as downloadS3FileToWriter, download_s3_icon,
     download_s3_icon as downloadS3Icon, init_s3_file_download,
     init_s3_file_download as initS3FileDownload, init_s3_file_upload,
     init_s3_file_upload as initS3FileUpload, list_s3_files, list_s3_files as listS3Files,
     remove_s3_avatar, remove_s3_avatar as removeS3Avatar, remove_s3_icon,
     remove_s3_icon as removeS3Icon, rename_s3_file, rename_s3_file as renameS3File,
-    rename_s3_files, rename_s3_files as renameS3Files, upload_s3_avatar,
+    rename_s3_files, rename_s3_files as renameS3Files, s3_avatar_path,
+    s3_avatar_path as s3AvatarPath, s3_icon_path, s3_icon_path as s3IconPath, upload_s3_avatar,
     upload_s3_avatar as uploadS3Avatar, upload_s3_file, upload_s3_file as uploadS3File,
     upload_s3_file_data, upload_s3_file_data as uploadS3FileData, upload_s3_icon,
     upload_s3_icon as uploadS3Icon,

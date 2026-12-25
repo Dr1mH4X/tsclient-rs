@@ -43,7 +43,7 @@ use crate::types::{
 #[cfg(feature = "s3")]
 use crate::types::{
     CompleteS3UploadOptions, S3FileDownloadInfo, S3FileEntry, S3FileOptions, S3FileRename,
-    S3FileUploadInfo, S3UploadResult,
+    S3FileUploadInfo,
 };
 
 use super::{Client, ClientInner};
@@ -1553,7 +1553,7 @@ impl Client {
         path: &str,
         data: &[u8],
         options: &UploadS3FileOptions,
-    ) -> Result<S3UploadResult, Error> {
+    ) -> Result<(), Error> {
         crate::api::upload_s3_file(self, channel_id, path, data, options).await
     }
 

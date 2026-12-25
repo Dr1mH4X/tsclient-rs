@@ -49,9 +49,16 @@ pub fn icon_id_of(data: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
-/// Icon files live in channel 0; the file name is the unsigned CRC-32 decimal value: `/icon_<id>`.
+/// Bare icon file name using the unsigned CRC-32 decimal value: `icon_<id>` (no leading `/`).
 pub fn icon_file_name(icon_id: u32) -> String {
-    format!("/icon_{icon_id}")
+    format!("icon_{icon_id}")
+}
+
+/// Channel-0 classic file transfer path for an icon: `/<icon_file_name(id)>` (`/icon_<id>`).
+///
+/// The classic server maps this path into channel 0's `icons` directory.
+pub fn classic_icon_path(icon_id: u32) -> String {
+    format!("/{}", icon_file_name(icon_id))
 }
 
 /// Convert an unsigned icon ID into the signed 32-bit `i_icon_id` permission value on the wire.
@@ -62,7 +69,7 @@ fn icon_perm_value(icon_id: u32) -> i32 {
 /// Upload a custom icon to channel 0 (`/icon_<crc32>`, `overwrite=1`), verify the stored byte count, and return the unsigned CRC-32 icon ID.
 ///
 /// - Empty bytes are rejected; `options.max_size` is checked before negotiating (the server also enforces `i_max_icon_filesize` with 2565).
-/// - An empty `options.host` uses the server-reported `ip` or `client.host()`.
+/// - An empty `options.host` uses the server-reported `ip` or `client.remote_host()`.
 /// - A failed dial or mid-transfer cancel runs a best-effort `ftstop` to free the pending slot.
 pub async fn upload_icon(
     client: &Client,
@@ -82,7 +89,7 @@ pub async fn upload_icon(
         )));
     }
     let id = icon_id_of(data);
-    let file_name = icon_file_name(id);
+    let file_name = classic_icon_path(id);
     let init_opts = FileUploadOptions {
         password: None,
         overwrite: true,
@@ -121,7 +128,7 @@ pub async fn upload_icon(
 
 /// Download icon bytes; returns `Ok(None)` when the server has no such icon (errors 2051/2054).
 ///
-/// An empty `options.host` uses the server-reported `ip` or `client.host()`.
+/// An empty `options.host` uses the server-reported `ip` or `client.remote_host()`.
 pub async fn download_icon(
     client: &Client,
     icon_id: u32,
@@ -130,7 +137,7 @@ pub async fn download_icon(
     if icon_id == 0 {
         return Err(Error::FileTransfer("icon ID must be non-zero".into()));
     }
-    download_channel_zero_optional(client, &icon_file_name(icon_id), options).await
+    download_channel_zero_optional(client, &classic_icon_path(icon_id), options).await
 }
 
 /// Delete a custom icon file in channel 0 (`ftdeletefile cid=0 cpw= name=/icon_<id>`).
@@ -138,7 +145,7 @@ pub async fn remove_icon(client: &Client, icon_id: u32) -> Result<(), Error> {
     delete_file(
         client,
         0,
-        &[icon_file_name(icon_id)],
+        &[classic_icon_path(icon_id)],
         &FileOptions::default(),
     )
     .await
@@ -303,8 +310,10 @@ mod tests {
 
     #[test]
     fn icon_file_names_use_unsigned_decimal_ids() {
-        assert_eq!(icon_file_name(3_009_859_579), "/icon_3009859579");
-        assert_eq!(icon_file_name(u32::MAX), "/icon_4294967295");
+        assert_eq!(icon_file_name(3_009_859_579), "icon_3009859579");
+        assert_eq!(icon_file_name(u32::MAX), "icon_4294967295");
+        assert_eq!(classic_icon_path(3_009_859_579), "/icon_3009859579");
+        assert_eq!(classic_icon_path(u32::MAX), "/icon_4294967295");
     }
 
     #[test]

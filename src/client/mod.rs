@@ -191,6 +191,7 @@ impl ClientInner {
     }
 
     pub(super) fn reset_session_metadata(&mut self) {
+        self.connected_host = None;
         self.server_properties = None;
         if !self.own_permissions.is_empty() {
             self.own_permissions.clear();
@@ -208,7 +209,7 @@ impl ClientInner {
         let props = crate::server_info::extract_server_properties(params, true);
         let info = crate::server_info::build_server_info(&props);
         self.server_properties = Some(props);
-        self.dispatch_event(Event::ServerInfoUpdated(info));
+        self.dispatch_event(Event::ServerInfoUpdated(Box::new(info)));
     }
 
     fn update_server_info(
@@ -229,7 +230,7 @@ impl ClientInner {
 
     fn merge_server_info(&mut self, params: &HashMap<String, String>, include_counters: bool) {
         if let Some(info) = self.update_server_info(params, include_counters) {
-            self.dispatch_event(Event::ServerInfoUpdated(info));
+            self.dispatch_event(Event::ServerInfoUpdated(Box::new(info)));
         }
     }
 
@@ -315,6 +316,7 @@ pub struct Client {
     pub handler: Arc<Mutex<PacketHandler>>,
     pub logger: Arc<dyn Logger>,
     pub nickname: String,
+    addr: String,
     resolver: Arc<dyn AddrResolver>,
     throttle: Arc<tokio::sync::Mutex<CommandThrottle>>,
     final_cmd_handler: Arc<Mutex<CommandHandler>>,
@@ -359,7 +361,7 @@ impl Client {
                 Arc::clone(&logger),
                 nickname.clone(),
                 identity,
-                addr,
+                addr.clone(),
                 client_init_options,
                 reconnect_options,
                 cmd_middlewares,
@@ -401,6 +403,7 @@ impl Client {
             handler,
             logger,
             nickname,
+            addr,
             resolver,
             throttle,
             final_cmd_handler,
@@ -441,16 +444,20 @@ impl Client {
         inner.identity.uid(inner.capabilities.uid_algorithm)
     }
 
-    /// Host of the server this client is connected to (or configured to connect to),
-    /// with port and IPv6 brackets stripped so it can be dialed directly for file transfers.
-    pub fn host(&self) -> String {
+    /// Raw server address passed to [`Client::new`], before resolution.
+    pub fn address(&self) -> &str {
+        &self.addr
+    }
+
+    /// Resolved server host of the active connection (without port or IPv6 brackets),
+    /// or `None` when not connected.
+    pub fn remote_host(&self) -> Option<String> {
         let inner = self.inner.lock().unwrap();
-        if let Some(ref host) = inner.connected_host {
-            return host.clone();
+        if inner.status == ClientStatus::Connected {
+            inner.connected_host.clone()
+        } else {
+            None
         }
-        crate::helpers::split_host_port(&inner.addr, "9987")
-            .0
-            .to_string()
     }
 
     /// Current effective nickname, including server-side renames.

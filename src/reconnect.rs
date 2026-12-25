@@ -83,7 +83,7 @@ pub fn backoff_delay(options: &ReconnectOptions, attempt: u32) -> Duration {
     Duration::from_millis(jittered_delay_ms(options, attempt, rand::random::<f64>))
 }
 
-/// Default retry decision for automatic reconnection — mirrors `teamspeak-js`'s `defaultShouldRetry`.
+/// Default retry decision for automatic reconnection — mirrors `teamspeak-js`'s `defaultClientShouldRetry`.
 ///
 /// Returns `true` for transient network/transport failures (`ConnectionTimeout`, `ConnectionStalled`,
 /// IO/DNS errors, server stops/shutdowns, and transient server errors like `521` too many clones).
@@ -91,7 +91,7 @@ pub fn backoff_delay(options: &ReconnectOptions, attempt: u32) -> Duration {
 /// `InvalidIdentity`, server kicks/bans `RemovedError` with reason 5 or 6, and permanent server
 /// errors `ConnectFailedBanned`, `BanFlooding`, `ServerInvalidPassword`, `ChannelInvalidPassword`,
 /// `PermissionsClientInsufficient`).
-pub fn default_should_retry(error: &Error) -> bool {
+pub fn default_client_should_retry(error: &Error) -> bool {
     match error {
         Error::AlreadyConnected
         | Error::InvalidAddress(_)
@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn default_should_retry_classifies_permanent_and_transient_errors() {
+    fn default_client_should_retry_classifies_permanent_and_transient_errors() {
         let server_err = |id: &str, msg: &str| Error::ServerError {
             id: id.to_string(),
             server_message: msg.to_string(),
@@ -204,75 +204,69 @@ mod tests {
         };
 
         // Permanent server refusals.
-        assert!(!default_should_retry(&server_err(
+        assert!(!default_client_should_retry(&server_err(
             "3329",
             "connection failed, you are banned"
         )));
-        assert!(!default_should_retry(&server_err("3331", "flood ban")));
-        assert!(!default_should_retry(&server_err(
+        assert!(!default_client_should_retry(&server_err(
+            "3331",
+            "flood ban"
+        )));
+        assert!(!default_client_should_retry(&server_err(
             "1028",
             "invalid server password"
         )));
-        assert!(!default_should_retry(&server_err(
+        assert!(!default_client_should_retry(&server_err(
             "781",
             "invalid channel password"
         )));
-        assert!(!default_should_retry(&server_err(
+        assert!(!default_client_should_retry(&server_err(
             "2568",
             "insufficient client permissions"
         )));
 
         // Transient or unrecognized server errors are retried.
-        assert!(default_should_retry(&server_err(
+        assert!(default_client_should_retry(&server_err(
             "521",
             "too many clones already connected"
         )));
-        assert!(default_should_retry(&server_err(
+        assert!(default_client_should_retry(&server_err(
             "1029",
             "deployment active"
         )));
-        assert!(default_should_retry(&server_err("9999", "something else")));
+        assert!(default_client_should_retry(&server_err(
+            "9999",
+            "something else"
+        )));
 
         // Permanent client/handshake/removal errors.
-        assert!(!default_should_retry(&Error::AlreadyConnected));
-        assert!(!default_should_retry(&Error::InvalidAddress(
+        assert!(!default_client_should_retry(&Error::AlreadyConnected));
+        assert!(!default_client_should_retry(&Error::InvalidAddress(
             InvalidAddressError::new("x:0", "bad port")
         )));
-        assert!(!default_should_retry(&Error::PuzzleTooHard(
+        assert!(!default_client_should_retry(&Error::PuzzleTooHard(
             PuzzleTooHardError::new(5_000_000, 4_000_000)
         )));
-        assert!(!default_should_retry(&Error::Removed(RemovedError::new(
-            5,
-            "kicked".into(),
-            "Mod".into(),
-            None
-        ))));
-        assert!(!default_should_retry(&Error::Removed(RemovedError::new(
-            6,
-            "banned".into(),
-            "Admin".into(),
-            Some(60_000)
-        ))));
+        assert!(!default_client_should_retry(&Error::Removed(
+            RemovedError::new(5, "kicked".into(), "Mod".into(), None)
+        )));
+        assert!(!default_client_should_retry(&Error::Removed(
+            RemovedError::new(6, "banned".into(), "Admin".into(), Some(60_000))
+        )));
 
         // Server stop / shutdown removals and transport failures are retried.
-        assert!(default_should_retry(&Error::Removed(RemovedError::new(
-            7,
-            "server stopped".into(),
-            String::new(),
-            None
-        ))));
-        assert!(default_should_retry(&Error::Removed(RemovedError::new(
-            11,
-            "server shutdown".into(),
-            String::new(),
-            None
-        ))));
-        assert!(default_should_retry(&Error::ConnectionTimeout));
-        assert!(default_should_retry(&Error::ConnectionStalled));
-        assert!(default_should_retry(&Error::Teamspeak(
+        assert!(default_client_should_retry(&Error::Removed(
+            RemovedError::new(7, "server stopped".into(), String::new(), None)
+        )));
+        assert!(default_client_should_retry(&Error::Removed(
+            RemovedError::new(11, "server shutdown".into(), String::new(), None)
+        )));
+        assert!(default_client_should_retry(&Error::ConnectionTimeout));
+        assert!(default_client_should_retry(&Error::ConnectionStalled));
+        assert!(default_client_should_retry(&Error::Teamspeak(
             "socket recv error: ECONNRESET".into()
         )));
-        assert!(default_should_retry(&Error::FileTransfer(
+        assert!(default_client_should_retry(&Error::FileTransfer(
             "connection timeout".into()
         )));
     }

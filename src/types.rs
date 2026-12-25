@@ -1530,12 +1530,27 @@ pub struct ChannelGroup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerInfo {
     pub name: String,
+    pub phonetic_name: String,
     pub unique_identifier: String,
     pub welcome_message: String,
-    /// Unsigned 32-bit id of the server's custom icon; missing or invalid is `None`, an explicit `0` stays `Some(0)`.
+    /// Unsigned 32-bit id of the server's custom icon; missing, invalid, or `0` is `None`.
     pub icon_id: Option<u32>,
+    pub banner_url: Option<String>,
+    pub banner_image_url: Option<String>,
+    pub banner_mode: Option<i32>,
+    /// Banner refresh interval in milliseconds (wire seconds * 1000); negative or invalid is `None`.
+    pub banner_interval_ms: Option<u64>,
     pub max_clients: Option<u32>,
-    pub hostbanner_gfx_url: Option<String>,
+    pub reserved_slots: Option<u32>,
+    pub codec_encryption_mode: Option<i32>,
+    pub host_message: String,
+    pub host_message_mode: Option<i32>,
+    pub host_button_tooltip: String,
+    pub host_button_url: Option<String>,
+    pub host_button_image_url: Option<String>,
+    pub default_server_group: Option<u64>,
+    pub default_channel_group: Option<u64>,
+    pub default_channel_admin_group: Option<u64>,
     pub platform: String,
     pub version: String,
     /// Comma-separated protocol extensions reported in `virtualserver_capability_extensions`,
@@ -1927,7 +1942,7 @@ pub struct S3FileEntry {
     pub modified_at: Option<String>,
 }
 
-/// Storage response summary returned by `upload_s3_file_data` and `upload_s3_file`.
+/// Storage response summary returned by `upload_s3_file_data`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -2156,7 +2171,7 @@ pub enum Event {
     ClientChannelGroupChanged(ClientChannelGroupChangedEvent),
     ViewReady(ViewReadyEvent),
     ViewChanged(ViewChangedEvent),
-    ServerInfoUpdated(ServerInfo),
+    ServerInfoUpdated(Box<ServerInfo>),
     ServerEdited(ServerEditedEvent),
     ChannelCreated(Box<ChannelCreatedEvent>),
     ChannelEdited(Box<ChannelEditedEvent>),
@@ -2321,7 +2336,7 @@ pub struct ReconnectOptions {
     pub jitter: f64,
     /// Maximum consecutive reconnect attempts (`0` means never give up). Default: `0`.
     pub max_attempts: u32,
-    /// Optional custom retry predicate `(error, attempt_1_based) -> bool`; defaults to [`crate::default_should_retry`].
+    /// Optional custom retry predicate `(error, attempt_1_based) -> bool`; defaults to [`crate::default_client_should_retry`].
     pub should_retry: Option<ShouldRetryFn>,
 }
 

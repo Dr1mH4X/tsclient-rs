@@ -2,6 +2,7 @@
 //! — mirrors `teamspeak-js/src/core/api/files.ts` and `teamspeak-js/src/client/api/files.ts`.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use crate::ErrorCode;
 use crate::command::{build_command_ordered, build_command_rows};
 use crate::helpers::{hash_password, parse_f64, parse_i10, parse_u16, parse_u64};
 use crate::transfer::{
-    DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES, FileTransferOptions, as_ts_path,
+    DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES, FileTransferOptions, TransferConnector, as_ts_path,
     build_ft_delete_file_with_password, bytes_to_move, download_file_data_internal,
     resolve_transfer_host, upload_file_data_internal,
 };
@@ -24,6 +25,10 @@ use crate::types::{
     FileUploadOptions,
 };
 
+use super::avatars::{
+    AvatarTransferOptions, download_avatar, remove_avatar, upload_avatar,
+};
+use super::icons::{download_icon, remove_icon, upload_icon};
 use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS};
 
 /// Default recursion depth for [`list_files_recursive`].
@@ -35,7 +40,7 @@ pub(crate) const DIAL_CLEANUP_WINDOW: Duration = Duration::from_secs(5);
 /// Options for high-level one-stop [`upload_file`] / [`upload_file_stream`].
 #[derive(Debug, Clone, Default)]
 pub struct UploadFileOptions {
-    /// Optional explicit file transfer host; defaults to server-reported `ip` or `client.host()`.
+    /// Optional explicit file transfer host; defaults to server-reported `ip` or `client.remote_host()`.
     pub host: Option<String>,
     /// Channel password in cleartext (hashed via `hash_password` as `cpw`).
     pub password: Option<String>,
@@ -52,7 +57,7 @@ pub struct UploadFileOptions {
 /// Options for high-level one-stop [`download_file`] / [`download_file_to_writer`].
 #[derive(Debug, Clone, Default)]
 pub struct DownloadFileOptions {
-    /// Optional explicit file transfer host; defaults to server-reported `ip` or `client.host()`.
+    /// Optional explicit file transfer host; defaults to server-reported `ip` or `client.remote_host()`.
     pub host: Option<String>,
     /// Channel password in cleartext (hashed via `hash_password` as `cpw`).
     pub password: Option<String>,
@@ -701,7 +706,7 @@ pub async fn upload_file_stream<R: AsyncRead + Unpin>(
 
 /// Download a file from a channel's file area into memory in one call.
 ///
-/// Honors `options.seek_position` for resuming, auto-fills the transfer host from `client.host()`,
+/// Honors `options.seek_position` for resuming, auto-fills the transfer host from `client.remote_host()`,
 /// enforces `options.max_size` (default 256 MiB, stopping the server slot before dialing if exceeded),
 /// and best-effort sends `ftstop` on dial failure or abort.
 pub async fn download_file(
@@ -787,6 +792,293 @@ pub async fn download_file_to_writer<W: AsyncWrite + Unpin>(
         return Err(failure.into_error());
     }
     Ok(())
+}
+
+// ---- Bound classic file transfer handle -------------------------------------
+
+/// Reusable defaults for a [`FileTransfer`] handle bound to a [`Client`]
+/// — mirrors `teamspeak-js`'s `FileTransferDefaults`.
+#[derive(Clone, Default)]
+pub struct FileTransferDefaults {
+    /// Default custom TCP stream connector hook.
+    pub connector: Option<TransferConnector>,
+    /// Default explicit file transfer host.
+    pub host: Option<String>,
+    /// Default idle timeout in milliseconds (`0` disables timeout).
+    pub idle_timeout_ms: Option<u64>,
+    /// Default in-memory download size cap in bytes (defaults to 256 MiB when `None`).
+    pub max_size: Option<usize>,
+}
+
+impl fmt::Debug for FileTransferDefaults {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileTransferDefaults")
+            .field("connector", &self.connector.as_ref().map(|_| "<connector>"))
+            .field("host", &self.host)
+            .field("idle_timeout_ms", &self.idle_timeout_ms)
+            .field("max_size", &self.max_size)
+            .finish()
+    }
+}
+
+/// Classic TCP file, directory, avatar, and icon transfer handle bound to a [`Client`]
+/// with reusable defaults — mirrors `teamspeak-js`'s `FileTransfer`.
+#[derive(Clone)]
+pub struct FileTransfer<'a> {
+    client: &'a Client,
+    defaults: FileTransferDefaults,
+}
+
+impl fmt::Debug for FileTransfer<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileTransfer")
+            .field("defaults", &self.defaults)
+            .finish()
+    }
+}
+
+impl<'a> FileTransfer<'a> {
+    /// Bind a classic file transfer handle to `client` with optional reusable `defaults`.
+    pub fn new(client: &'a Client, defaults: FileTransferDefaults) -> Self {
+        Self { client, defaults }
+    }
+
+    /// Borrow the bound [`Client`].
+    pub fn client(&self) -> &'a Client {
+        self.client
+    }
+
+    /// Inspect the handle's defaults.
+    pub fn defaults(&self) -> &FileTransferDefaults {
+        &self.defaults
+    }
+
+    fn merge_transfer(&self, transfer: &FileTransferOptions) -> FileTransferOptions {
+        FileTransferOptions {
+            idle_timeout_ms: transfer.idle_timeout_ms.or(self.defaults.idle_timeout_ms),
+            signal: transfer.signal.clone(),
+            on_progress: transfer.on_progress.clone(),
+            connector: transfer
+                .connector
+                .clone()
+                .or_else(|| self.defaults.connector.clone()),
+        }
+    }
+
+    fn merge_upload(&self, options: &UploadFileOptions) -> UploadFileOptions {
+        UploadFileOptions {
+            host: options.host.clone().or_else(|| self.defaults.host.clone()),
+            password: options.password.clone(),
+            overwrite: options.overwrite,
+            resume: options.resume,
+            timeout_ms: options.timeout_ms,
+            transfer: self.merge_transfer(&options.transfer),
+        }
+    }
+
+    fn merge_download(&self, options: &DownloadFileOptions) -> DownloadFileOptions {
+        DownloadFileOptions {
+            host: options.host.clone().or_else(|| self.defaults.host.clone()),
+            password: options.password.clone(),
+            seek_position: options.seek_position,
+            max_size: options.max_size.or(self.defaults.max_size),
+            timeout_ms: options.timeout_ms,
+            transfer: self.merge_transfer(&options.transfer),
+        }
+    }
+
+    fn merge_avatar(&self, options: &AvatarTransferOptions) -> AvatarTransferOptions {
+        AvatarTransferOptions {
+            host: options.host.clone().or_else(|| self.defaults.host.clone()),
+            max_size: options.max_size.or(self.defaults.max_size),
+            uid: options.uid.clone(),
+            timeout_ms: options.timeout_ms,
+            transfer: self.merge_transfer(&options.transfer),
+        }
+    }
+
+    /// Upload an in-memory byte slice into `channel_id` at `path`. See [`upload_file`].
+    pub async fn upload(
+        &self,
+        channel_id: u64,
+        path: &str,
+        data: &[u8],
+        options: &UploadFileOptions,
+    ) -> Result<(), Error> {
+        let merged = self.merge_upload(options);
+        upload_file(self.client, channel_id, path, data, &merged).await
+    }
+
+    /// Stream an [`AsyncRead`] source with known total `size` into `channel_id` at `path`. See [`upload_file_stream`].
+    pub async fn upload_stream<R: AsyncRead + Unpin>(
+        &self,
+        channel_id: u64,
+        path: &str,
+        size: u64,
+        data: R,
+        options: &UploadFileOptions,
+    ) -> Result<(), Error> {
+        let merged = self.merge_upload(options);
+        upload_file_stream(self.client, channel_id, path, size, data, &merged).await
+    }
+
+    /// Download a file from `channel_id` at `path` into memory. See [`download_file`].
+    pub async fn download(
+        &self,
+        channel_id: u64,
+        path: &str,
+        options: &DownloadFileOptions,
+    ) -> Result<Vec<u8>, Error> {
+        let merged = self.merge_download(options);
+        download_file(self.client, channel_id, path, &merged).await
+    }
+
+    /// Stream a file from `channel_id` at `path` into an [`AsyncWrite`] destination. See [`download_file_to_writer`].
+    pub async fn download_to_writer<W: AsyncWrite + Unpin>(
+        &self,
+        channel_id: u64,
+        path: &str,
+        dest: W,
+        options: &DownloadFileOptions,
+    ) -> Result<(), Error> {
+        let merged = self.merge_download(options);
+        download_file_to_writer(self.client, channel_id, path, dest, &merged).await
+    }
+
+    /// Upload `data` as a channel-0 custom icon and return its CRC-32 icon ID. See [`upload_icon`].
+    pub async fn upload_icon(
+        &self,
+        data: &[u8],
+        options: &AvatarTransferOptions,
+    ) -> Result<u32, Error> {
+        let merged = self.merge_avatar(options);
+        upload_icon(self.client, data, &merged).await
+    }
+
+    /// Download a channel-0 custom icon by ID, or `Ok(None)` when absent. See [`download_icon`].
+    pub async fn download_icon(
+        &self,
+        icon_id: u32,
+        options: &AvatarTransferOptions,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let merged = self.merge_avatar(options);
+        download_icon(self.client, icon_id, &merged).await
+    }
+
+    /// Delete a channel-0 custom icon file. See [`remove_icon`].
+    pub async fn remove_icon(&self, icon_id: u32) -> Result<(), Error> {
+        remove_icon(self.client, icon_id).await
+    }
+
+    /// Upload `data` as this client's avatar and update `client_flag_avatar`. See [`upload_avatar`].
+    pub async fn upload_avatar(
+        &self,
+        data: &[u8],
+        options: &AvatarTransferOptions,
+    ) -> Result<String, Error> {
+        let merged = self.merge_avatar(options);
+        upload_avatar(self.client, data, &merged).await
+    }
+
+    /// Download a client's avatar by UID, or `Ok(None)` when absent. See [`download_avatar`].
+    pub async fn download_avatar(
+        &self,
+        uid: &str,
+        options: &AvatarTransferOptions,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let merged = self.merge_avatar(options);
+        download_avatar(self.client, uid, &merged).await
+    }
+
+    /// Delete this client's own avatar in channel 0. See [`remove_avatar`].
+    pub async fn remove_avatar(&self) -> Result<bool, Error> {
+        remove_avatar(self.client).await
+    }
+
+    /// List entries in one directory of `channel_id`. See [`list_files`].
+    pub async fn list(
+        &self,
+        channel_id: u64,
+        path: &str,
+        options: &FileOptions,
+    ) -> Result<Vec<FileEntry>, Error> {
+        list_files(self.client, channel_id, path, options).await
+    }
+
+    /// Recursively list files and directories under `path` in `channel_id`. See [`list_files_recursive`].
+    pub async fn list_recursive(
+        &self,
+        channel_id: u64,
+        path: &str,
+        options: &FileTreeOptions,
+    ) -> Result<Vec<FileTreeEntry>, Error> {
+        list_files_recursive(self.client, channel_id, path, options).await
+    }
+
+    /// Inspect metadata of one file in `channel_id`. See [`get_file_info`].
+    pub async fn get_info(
+        &self,
+        channel_id: u64,
+        path: &str,
+        options: &FileOptions,
+    ) -> Result<FileEntry, Error> {
+        get_file_info(self.client, channel_id, path, options).await
+    }
+
+    /// Inspect metadata for multiple files in `channel_id`. See [`get_file_infos`].
+    pub async fn get_infos(
+        &self,
+        channel_id: u64,
+        paths: &[String],
+        options: &FileOptions,
+    ) -> Result<Vec<FileEntry>, Error> {
+        get_file_infos(self.client, channel_id, paths, options).await
+    }
+
+    /// Create a directory in `channel_id`. See [`create_directory`].
+    pub async fn create_directory(
+        &self,
+        channel_id: u64,
+        dirname: &str,
+        options: &FileOptions,
+    ) -> Result<(), Error> {
+        create_directory(self.client, channel_id, dirname, options).await
+    }
+
+    /// Delete one or more files in `channel_id`. See [`delete_file`].
+    pub async fn delete(
+        &self,
+        channel_id: u64,
+        paths: &[String],
+        options: &FileOptions,
+    ) -> Result<(), Error> {
+        delete_file(self.client, channel_id, paths, options).await
+    }
+
+    /// Rename or move a file in `channel_id`. See [`rename_file`].
+    pub async fn rename(
+        &self,
+        channel_id: u64,
+        old_name: &str,
+        new_name: &str,
+        options: &FileRenameOptions,
+    ) -> Result<(), Error> {
+        rename_file(self.client, channel_id, old_name, new_name, options).await
+    }
+
+    /// List active transfers on the server. See [`list_active_transfers`].
+    pub async fn list_active(&self) -> Result<Vec<ActiveTransfer>, Error> {
+        list_active_transfers(self.client).await
+    }
+
+    /// Stop a server-side transfer by its server transfer ID. See [`stop_file_transfer`].
+    pub async fn stop(
+        &self,
+        server_file_transfer_id: i32,
+        options: &FileTransferStopOptions,
+    ) -> Result<(), Error> {
+        stop_file_transfer(self.client, server_file_transfer_id, options).await
+    }
 }
 
 #[cfg(test)]

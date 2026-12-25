@@ -22,8 +22,8 @@ use crate::command::build_command_ordered;
 use crate::types::PluginCommandTarget;
 
 pub use avatars::{
-    AvatarTransferOptions, avatar_file_name, delete_avatar, download_avatar, remove_avatar,
-    upload_avatar,
+    AvatarTransferOptions, avatar_file_name, classic_avatar_path, delete_avatar, download_avatar,
+    remove_avatar, upload_avatar,
 };
 pub use channels::{
     create_channel, delete_channel, edit_channel, find_channels, get_channel_description,
@@ -52,10 +52,11 @@ pub use credentials::{
     delete_privilege_key, list_api_keys, list_privilege_keys, set_query_login, use_privilege_key,
 };
 pub use files::{
-    DEFAULT_FILE_TREE_MAX_DEPTH, DownloadFileOptions, UploadFileOptions, create_directory,
-    delete_file, download_file, download_file_to_writer, file_transfer_delete_file, get_file_info,
-    get_file_infos, init_file_download, init_file_upload, list_active_transfers, list_files,
-    list_files_recursive, rename_file, stop_file_transfer, upload_file, upload_file_stream,
+    DEFAULT_FILE_TREE_MAX_DEPTH, DownloadFileOptions, FileTransfer, FileTransferDefaults,
+    UploadFileOptions, create_directory, delete_file, download_file, download_file_to_writer,
+    file_transfer_delete_file, get_file_info, get_file_infos, init_file_download, init_file_upload,
+    list_active_transfers, list_files, list_files_recursive, rename_file, stop_file_transfer,
+    upload_file, upload_file_stream,
 };
 pub use groups::{
     add_client_to_server_group, add_clients_to_server_group, copy_channel_group, copy_server_group,
@@ -66,8 +67,9 @@ pub use groups::{
     set_client_channel_group,
 };
 pub use icons::{
-    download_icon, icon_file_name, icon_id_of, remove_icon, set_channel_group_icon,
-    set_channel_icon, set_client_icon, set_server_group_icon, set_server_icon, upload_icon,
+    classic_icon_path, download_icon, icon_file_name, icon_id_of, remove_icon,
+    set_channel_group_icon, set_channel_icon, set_client_icon, set_server_group_icon,
+    set_server_icon, upload_icon,
 };
 pub use moderation::{
     Complaint, ComplaintListOptions, LogPage, LogViewOptions, MessageFlags, OfflineMessage,
@@ -96,15 +98,15 @@ pub use permissions::{
 };
 #[cfg(feature = "s3")]
 pub use s3::{
-    DownloadS3FileOptions, S3DownloadDataOptions, S3TransferOptions, UploadS3FileOptions,
-    complete_s3_file_upload, delete_s3_file, download_s3_file, download_s3_file_data,
-    download_s3_file_to_writer, init_s3_file_download, init_s3_file_upload, list_s3_files,
-    rename_s3_file, rename_s3_files, upload_s3_file, upload_s3_file_data,
+    DownloadS3FileOptions, S3Defaults, S3DownloadDataOptions, S3Files, S3TransferOptions,
+    UploadS3FileOptions, complete_s3_file_upload, delete_s3_file, download_s3_file,
+    download_s3_file_data, download_s3_file_to_writer, init_s3_file_download, init_s3_file_upload,
+    list_s3_files, rename_s3_file, rename_s3_files, upload_s3_file, upload_s3_file_data,
 };
 #[cfg(feature = "s3")]
 pub use s3_avatars::{
     S3AvatarOptions, download_s3_avatar, download_s3_icon, remove_s3_avatar, remove_s3_icon,
-    upload_s3_avatar, upload_s3_icon,
+    s3_avatar_path, s3_icon_path, upload_s3_avatar, upload_s3_icon,
 };
 pub use server::{
     ServerVersion, TempPassword, TempPasswordOptions, WhoAmI, add_temp_password,

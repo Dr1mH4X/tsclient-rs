@@ -25,7 +25,7 @@ use super::files::{
 #[derive(Debug, Clone, Default)]
 pub struct AvatarTransferOptions {
     /// Optional explicit transfer host; when `None` (or empty/wildcard), automatically
-    /// falls back to server-advertised `ip` or `client.host()`.
+    /// falls back to server-advertised `ip` or `client.remote_host()`.
     pub host: Option<String>,
     /// Maximum bytes allowed in memory for downloads (defaults to 256 MiB), or optional
     /// client-side size cap when uploading an icon.
@@ -45,7 +45,7 @@ pub(crate) fn md5_hex(data: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Avatar files live in channel 0; the file name maps the decoded client UID bytes to `/avatar_<a-p>`.
+/// Bare avatar file name mapping decoded client UID bytes to `avatar_<a-p>` (no leading `/`).
 ///
 /// Accepts UIDs that base64-decode to 20 bytes (TS3 SHA-1) or 32 bytes (TS6 SHA-256).
 pub fn avatar_file_name(uid: &str) -> Result<String, Error> {
@@ -61,13 +61,18 @@ pub fn avatar_file_name(uid: &str) -> Result<String, Error> {
             bytes.len()
         )));
     }
-    let mut name = String::with_capacity("/avatar_".len() + bytes.len() * 2);
-    name.push_str("/avatar_");
+    let mut name = String::with_capacity("avatar_".len() + bytes.len() * 2);
+    name.push_str("avatar_");
     for byte in bytes {
         name.push((b'a' + (byte >> 4)) as char);
         name.push((b'a' + (byte & 0x0f)) as char);
     }
     Ok(name)
+}
+
+/// Channel-0 classic file transfer path for a client avatar: `/<avatar_file_name(uid)>`.
+pub fn classic_avatar_path(uid: &str) -> Result<String, Error> {
+    Ok(format!("/{}", avatar_file_name(uid)?))
 }
 
 pub(crate) fn is_missing_file_error(err: &Error) -> bool {
@@ -153,7 +158,7 @@ pub async fn upload_avatar(
         )));
     }
     let uid = options.uid.clone().unwrap_or_else(|| client.uid());
-    let stored_name = avatar_file_name(&uid)?;
+    let stored_name = classic_avatar_path(&uid)?;
     let md5 = md5_hex(data);
     let upload_name = format!("/avatar_{md5}");
 
@@ -203,13 +208,13 @@ pub async fn upload_avatar(
 
 /// Download the avatar bytes for a client UID; returns `Ok(None)` when the server has none (errors 2051/2054).
 ///
-/// An empty `options.host` uses the server-reported `ip` or `client.host()`.
+/// An empty `options.host` uses the server-reported `ip` or `client.remote_host()`.
 pub async fn download_avatar(
     client: &Client,
     uid: &str,
     options: &AvatarTransferOptions,
 ) -> Result<Option<Vec<u8>>, Error> {
-    let file_name = avatar_file_name(uid)?;
+    let file_name = classic_avatar_path(uid)?;
     download_channel_zero_optional(client, &file_name, options).await
 }
 
@@ -242,10 +247,18 @@ mod tests {
     fn avatar_file_names_support_ts3_20_bytes_and_ts6_32_bytes() {
         assert_eq!(
             avatar_file_name("KqXRNkJgnzjGFbp0GTCPJN1ODJY=").expect("TS3 UID"),
-            "/avatar_ckkfnbdgecgajpdimgbflkhebjdaipcenneoamjg"
+            "avatar_ckkfnbdgecgajpdimgbflkhebjdaipcenneoamjg"
         );
         assert_eq!(
             avatar_file_name("HYqkXu981igdjfxleVv2aYOmdkdumh2pFrkTSLRHG5k=").expect("TS6 UID"),
+            "avatar_bnikkefoophmngcibninpmgfhjflpggjidkghgehgojkbnkjbgljbdeileehbljj"
+        );
+        assert_eq!(
+            classic_avatar_path("KqXRNkJgnzjGFbp0GTCPJN1ODJY=").expect("TS3 UID"),
+            "/avatar_ckkfnbdgecgajpdimgbflkhebjdaipcenneoamjg"
+        );
+        assert_eq!(
+            classic_avatar_path("HYqkXu981igdjfxleVv2aYOmdkdumh2pFrkTSLRHG5k=").expect("TS6 UID"),
             "/avatar_bnikkefoophmngcibninpmgfhjflpggjidkghgehgojkbnkjbgljbdeileehbljj"
         );
     }

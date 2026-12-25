@@ -421,7 +421,7 @@ TS_ICON_OUTPUT_DIR=/tmp/channel-icons \
 cargo run --example channel_icons
 ```
 
-File transfer reuses the current connection host (`client.host()`) by default; set `TS_ICON_HOST` to override `AvatarTransferOptions.host`. The example caps `max_size` at 1 MiB.
+File transfer reuses the current connection host (`client.remote_host()`) by default; set `TS_ICON_HOST` to override `AvatarTransferOptions.host`. The example caps `max_size` at 1 MiB.
 
 ## Reading server permissions and managing them
 

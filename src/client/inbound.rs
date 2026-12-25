@@ -547,7 +547,7 @@ impl ClientInner {
                 let updated = self.update_server_info(&event.changes, true);
                 self.dispatch_event(Event::ServerEdited(event));
                 if let Some(info) = updated {
-                    self.dispatch_event(Event::ServerInfoUpdated(info));
+                    self.dispatch_event(Event::ServerInfoUpdated(Box::new(info)));
                 }
             }
             NotificationResult::ServerUpdated { params } => {

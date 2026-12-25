@@ -136,7 +136,7 @@ pub(crate) fn normalize_transfer_host(raw: Option<&str>) -> Option<String> {
 /// Resolve the target file transfer host:
 /// 1. Caller-supplied explicit host (if non-empty and non-wildcard)
 /// 2. Server-advertised `ip` from `notifystartupload`/`notifystartdownload` (if non-empty and non-wildcard)
-/// 3. Connected/configured server host from [`crate::Client::host`]
+/// 3. Active connection host from [`crate::Client::remote_host`]
 pub(crate) fn resolve_transfer_host(
     client: &crate::Client,
     explicit_host: Option<&str>,
@@ -148,12 +148,13 @@ pub(crate) fn resolve_transfer_host(
     if let Some(host) = normalize_transfer_host(server_ip) {
         return Ok(host);
     }
-    let fallback = client.host();
-    if let Some(host) = normalize_transfer_host(Some(&fallback)) {
+    let fallback = client.remote_host();
+    if let Some(host) = normalize_transfer_host(fallback.as_deref()) {
         return Ok(host);
     }
     Err(crate::Error::FileTransfer(
-        "no file transfer host available".into(),
+        "the file transfer port is on a host this connection does not name: pass it as options.host"
+            .into(),
     ))
 }
 

@@ -12,6 +12,8 @@
 | `client.session()`                         | Monotonic count of completed connection sessions (`u64`, matches `VoiceData.session`) |
 | `client.server_capabilities()`             | Structured `ServerCapabilities` learned from `initserver` (`family`, `uid_algorithm`, `extensions`, etc.) |
 | `client.uid()`                             | This client's `client_unique_identifier` using the connected server's UID hash (SHA-1 on TS3, SHA-256 on TS6) |
+| `client.address()`                         | Raw server address passed to `Client::new` before DNS/SRV/TSDNS resolution (`&str`) |
+| `client.remote_host()`                     | Resolved bare host of the active connection (`Option<String>`), or `None` when not connected |
 | `client.wait_view_ready(signal?)`          | Block until `channellistfinished` completes the view (`ViewStatus::Live`) |
 | `client.view_status()`                     | Get view lifecycle state (`ViewStatus::{Empty, Loading, Live, Stale}`) |
 | `client.view_revision()`                   | Get monotonic view revision (`u64`, never resets across reconnects) |
@@ -54,7 +56,7 @@
 | `client.on_client_channel_group_changed(handler)` | Fires on `notifyclientchannelgroupchanged` (`Event::ClientChannelGroupChanged(ClientChannelGroupChangedEvent)`) |
 | `client.on_view_ready(handler)`           | Fires once when `channellistfinished` completes the view (`Event::ViewReady(ViewReadyEvent)`) |
 | `client.on_view_changed(handler)`         | Fires when the live/stale view revision advances (`Event::ViewChanged(ViewChangedEvent)`); silent during `Loading` |
-| `client.on_server_info_updated(handler)`  | Fires serially when cached `ServerInfo` changes (`Event::ServerInfoUpdated`) |
+| `client.on_server_info_updated(handler)`  | Fires serially when cached `ServerInfo` changes (`Event::ServerInfoUpdated(Box<ServerInfo>)`) |
 | `client.on_server_edited(handler)`        | Fires on `notifyserveredited` (`Event::ServerEdited`) |
 | `client.on_channel_created(handler)`      | Fires on `notifychannelcreated` (`Event::ChannelCreated(Box<ChannelCreatedEvent>)`) |
 | `client.on_channel_edited(handler)`       | Fires on `notifychanneledited` (`Event::ChannelEdited(Box<ChannelEditedEvent>)`) |
@@ -109,8 +111,8 @@ They are dispatched after the live view applied the change, so
 
 Setting `ClientOptions.reconnect = Some(ReconnectOptions::default())` enables automatic exponential-backoff reconnection after an established session drops (manual `connect()` failures are never auto-retried, and an explicit `disconnect()` immediately cancels any active backoff timer and never reconnects):
 
-- **`ReconnectOptions`**: `initial_delay_ms` (default `1_000`), `max_delay_ms` (default `60_000`), `factor` (default `2.0`), `jitter` (default `0.2`), `max_attempts` (default `0` = unlimited), and optional `should_retry: Option<ShouldRetryFn>`. Helpers: `backoff_delay` / `backoffDelay`, `default_should_retry` / `defaultShouldRetry`, `validate_reconnect_options`.
-- **Retry classification (`default_should_retry`)**: retries transient transport failures (`ConnectionTimeout`, `ConnectionStalled`, IO/DNS errors), server stop/shutdown removals (`reason_id` 7 / 11), and transient server errors (`521` too many clones); stops on permanent refusals (`AlreadyConnected`, `InvalidAddress`, `PuzzleTooHard`, `RemovedError` server kick/ban `reason_id` 5 / 6, and `ServerError` codes `3329` / `3331` / `1028` / `781` / `2568`).
+- **`ReconnectOptions`**: `initial_delay_ms` (default `1_000`), `max_delay_ms` (default `60_000`), `factor` (default `2.0`), `jitter` (default `0.2`), `max_attempts` (default `0` = unlimited), and optional `should_retry: Option<ShouldRetryFn>`. Helpers: `backoff_delay` / `backoffDelay`, `default_client_should_retry` / `defaultClientShouldRetry`, `validate_reconnect_options`.
+- **Retry classification (`default_client_should_retry`)**: retries transient transport failures (`ConnectionTimeout`, `ConnectionStalled`, IO/DNS errors), server stop/shutdown removals (`reason_id` 7 / 11), and transient server errors (`521` too many clones); stops on permanent refusals (`AlreadyConnected`, `InvalidAddress`, `PuzzleTooHard`, `RemovedError` server kick/ban `reason_id` 5 / 6, and `ServerError` codes `3329` / `3331` / `1028` / `781` / `2568`).
 - **Lifecycle & `ViewStore` coordination**: `Event::Connected(ConnectedEvent { reconnected })` marks whether the reconnect loop established the session; `Event::Disconnected(DisconnectedEvent { error, will_reconnect })` reports the cause (`None` on explicit `disconnect()`) and whether another attempt will follow (`should_retry` is evaluated once per failure). On drop `ViewStore` enters `ViewStatus::Stale`, resets to `ViewStatus::Loading` when the reconnect handshake starts, and returns to `ViewStatus::Live` upon `channellistfinished`.
 
 The channel tree follows the JS `ChannelTree` rules exactly:
@@ -288,27 +290,29 @@ All channel passwords (`cpw`) and cross-channel target passwords (`tcpw`) go thr
 | `upload_file_stream(client, cid, path, size, reader, &opts)` / `uploadFileStream` | One-shot streaming upload from `AsyncRead` (resume offset and progress callback supported) |
 | `download_file(client, cid, path, &opts)` / `downloadFile` / `client.download_file(...)` | One-shot in-memory download (default `max_size = 256 MiB`; over the limit it sends `ftstop` before dialing and errors; `seek_position` resume and host fill-in supported) |
 | `download_file_to_writer(client, cid, path, writer, &opts)` / `downloadFileToWriter` | One-shot streaming download to `AsyncWrite` without buffering the whole file |
+| `FileTransfer::new(&client, defaults)` | Bound classic file/avatar/icon handle sharing `FileTransferDefaults` (`connector`, `host`, `idle_timeout_ms`, `max_size`) across `upload`, `upload_stream`, `download`, `download_to_writer`, `upload_icon`, `download_icon`, `remove_icon`, `upload_avatar`, `download_avatar`, `remove_avatar`, `list`, `list_recursive`, `get_info`, `get_infos`, `create_directory`, `delete`, `rename`, `list_active`, `stop` |
 
 ## Server info and icons
 
-`ServerInfo` exposes the common strongly typed virtual-server fields (`name`, `unique_identifier`, `welcome_message`, `icon_id`, `max_clients`, `hostbanner_gfx_url`, `platform`, `version`) and keeps the remaining `virtualserver_*` attributes in `raw` / `get_raw(key)`.
+`ServerInfo` exposes the full strongly typed virtual-server fields (`name`, `phonetic_name`, `unique_identifier`, `welcome_message`, `icon_id`, `banner_url`, `banner_image_url`, `banner_mode`, `banner_interval_ms`, `max_clients`, `reserved_slots`, `codec_encryption_mode`, `host_message`, `host_message_mode`, `host_button_tooltip`, `host_button_url`, `host_button_image_url`, `default_server_group`, `default_channel_group`, `default_channel_admin_group`, `platform`, `version`, `extensions`) and keeps the remaining `virtualserver_*` attributes in `raw` / `get_raw(key)`.
 
 - `initserver` writes the initial snapshot on connect (observed servers usually omit `virtualserver_unique_identifier`; fill it in with `get_server_info()` / `getServerInfo()`). It is readable before `on_connected` and reset to `None` after disconnect.
-- `notifyserveredited` always dispatches `Event::ServerEdited(ServerEditedEvent)` (operator and changed keys; TS6 welcome-message edits can leave `changes` empty) and merges the change into the cache. `notifyserverupdated` and `serverinfo` filter out 15 volatile counters (such as `virtualserver_uptime`, `virtualserver_clientsonline`) before merging, and dispatch `Event::ServerInfoUpdated(ServerInfo)` serially when something actually changed.
-- `ServerInfo.icon_id` reuses the unsigned 32-bit parsing rules of `ChannelInfo.icon_id`; pass it to `icon_file_name(id)` and `download_icon` to fetch the server icon.
+- `notifyserveredited` always dispatches `Event::ServerEdited(ServerEditedEvent)` (operator and changed keys; TS6 welcome-message edits can leave `changes` empty) and merges the change into the cache. `notifyserverupdated` and `serverinfo` filter out 15 volatile counters (such as `virtualserver_uptime`, `virtualserver_clientsonline`) before merging, and dispatch `Event::ServerInfoUpdated(Box<ServerInfo>)` serially when something actually changed.
+- `ServerInfo.icon_id` reuses the unsigned 32-bit parsing rules of `ChannelInfo.icon_id` (`0` and invalid values normalize to `None`); pass it to `classic_icon_path(id)` / `s3_icon_path(id)` and `download_icon` / `download_s3_icon` to fetch the server icon.
 
 ## Channel icons and client avatars
 
-`ChannelInfo.icon_id`, `ServerGroup.icon_id`, `ChannelGroup.icon_id`, and `ClientInfo.icon_id` behave the same: missing, invalid, or `0` values normalize to `None` (a `channel_icon_id=0` edit yields `Patch::Clear`), and non-zero signed 32-bit and sign-extended 64-bit forms convert to an unsigned 32-bit value. `listChannels` requests all 7 extension flags by default (including `-icon`).
+`ChannelInfo.icon_id`, `ServerGroup.icon_id`, `ChannelGroup.icon_id`, `ClientInfo.icon_id`, and `ServerInfo.icon_id` behave the same: missing, invalid, or `0` values normalize to `None` (a `channel_icon_id=0` edit yields `Patch::Clear`), and non-zero signed 32-bit and sign-extended 64-bit forms convert to an unsigned 32-bit value. `listChannels` requests all 7 extension flags by default (including `-icon`).
 
 `ClientInfo.avatar_hash` holds `client_flag_avatar` as `Option<String>`; empty values normalize to `None`. An empty `client_flag_avatar=` in `notifyclientupdated` clears it explicitly, while a missing key keeps the previous value.
 
-`AvatarTransferOptions.host` is optional; when empty (or the server `ip` is `""` / `0.0.0.0` / `::`) it is filled in from `client.host()`.
+`AvatarTransferOptions.host` is optional; when empty (or the server `ip` is `""` / `0.0.0.0` / `::`) it is filled in from `client.remote_host()`. When the client is disconnected and neither `options.host` nor the server provides a non-wildcard host, the transfer fails without falling back to raw `client.address()`.
 
 | API | Purpose |
 | --- | --- |
 | `icon_id_of(data)` / `iconIDOf(data)` | Standard IEEE CRC-32 unsigned icon ID (polynomial `0xEDB88320`) |
-| `icon_file_name(id)` / `iconFileName(id)` | Returns `/icon_<unsigned id>` in the channel 0 file area |
+| `icon_file_name(id)` / `iconFileName(id)` | Returns the bare icon file name `icon_<unsigned id>` (no leading `/`) |
+| `classic_icon_path(id)` / `classicIconPath(id)` | Returns the classic channel-0 path `/icon_<unsigned id>` |
 | `upload_icon(client, data, &opts)` / `uploadIcon` / `client.upload_icon(...)` | Validates empty data and the `max_size` cap, uploads to channel 0 `/icon_<crc32>` (`overwrite=1`), verifies the stored size, and makes a best-effort `ftstop` on dial failure or cancel; returns the unsigned `u32` ID |
 | `download_icon(client, id, &opts)` / `downloadIcon` / `client.download_icon(...)` | Downloads a custom icon (rejects ID `0` and oversized declared lengths); missing icons (2051/2054) return `Ok(None)` |
 | `remove_icon(client, id)` / `removeIcon` / `client.remove_icon(id)` | Deletes channel 0 `/icon_<id>` |
@@ -317,7 +321,8 @@ All channel passwords (`cpw`) and cross-channel target passwords (`tcpw`) go thr
 | `set_server_group_icon(client, sgid, icon_id)` / `setServerGroupIcon` / `client.set_server_group_icon(...)` | `servergroupaddperm` (`permnegated=0 permskip=0`) / `servergroupdelperm` set or clear `i_icon_id` |
 | `set_channel_group_icon(client, cgid, icon_id)` / `setChannelGroupIcon` / `client.set_channel_group_icon(...)` | `channelgroupaddperm` / `channelgroupdelperm` set or clear `i_icon_id` |
 | `set_client_icon(client, cldbid, icon_id)` / `setClientIcon` / `client.set_client_icon(...)` | `clientaddperm` (`permskip=0`) / `clientdelperm` set or clear `i_icon_id` |
-| `avatar_file_name(uid)` / `avatarFileName(uid)` | Maps a base64-decoded 20-byte (TS3) or 32-byte (TS6) client UID to `/avatar_<a-p nibbles>`; invalid input returns `Error::FileTransfer` |
+| `avatar_file_name(uid)` / `avatarFileName(uid)` | Maps a base64-decoded 20-byte (TS3) or 32-byte (TS6) client UID to the bare name `avatar_<a-p nibbles>` (no leading `/`); invalid input returns `Error::FileTransfer` |
+| `classic_avatar_path(uid)` / `classicAvatarPath(uid)` | Returns the classic channel-0 path `/avatar_<a-p nibbles>` |
 | `upload_avatar(client, data, &opts)` / `uploadAvatar` / `client.upload_avatar(...)` | Uploads as `/avatar_<md5>` (host and UID default to the current connection), verifies the `/avatar_<uid>` size, sets `client_flag_avatar`, and returns the lowercase hex MD5 |
 | `download_avatar(client, uid, &opts)` / `downloadAvatar` / `client.download_avatar(...)` | Downloads a client avatar; missing (2051/2054) returns `Ok(None)`; honors `max_size` and host fill-in |
 | `remove_avatar(client)` / `removeAvatar` / `delete_avatar` / `deleteAvatar` | Deletes the local avatar with `ftdeletefile cid=0 name=/avatar_`; returns `Ok(false)` when there was no avatar (2051 / 2054) |
@@ -331,28 +336,33 @@ File transfer writes the raw `ftkey` to the TCP connection first, then the raw f
 With `features = ["s3"]` the full TS6 S3 presigned file, avatar, and icon API is exported (pure Rust `reqwest` + `rustls-tls`, no OpenSSL / `native-tls`).
 
 - **Capability check:** every S3 command checks `client.server_capabilities().supports_s3()` (`S3_EXTENSION = "s3"`) before sending and returns `Error::S3Unsupported(S3UnsupportedError)` immediately when unsupported, without touching the wire.
-- **Structured, redacted errors:** storage HTTP failures and server-side confirmations return `Error::S3Transfer(S3TransferError)` (with `stage: S3TransferStage`, `status: Option<u16>`, `code: Option<String>` parsed from XML `<Code>`, `body_summary: Option<String>`). Error messages never leak the presigned URL.
+- **Presigned URL egress & redirect protection:** data-plane transfers only allow `https:` presigned URLs by default; `http:` requires explicitly setting `S3TransferOptions.allow_insecure_http = Some(true)`, while invalid URLs and other schemes (`file:`, `ftp:`, `data:`, ...) are always refused. The default `reqwest::Client` sets `reqwest::redirect::Policy::none()`, and any `3xx` response is refused without leaking the presigned URL or `Location` header. Callers supplying a custom `S3TransferOptions.http_client` should also configure `reqwest::redirect::Policy::none()`.
+- **Structured, redacted errors:** storage HTTP failures, egress/redirect refusals, in-memory `max_size` violations, and server-side confirmations return `Error::S3Transfer(S3TransferError)` (with `stage: S3TransferStage`, `status: Option<u16>`, `code: Option<String>` parsed from XML `<Code>`, `body_summary: Option<String>`). Error messages never leak the presigned URL.
+- **TS6 `6.0.0-beta15+` server behavior:** `x-amz-copy-source` is signed properly so S3 `rename` works on SigV4-verifying storage (such as RustFS). Replacing an existing file on upload without `i_ft_file_delete_power` fails with server error `2049`; listing without `i_ft_file_browse_power` (or on a missing channel) and renaming over an existing target without `i_ft_file_delete_power` fail with `2568`; renaming a path onto itself or using Windows-reserved characters (`?`, `*`, `:`, `\`, `<`, `>`, `"`, `|`) fails with `2054`. On channel 0, uploading an icon when other files (such as an avatar) exist and `/icons/` has not been created yet also requires `i_ft_directory_create_power` (`2049`).
 
 | API | Purpose |
 | --- | --- |
 | `init_s3_file_upload` / `initS3FileUpload` | `s3ft_getpresignedurl` requests a `PUT` presigned URL (the file entry follows the second `|`) |
 | `init_s3_file_download` / `initS3FileDownload` | `s3ft_getpresignedurl` requests a `GET` presigned URL |
-| `upload_s3_file_data` / `uploadS3FileData` | HTTP `PUT` upload (strict length check and `Content-Length`, extracts `ETag`) |
-| `download_s3_file_data` / `downloadS3FileData` | HTTP `GET` streaming download (`seek_position` -> `Range: bytes=<seek>-`; when the server ignores Range and returns 200, skips the first `seek` bytes) |
+| `upload_s3_file_data` / `uploadS3FileData` | HTTP `PUT` upload (strict length check, URL scheme & redirect checks, `Content-Length`, returns `S3UploadResult` with `etag`) |
+| `download_s3_file_data` / `downloadS3FileData` | HTTP `GET` streaming download (URL scheme & redirect checks, `seek_position` -> `Range: bytes=<seek>-`; when the server ignores Range and returns 200, skips the first `seek` bytes) |
 | `complete_s3_file_upload` / `completeS3FileUpload` | `s3ft_upload_done_notification` tells the server to refresh the channel file list and checks `success=1` |
-| `upload_s3_file` / `uploadS3File` | One-shot `init_s3_file_upload` -> `upload_s3_file_data` -> `complete_s3_file_upload` |
-| `download_s3_file` / `downloadS3File` | One-shot presigned download into memory (checks `Content-Length` and streaming `max_size`, default 256 MiB) |
+| `upload_s3_file` / `uploadS3File` | One-shot `init_s3_file_upload` -> `upload_s3_file_data` -> `complete_s3_file_upload` (`Result<(), Error>`) |
+| `download_s3_file` / `downloadS3File` | One-shot presigned download into memory (checks `Content-Length` and streaming `max_size`, default 256 MiB, returning `Error::S3Transfer` when exceeded) |
 | `download_s3_file_to_writer` / `downloadS3FileToWriter` | One-shot streaming download to `AsyncWrite` |
 | `list_s3_files` / `listS3Files` | `s3ft_list_files` decodes `b64_json` into `Vec<S3FileEntry>` |
 | `delete_s3_file` / `deleteS3File` | Single path sends `s3ft_deletefile`, multiple paths send `s3ft_deletefiles` (each line carries `chid`) |
 | `rename_s3_file` / `renameS3File` | `s3ft_renamefile` renames or moves within a channel |
 | `rename_s3_files` / `renameS3Files` | `s3ft_renamefiles` batch rename |
+| `s3_avatar_path` / `s3AvatarPath` | Returns channel 0 S3 avatar path `/<avatar_file_name(uid)>` |
+| `s3_icon_path` / `s3IconPath` | Returns channel 0 S3 icon path `/icons/<icon_file_name(id)>` (`/icons/icon_<id>`) |
 | `upload_s3_avatar` / `uploadS3Avatar` | Uploads channel 0 `/avatar_<uid>`, confirms the upload, sets `client_flag_avatar`, and returns the MD5 |
-| `download_s3_avatar` / `downloadS3Avatar` | Downloads an S3 avatar; HTTP 404 returns `Ok(None)` |
+| `download_s3_avatar` / `downloadS3Avatar` | Downloads an S3 avatar from `/avatar_<uid>`; HTTP 404 returns `Ok(None)` |
 | `remove_s3_avatar` / `removeS3Avatar` | Deletes the channel 0 S3 avatar and clears `client_flag_avatar` |
-| `upload_s3_icon` / `uploadS3Icon` | Uploads channel 0 `/icon_<crc32>` and returns the unsigned `u32` ID |
-| `download_s3_icon` / `downloadS3Icon` | Downloads an S3 icon; HTTP 404 returns `Ok(None)` |
-| `remove_s3_icon` / `removeS3Icon` | Deletes the channel 0 S3 icon |
+| `upload_s3_icon` / `uploadS3Icon` | Uploads channel 0 `/icons/icon_<crc32>` and returns the unsigned `u32` ID |
+| `download_s3_icon` / `downloadS3Icon` | Downloads an S3 icon from `/icons/icon_<id>`; HTTP 404 returns `Ok(None)` |
+| `remove_s3_icon` / `removeS3Icon` | Deletes the channel 0 S3 icon at `/icons/icon_<id>` |
+| `S3Files::new(&client, defaults)` | Bound S3 handle sharing `S3Defaults` (`http_client`, `allow_insecure_http`, `max_size`) across `upload`, `download`, `download_to_writer`, `list`, `delete`, `rename`, `rename_many`, `upload_avatar`, `download_avatar`, `remove_avatar`, `upload_icon`, `download_icon`, `remove_icon` |
 
 ## Query notifications and effective permissions
 

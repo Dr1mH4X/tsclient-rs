@@ -235,10 +235,63 @@ impl ServerInfo {
     }
 }
 
+fn parse_optional_url(raw: &HashMap<String, String>, key: &str) -> Option<String> {
+    raw.get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn is_unsigned_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_signed_digits(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    is_unsigned_digits(digits)
+}
+
+fn parse_int_field(raw: &HashMap<String, String>, key: &str) -> Option<i32> {
+    let value = raw.get(key)?;
+    if !is_signed_digits(value) {
+        return None;
+    }
+    value.parse::<i32>().ok()
+}
+
+fn parse_u32_field(raw: &HashMap<String, String>, key: &str) -> Option<u32> {
+    let value = raw.get(key)?;
+    if !is_unsigned_digits(value) {
+        return None;
+    }
+    value.parse::<u32>().ok()
+}
+
+fn parse_seconds_ms(raw: &HashMap<String, String>, key: &str) -> Option<u64> {
+    let value = raw.get(key)?;
+    if !is_unsigned_digits(value) {
+        return None;
+    }
+    value.parse::<u64>().ok()?.checked_mul(1_000)
+}
+
+fn parse_group_id(raw: &HashMap<String, String>, key: &str) -> Option<u64> {
+    let value = raw.get(key)?;
+    if !is_unsigned_digits(value) {
+        return None;
+    }
+    let id = value.parse::<u64>().ok()?;
+    (id > 0).then_some(id)
+}
+
 /// Build [`ServerInfo`] from an already decoded key/value map (`parse_command` has run `unescape`).
 pub(crate) fn build_server_info(raw: &HashMap<String, String>) -> ServerInfo {
     ServerInfo {
         name: raw.get("virtualserver_name").cloned().unwrap_or_default(),
+        phonetic_name: raw
+            .get("virtualserver_name_phonetic")
+            .cloned()
+            .unwrap_or_default(),
         unique_identifier: raw
             .get("virtualserver_unique_identifier")
             .cloned()
@@ -250,14 +303,30 @@ pub(crate) fn build_server_info(raw: &HashMap<String, String>) -> ServerInfo {
         icon_id: raw
             .get("virtualserver_icon_id")
             .and_then(|value| parse_icon_id(value)),
-        max_clients: raw
-            .get("virtualserver_maxclients")
-            .and_then(|value| value.trim().parse::<u32>().ok()),
-        hostbanner_gfx_url: raw
-            .get("virtualserver_hostbanner_gfx_url")
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned),
+        banner_url: parse_optional_url(raw, "virtualserver_hostbanner_url"),
+        banner_image_url: parse_optional_url(raw, "virtualserver_hostbanner_gfx_url"),
+        banner_mode: parse_int_field(raw, "virtualserver_hostbanner_mode"),
+        banner_interval_ms: parse_seconds_ms(raw, "virtualserver_hostbanner_gfx_interval"),
+        max_clients: parse_u32_field(raw, "virtualserver_maxclients"),
+        reserved_slots: parse_u32_field(raw, "virtualserver_reserved_slots"),
+        codec_encryption_mode: parse_int_field(raw, "virtualserver_codec_encryption_mode"),
+        host_message: raw
+            .get("virtualserver_hostmessage")
+            .cloned()
+            .unwrap_or_default(),
+        host_message_mode: parse_int_field(raw, "virtualserver_hostmessage_mode"),
+        host_button_tooltip: raw
+            .get("virtualserver_hostbutton_tooltip")
+            .cloned()
+            .unwrap_or_default(),
+        host_button_url: parse_optional_url(raw, "virtualserver_hostbutton_url"),
+        host_button_image_url: parse_optional_url(raw, "virtualserver_hostbutton_gfx_url"),
+        default_server_group: parse_group_id(raw, "virtualserver_default_server_group"),
+        default_channel_group: parse_group_id(raw, "virtualserver_default_channel_group"),
+        default_channel_admin_group: parse_group_id(
+            raw,
+            "virtualserver_default_channel_admin_group",
+        ),
         platform: raw
             .get("virtualserver_platform")
             .cloned()
@@ -343,39 +412,87 @@ mod tests {
     fn build_server_info_parses_icon_id_and_optional_fields() {
         let info = build_server_info(&params(&[
             ("virtualserver_name", "TeamSpeak ]I[ Server"),
+            ("virtualserver_name_phonetic", "Team Speak"),
             ("virtualserver_unique_identifier", "abc123="),
             ("virtualserver_welcomemessage", "Welcome\\nLine2"),
             ("virtualserver_icon_id", "-1528016466"),
-            ("virtualserver_maxclients", "64"),
+            ("virtualserver_hostbanner_url", " https://example.com "),
             (
                 "virtualserver_hostbanner_gfx_url",
                 " https://example.com/a.png ",
             ),
+            ("virtualserver_hostbanner_mode", "2"),
+            ("virtualserver_hostbanner_gfx_interval", "120"),
+            ("virtualserver_maxclients", "64"),
+            ("virtualserver_reserved_slots", "4"),
+            ("virtualserver_codec_encryption_mode", "2"),
+            ("virtualserver_hostmessage", "Notice"),
+            ("virtualserver_hostmessage_mode", "1"),
+            ("virtualserver_hostbutton_tooltip", "Website"),
+            ("virtualserver_hostbutton_url", "https://example.org"),
+            (
+                "virtualserver_hostbutton_gfx_url",
+                "https://example.org/icon.png",
+            ),
+            ("virtualserver_default_server_group", "8"),
+            ("virtualserver_default_channel_group", "5"),
+            ("virtualserver_default_channel_admin_group", "1"),
             ("virtualserver_platform", "Linux"),
             ("virtualserver_version", "3.13.8"),
         ]));
         assert_eq!(info.name, "TeamSpeak ]I[ Server");
+        assert_eq!(info.phonetic_name, "Team Speak");
         assert_eq!(info.unique_identifier, "abc123=");
         assert_eq!(info.welcome_message, "Welcome\\nLine2");
         assert_eq!(info.icon_id, Some(2766950830));
-        assert_eq!(info.max_clients, Some(64));
+        assert_eq!(info.banner_url.as_deref(), Some("https://example.com"));
         assert_eq!(
-            info.hostbanner_gfx_url.as_deref(),
+            info.banner_image_url.as_deref(),
             Some("https://example.com/a.png")
         );
+        assert_eq!(info.banner_mode, Some(2));
+        assert_eq!(info.banner_interval_ms, Some(120_000));
+        assert_eq!(info.max_clients, Some(64));
+        assert_eq!(info.reserved_slots, Some(4));
+        assert_eq!(info.codec_encryption_mode, Some(2));
+        assert_eq!(info.host_message, "Notice");
+        assert_eq!(info.host_message_mode, Some(1));
+        assert_eq!(info.host_button_tooltip, "Website");
+        assert_eq!(info.host_button_url.as_deref(), Some("https://example.org"));
+        assert_eq!(
+            info.host_button_image_url.as_deref(),
+            Some("https://example.org/icon.png")
+        );
+        assert_eq!(info.default_server_group, Some(8));
+        assert_eq!(info.default_channel_group, Some(5));
+        assert_eq!(info.default_channel_admin_group, Some(1));
         assert_eq!(info.platform, "Linux");
         assert_eq!(info.version, "3.13.8");
         assert_eq!(info.get_raw("virtualserver_maxclients"), Some("64"));
 
-        let zero_icon = build_server_info(&params(&[
+        let edge_cases = build_server_info(&params(&[
             ("virtualserver_icon_id", "0"),
             ("virtualserver_hostbanner_gfx_url", "   "),
+            ("virtualserver_hostbanner_gfx_interval", "0"),
+            ("virtualserver_default_server_group", "0"),
+            ("virtualserver_default_channel_group", "-1"),
+            ("virtualserver_default_channel_admin_group", " 5 "),
+            ("virtualserver_reserved_slots", "-2"),
         ]));
-        assert_eq!(zero_icon.icon_id, Some(0));
-        assert_eq!(zero_icon.hostbanner_gfx_url, None);
+        assert_eq!(edge_cases.icon_id, None);
+        assert_eq!(edge_cases.banner_image_url, None);
+        assert_eq!(edge_cases.banner_interval_ms, Some(0));
+        assert_eq!(edge_cases.default_server_group, None);
+        assert_eq!(edge_cases.default_channel_group, None);
+        assert_eq!(edge_cases.default_channel_admin_group, None);
+        assert_eq!(edge_cases.reserved_slots, None);
 
-        let missing_icon = build_server_info(&params(&[("virtualserver_icon_id", "bad")]));
-        assert_eq!(missing_icon.icon_id, None);
+        let negative_interval = build_server_info(&params(&[
+            ("virtualserver_icon_id", "bad"),
+            ("virtualserver_hostbanner_gfx_interval", "-5"),
+        ]));
+        assert_eq!(negative_interval.icon_id, None);
+        assert_eq!(negative_interval.banner_interval_ms, None);
     }
 
     #[test]

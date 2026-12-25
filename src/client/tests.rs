@@ -2672,7 +2672,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     }));
     client.on_server_info_updated(Arc::new(move |event| {
         if let Event::ServerInfoUpdated(info) = event {
-            let _ = info_tx.send(info);
+            let _ = info_tx.send(*info);
         }
     }));
     client.on_server_edited(Arc::new(move |event| {
@@ -2714,7 +2714,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     assert_eq!(connected_info.icon_id, Some(2766950830));
     assert_eq!(connected_info.max_clients, Some(32));
     assert_eq!(
-        connected_info.hostbanner_gfx_url.as_deref(),
+        connected_info.banner_image_url.as_deref(),
         Some("https://example.com/b.png")
     );
     assert_eq!(connected_info.platform, "Linux");
@@ -2723,6 +2723,10 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     assert_eq!(connected_info.get_raw("client_nickname"), None);
     assert_eq!(
         crate::icon_file_name(connected_info.icon_id.unwrap()),
+        "icon_2766950830"
+    );
+    assert_eq!(
+        crate::classic_icon_path(connected_info.icon_id.unwrap()),
         "/icon_2766950830"
     );
 
@@ -2837,7 +2841,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
             .starts_with("serverinfo return_code=")
     );
     assert_eq!(queried.unique_identifier, "srvUID123=");
-    assert_eq!(queried.icon_id, Some(0));
+    assert_eq!(queried.icon_id, None);
     assert_eq!(queried.get_raw("virtualserver_uptime"), Some("500"));
 
     let after_query = tokio::time::timeout(Duration::from_secs(1), info_rx.recv())
@@ -2845,7 +2849,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
         .expect("serverinfo writeback ServerInfoUpdated timeout")
         .unwrap();
     assert_eq!(after_query.unique_identifier, "srvUID123=");
-    assert_eq!(after_query.icon_id, Some(0));
+    assert_eq!(after_query.icon_id, None);
     assert_eq!(after_query.get_raw("virtualserver_uptime"), None);
 
     // 5. get_server_variables (servergetvariables) keeps the cached name/unique_identifier.
@@ -6436,13 +6440,21 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
         "ft-bot".into(),
         ClientOptions::default(),
     );
-    assert_eq!(client.host(), "127.0.0.1");
+    assert_eq!(client.address(), "127.0.0.1:9987");
+    assert_eq!(client.remote_host(), None);
+    // Disconnected client must not fall back to raw address() for file transfers.
+    assert!(matches!(
+        crate::transfer::resolve_transfer_host(&client, None, Some("0.0.0.0")),
+        Err(Error::FileTransfer(_))
+    ));
     {
         let mut inner = client.inner.lock().unwrap();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
+        inner.connected_host = Some("127.0.0.1".into());
         inner.cmd_track.signal_welcome_complete();
     }
+    assert_eq!(client.remote_host().as_deref(), Some("127.0.0.1"));
 
     // Spawn a local TCP mock transfer server accepting upload (resume seekpos=5) and download (seekpos=4).
     let up_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -6493,7 +6505,7 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
                 } else {
                     up_port
                 };
-                // Server reports wildcard ip=0.0.0.0 -> client must auto-fill client.host() ("127.0.0.1").
+                // Server reports wildcard ip=0.0.0.0 -> client must auto-fill client.remote_host() ("127.0.0.1").
                 inner.handle_command_lines(
                     &format!(
                         "error id=0 msg=ok return_code={rc}\n\
@@ -6517,7 +6529,7 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
                     .unwrap_or_default();
                 let name = parsed.params.get("name").cloned().unwrap_or_default();
                 let size = if name == "/huge.bin" { 10_000 } else { 11 };
-                // Server reports wildcard ip=:: -> client must auto-fill client.host() ("127.0.0.1").
+                // Server reports wildcard ip=:: -> client must auto-fill client.remote_host() ("127.0.0.1").
                 inner.handle_command_lines(
                     &format!(
                         "error id=0 msg=ok return_code={rc}\n\
@@ -6562,16 +6574,16 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
     assert_eq!(downloaded, b"o world");
     dn_server.await.unwrap();
 
-    // 3. Oversized download is rejected before dialing and sends ftstop cleanup.
-    let err = client
-        .download_file(
-            2,
-            "huge.bin",
-            &crate::DownloadFileOptions {
-                max_size: Some(64),
-                ..Default::default()
-            },
-        )
+    // 3. Oversized download is rejected before dialing and sends ftstop cleanup (also verified via FileTransfer handle).
+    let ft = crate::FileTransfer::new(
+        &client,
+        crate::FileTransferDefaults {
+            max_size: Some(64),
+            ..Default::default()
+        },
+    );
+    let err = ft
+        .download(2, "huge.bin", &crate::DownloadFileOptions::default())
         .await
         .expect_err("oversized download must fail");
     assert!(matches!(err, Error::FileTransfer(_)));
@@ -6614,15 +6626,16 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
         let mut inner = client.inner.lock().unwrap();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
+        inner.connected_host = Some("127.0.0.1".into());
         inner.cmd_track.signal_welcome_complete();
     }
 
     let icon_bytes = b"\x89PNG-icon-payload";
     let expected_icon_id = crate::icon_id_of(icon_bytes);
-    let expected_icon_name = crate::icon_file_name(expected_icon_id);
+    let expected_icon_name = crate::classic_icon_path(expected_icon_id);
 
     let avatar_bytes = b"avatar-img-bytes";
-    let expected_avatar_stored = crate::avatar_file_name(&client.uid()).unwrap();
+    let expected_avatar_stored = crate::classic_avatar_path(&client.uid()).unwrap();
 
     let up_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let up_port = up_listener.local_addr().unwrap().port();
@@ -7067,17 +7080,45 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
         })
     });
 
+    let allow_http_transfer = crate::S3TransferOptions {
+        allow_insecure_http: Some(true),
+        ..Default::default()
+    };
+    let allow_http_upload = crate::UploadS3FileOptions {
+        transfer: allow_http_transfer.clone(),
+        ..Default::default()
+    };
+    let allow_http_download = crate::DownloadS3FileOptions {
+        transfer: allow_http_transfer.clone(),
+        ..Default::default()
+    };
+    let allow_http_avatar = crate::S3AvatarOptions {
+        transfer: allow_http_transfer.clone(),
+        ..Default::default()
+    };
+
+    // Default options refuse http: presigned URLs from the mock server.
+    assert!(matches!(
+        client
+            .upload_s3_file(
+                1,
+                "docs/a.txt",
+                b"hello world",
+                &crate::UploadS3FileOptions::default(),
+            )
+            .await,
+        Err(Error::S3Transfer(crate::S3TransferError {
+            stage: crate::S3TransferStage::Upload,
+            status: None,
+            ..
+        }))
+    ));
+
     // Upload + list + download + seek download + writer download.
-    let up_res = client
-        .upload_s3_file(
-            1,
-            "docs/a.txt",
-            b"hello world",
-            &crate::UploadS3FileOptions::default(),
-        )
+    client
+        .upload_s3_file(1, "docs/a.txt", b"hello world", &allow_http_upload)
         .await
         .unwrap();
-    assert_eq!(up_res.etag.as_deref(), Some("\"etag-ok\""));
 
     let listed = client
         .list_s3_files(1, &S3FileOptions::default())
@@ -7088,7 +7129,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
     assert_eq!(listed[0].size, 11);
 
     let full_dl = client
-        .download_s3_file(1, "docs/a.txt", &crate::DownloadS3FileOptions::default())
+        .download_s3_file(1, "docs/a.txt", &allow_http_download)
         .await
         .unwrap();
     assert_eq!(full_dl, b"hello world");
@@ -7100,6 +7141,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
             "docs/a.txt",
             &crate::DownloadS3FileOptions {
                 seek_position: 6,
+                transfer: allow_http_transfer.clone(),
                 ..Default::default()
             },
         )
@@ -7107,7 +7149,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
         .unwrap();
     assert_eq!(tail_dl, b"world");
 
-    // max_size cap refuses before buffering full body.
+    // max_size cap refuses before buffering full body with Error::S3Transfer(Download).
     assert!(matches!(
         client
             .download_s3_file(
@@ -7115,11 +7157,16 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
                 "docs/a.txt",
                 &crate::DownloadS3FileOptions {
                     max_size: Some(4),
+                    transfer: allow_http_transfer.clone(),
                     ..Default::default()
                 },
             )
             .await,
-        Err(Error::FileTransfer(_))
+        Err(Error::S3Transfer(crate::S3TransferError {
+            stage: crate::S3TransferStage::Download,
+            status: None,
+            ..
+        }))
     ));
 
     // Delete single + batch + failure.
@@ -7171,47 +7218,117 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
         }))
     ));
 
-    // All 6 S3 avatar & icon functions.
+    // All 6 S3 avatar & icon functions (including TS6 /icons/icon_<id> object path).
     let av_md5 = client
-        .upload_s3_avatar(b"s3-avatar", &crate::S3AvatarOptions::default())
+        .upload_s3_avatar(b"s3-avatar", &allow_http_avatar)
         .await
         .unwrap();
     assert_eq!(av_md5.len(), 32);
     let av_bytes = client
-        .download_s3_avatar(&client.uid(), &crate::S3AvatarOptions::default())
+        .download_s3_avatar(&client.uid(), &allow_http_avatar)
         .await
         .unwrap();
     assert_eq!(av_bytes.as_deref(), Some(b"s3-avatar".as_slice()));
-    client
-        .remove_s3_avatar(&crate::S3AvatarOptions::default())
-        .await
-        .unwrap();
+    client.remove_s3_avatar(&allow_http_avatar).await.unwrap();
 
     let ico_id = client
-        .upload_s3_icon(b"s3-icon", &crate::S3AvatarOptions::default())
+        .upload_s3_icon(b"s3-icon", &allow_http_avatar)
         .await
         .unwrap();
     assert_eq!(ico_id, crate::icon_id_of(b"s3-icon"));
+    let expected_s3_icon = crate::s3_icon_path(ico_id);
+    assert_eq!(expected_s3_icon, format!("/icons/icon_{ico_id}"));
+    assert!(
+        storage_map.lock().unwrap().contains_key(&expected_s3_icon),
+        "S3 icon must be uploaded to /icons/icon_<id>"
+    );
     assert_eq!(
         client
-            .download_s3_icon(ico_id, &crate::S3AvatarOptions::default())
+            .download_s3_icon(ico_id, &allow_http_avatar)
             .await
             .unwrap()
             .as_deref(),
         Some(b"s3-icon".as_slice())
     );
-    // 404 turns into Ok(None) for both download_s3_icon and download_s3_avatar.
+    // 404 turns into Ok(None) for download_s3_icon (including icon_id 0).
     assert_eq!(
         client
-            .download_s3_icon(999_999, &crate::S3AvatarOptions::default())
+            .download_s3_icon(999_999, &allow_http_avatar)
             .await
             .unwrap(),
         None
     );
+    assert_eq!(
+        client
+            .download_s3_icon(0, &allow_http_avatar)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // S3Files bound handle inherits allow_insecure_http + max_size defaults and allows per-call override.
+    let s3_handle = crate::S3Files::new(
+        &client,
+        crate::S3Defaults {
+            allow_insecure_http: Some(true),
+            max_size: Some(4),
+            ..Default::default()
+        },
+    );
+    // Per-call allow_insecure_http: Some(false) tightens a Some(true) handle default.
+    assert!(matches!(
+        s3_handle
+            .download(
+                1,
+                "docs/a.txt",
+                &crate::DownloadS3FileOptions {
+                    transfer: crate::S3TransferOptions {
+                        allow_insecure_http: Some(false),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(Error::S3Transfer(crate::S3TransferError {
+            stage: crate::S3TransferStage::Download,
+            status: None,
+            ..
+        }))
+    ));
+    // defaults.max_size applies to S3Files::download_icon and S3Files::download_avatar.
+    assert!(matches!(
+        s3_handle
+            .download_icon(ico_id, &crate::S3AvatarOptions::default())
+            .await,
+        Err(Error::S3Transfer(crate::S3TransferError {
+            stage: crate::S3TransferStage::Download,
+            status: None,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        s3_handle
+            .download_avatar(&client.uid(), &crate::S3AvatarOptions::default())
+            .await,
+        Err(Error::S3Transfer(crate::S3TransferError {
+            stage: crate::S3TransferStage::Download,
+            status: None,
+            ..
+        }))
+    ));
+
     client
         .remove_s3_icon(ico_id, &S3FileOptions::default())
         .await
         .unwrap();
+    let esc_s3_icon = crate::command::escape(&expected_s3_icon).0;
+    assert!(
+        sent.lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("s3ft_deletefile ") && c.contains(&format!("key={esc_s3_icon}")))
+    );
 
     http_task.abort();
 }

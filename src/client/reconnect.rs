@@ -512,7 +512,7 @@ impl ClientInner {
                     }
                 }
             }
-            None => crate::reconnect::default_should_retry(cause),
+            None => crate::reconnect::default_client_should_retry(cause),
         };
         self.cached_retry_answer = Some((attempt, retry));
         retry
