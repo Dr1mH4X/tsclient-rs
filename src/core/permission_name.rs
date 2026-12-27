@@ -1642,12 +1642,16 @@ pub enum PermissionName {
     NeededModifyPowerVirtualServerModifyAutoStart,
     #[cfg_attr(
         any(feature = "open-protocol", feature = "stream", feature = "s3"),
-        serde(rename = "i_needed_modify_power_virtualserver_modify_needed_identity_security_level")
+        serde(
+            rename = "i_needed_modify_power_virtualserver_modify_needed_identity_security_level"
+        )
     )]
     NeededModifyPowerVirtualServerModifyNeededIdentitySecurityLevel,
     #[cfg_attr(
         any(feature = "open-protocol", feature = "stream", feature = "s3"),
-        serde(rename = "i_needed_modify_power_virtualserver_modify_priority_speaker_dimm_modificator")
+        serde(
+            rename = "i_needed_modify_power_virtualserver_modify_priority_speaker_dimm_modificator"
+        )
     )]
     NeededModifyPowerVirtualServerModifyPrioritySpeakerDimmModificator,
     #[cfg_attr(
@@ -1687,7 +1691,9 @@ pub enum PermissionName {
     NeededModifyPowerVirtualServerModifyTemporaryPasswordsOwn,
     #[cfg_attr(
         any(feature = "open-protocol", feature = "stream", feature = "s3"),
-        serde(rename = "i_needed_modify_power_virtualserver_modify_channel_temp_delete_delay_default")
+        serde(
+            rename = "i_needed_modify_power_virtualserver_modify_channel_temp_delete_delay_default"
+        )
     )]
     NeededModifyPowerVirtualServerModifyChannelTempDeleteDelayDefault,
     #[cfg_attr(
@@ -1792,7 +1798,9 @@ pub enum PermissionName {
     NeededModifyPowerChannelCreateModifyWithCodecMaxQuality,
     #[cfg_attr(
         any(feature = "open-protocol", feature = "stream", feature = "s3"),
-        serde(rename = "i_needed_modify_power_channel_create_modify_with_codec_latency_factor_min")
+        serde(
+            rename = "i_needed_modify_power_channel_create_modify_with_codec_latency_factor_min"
+        )
     )]
     NeededModifyPowerChannelCreateModifyWithCodecLatencyFactorMin,
     #[cfg_attr(
@@ -3138,10 +3146,18 @@ impl PermissionName {
             Self::VirtualServerModifyMaxClients => "b_virtualserver_modify_maxclients",
             Self::VirtualServerModifyReservedSlots => "b_virtualserver_modify_reserved_slots",
             Self::VirtualServerModifyPassword => "b_virtualserver_modify_password",
-            Self::VirtualServerModifyDefaultServerGroup => "b_virtualserver_modify_default_servergroup",
-            Self::VirtualServerModifyDefaultChannelGroup => "b_virtualserver_modify_default_channelgroup",
-            Self::VirtualServerModifyDefaultChannelAdminGroup => "b_virtualserver_modify_default_channeladmingroup",
-            Self::VirtualServerModifyChannelForcedSilence => "b_virtualserver_modify_channel_forced_silence",
+            Self::VirtualServerModifyDefaultServerGroup => {
+                "b_virtualserver_modify_default_servergroup"
+            }
+            Self::VirtualServerModifyDefaultChannelGroup => {
+                "b_virtualserver_modify_default_channelgroup"
+            }
+            Self::VirtualServerModifyDefaultChannelAdminGroup => {
+                "b_virtualserver_modify_default_channeladmingroup"
+            }
+            Self::VirtualServerModifyChannelForcedSilence => {
+                "b_virtualserver_modify_channel_forced_silence"
+            }
             Self::VirtualServerModifyComplain => "b_virtualserver_modify_complain",
             Self::VirtualServerModifyAntiflood => "b_virtualserver_modify_antiflood",
             Self::VirtualServerModifyFTSettings => "b_virtualserver_modify_ft_settings",
@@ -3151,16 +3167,30 @@ impl PermissionName {
             Self::VirtualServerModifyHostButton => "b_virtualserver_modify_hostbutton",
             Self::VirtualServerModifyPort => "b_virtualserver_modify_port",
             Self::VirtualServerModifyAutoStart => "b_virtualserver_modify_autostart",
-            Self::VirtualServerModifyNeededIdentitySecurityLevel => "b_virtualserver_modify_needed_identity_security_level",
-            Self::VirtualServerModifyPrioritySpeakerDimmModificator => "b_virtualserver_modify_priority_speaker_dimm_modificator",
+            Self::VirtualServerModifyNeededIdentitySecurityLevel => {
+                "b_virtualserver_modify_needed_identity_security_level"
+            }
+            Self::VirtualServerModifyPrioritySpeakerDimmModificator => {
+                "b_virtualserver_modify_priority_speaker_dimm_modificator"
+            }
             Self::VirtualServerModifyLogSettings => "b_virtualserver_modify_log_settings",
-            Self::VirtualServerModifyMinClientVersion => "b_virtualserver_modify_min_client_version",
+            Self::VirtualServerModifyMinClientVersion => {
+                "b_virtualserver_modify_min_client_version"
+            }
             Self::VirtualServerModifyIconID => "b_virtualserver_modify_icon_id",
             Self::VirtualServerModifyWebList => "b_virtualserver_modify_weblist",
-            Self::VirtualServerModifyCodecEncryptionMode => "b_virtualserver_modify_codec_encryption_mode",
-            Self::VirtualServerModifyTemporaryPasswords => "b_virtualserver_modify_temporary_passwords",
-            Self::VirtualServerModifyTemporaryPasswordsOwn => "b_virtualserver_modify_temporary_passwords_own",
-            Self::VirtualServerModifyChannelTempDeleteDelayDefault => "b_virtualserver_modify_channel_temp_delete_delay_default",
+            Self::VirtualServerModifyCodecEncryptionMode => {
+                "b_virtualserver_modify_codec_encryption_mode"
+            }
+            Self::VirtualServerModifyTemporaryPasswords => {
+                "b_virtualserver_modify_temporary_passwords"
+            }
+            Self::VirtualServerModifyTemporaryPasswordsOwn => {
+                "b_virtualserver_modify_temporary_passwords_own"
+            }
+            Self::VirtualServerModifyChannelTempDeleteDelayDefault => {
+                "b_virtualserver_modify_channel_temp_delete_delay_default"
+            }
             Self::VirtualServerModifyNickname => "b_virtualserver_modify_nickname",
             Self::VirtualServerModifyIntegrations => "b_virtualserver_modify_integrations",
             Self::VirtualServerModifyMyTSIDConnect => "b_virtualserver_modify_mytsid_connect",
@@ -3178,17 +3208,29 @@ impl PermissionName {
             Self::ChannelCreateWithDescription => "b_channel_create_with_description",
             Self::ChannelCreateWithPassword => "b_channel_create_with_password",
             Self::ChannelCreateWithBanner => "b_channel_create_with_banner",
-            Self::ChannelCreateModifyWithCodecOpusVoice => "b_channel_create_modify_with_codec_opusvoice",
-            Self::ChannelCreateModifyWithCodecOpusMusic => "b_channel_create_modify_with_codec_opusmusic",
-            Self::ChannelCreateModifyWithCodecMaxQuality => "i_channel_create_modify_with_codec_maxquality",
-            Self::ChannelCreateModifyWithCodecLatencyFactorMin => "i_channel_create_modify_with_codec_latency_factor_min",
+            Self::ChannelCreateModifyWithCodecOpusVoice => {
+                "b_channel_create_modify_with_codec_opusvoice"
+            }
+            Self::ChannelCreateModifyWithCodecOpusMusic => {
+                "b_channel_create_modify_with_codec_opusmusic"
+            }
+            Self::ChannelCreateModifyWithCodecMaxQuality => {
+                "i_channel_create_modify_with_codec_maxquality"
+            }
+            Self::ChannelCreateModifyWithCodecLatencyFactorMin => {
+                "i_channel_create_modify_with_codec_latency_factor_min"
+            }
             Self::ChannelCreateWithMaxClients => "b_channel_create_with_maxclients",
             Self::ChannelCreateWithMaxFamilyClients => "b_channel_create_with_maxfamilyclients",
             Self::ChannelCreateWithSortOrder => "b_channel_create_with_sortorder",
             Self::ChannelCreateWithDefault => "b_channel_create_with_default",
             Self::ChannelCreateWithNeededTalkPower => "b_channel_create_with_needed_talk_power",
-            Self::ChannelCreateModifyWithForcePassword => "b_channel_create_modify_with_force_password",
-            Self::ChannelCreateModifyWithTempDeleteDelay => "i_channel_create_modify_with_temp_delete_delay",
+            Self::ChannelCreateModifyWithForcePassword => {
+                "b_channel_create_modify_with_force_password"
+            }
+            Self::ChannelCreateModifyWithTempDeleteDelay => {
+                "i_channel_create_modify_with_temp_delete_delay"
+            }
             Self::ChannelModifyParent => "b_channel_modify_parent",
             Self::ChannelModifyMakeDefault => "b_channel_modify_make_default",
             Self::ChannelModifyMakePermanent => "b_channel_modify_make_permanent",
@@ -3237,14 +3279,20 @@ impl PermissionName {
             Self::GroupSortID => "i_group_sort_id",
             Self::GroupShowNameInTree => "i_group_show_name_in_tree",
             Self::VirtualServerServerGroupList => "b_virtualserver_servergroup_list",
-            Self::VirtualServerServerGroupPermissionList => "b_virtualserver_servergroup_permission_list",
+            Self::VirtualServerServerGroupPermissionList => {
+                "b_virtualserver_servergroup_permission_list"
+            }
             Self::VirtualServerServerGroupClientList => "b_virtualserver_servergroup_client_list",
             Self::VirtualServerChannelGroupList => "b_virtualserver_channelgroup_list",
-            Self::VirtualServerChannelGroupPermissionList => "b_virtualserver_channelgroup_permission_list",
+            Self::VirtualServerChannelGroupPermissionList => {
+                "b_virtualserver_channelgroup_permission_list"
+            }
             Self::VirtualServerChannelGroupClientList => "b_virtualserver_channelgroup_client_list",
             Self::VirtualServerClientPermissionList => "b_virtualserver_client_permission_list",
             Self::VirtualServerChannelPermissionList => "b_virtualserver_channel_permission_list",
-            Self::VirtualServerChannelClientPermissionList => "b_virtualserver_channelclient_permission_list",
+            Self::VirtualServerChannelClientPermissionList => {
+                "b_virtualserver_channelclient_permission_list"
+            }
             Self::VirtualServerServerGroupCreate => "b_virtualserver_servergroup_create",
             Self::VirtualServerChannelGroupCreate => "b_virtualserver_channelgroup_create",
             Self::GroupModifyPower => "i_group_modify_power",
@@ -3301,7 +3349,9 @@ impl PermissionName {
             Self::ClientBanMaxBanTime => "i_client_ban_max_bantime",
             Self::ChannelTextMessageDelete => "b_channel_textmessage_delete",
             Self::ClientPrivateTextMessagePower => "i_client_private_textmessage_power",
-            Self::ClientNeededPrivateTextMessagePower => "i_client_needed_private_textmessage_power",
+            Self::ClientNeededPrivateTextMessagePower => {
+                "i_client_needed_private_textmessage_power"
+            }
             Self::ClientServerTextMessageSend => "b_client_server_textmessage_send",
             Self::ClientChannelTextMessageSend => "b_client_channel_textmessage_send",
             Self::ClientOfflineTextMessageSend => "b_client_offline_textmessage_send",
@@ -3335,260 +3385,716 @@ impl PermissionName {
             Self::FTQuotaMBUploadPerClient => "i_ft_quota_mb_upload_per_client",
             Self::FTStorageMBPerClient => "i_ft_storage_mb_per_client",
             Self::FTMaxFileSizeMB => "i_ft_max_file_size_mb",
-            Self::NeededModifyPowerServerInstanceHelpView => "i_needed_modify_power_serverinstance_help_view",
-            Self::NeededModifyPowerServerInstanceInfoView => "i_needed_modify_power_serverinstance_info_view",
-            Self::NeededModifyPowerServerInstanceVirtualServerList => "i_needed_modify_power_serverinstance_virtualserver_list",
-            Self::NeededModifyPowerServerInstanceBindingList => "i_needed_modify_power_serverinstance_binding_list",
-            Self::NeededModifyPowerServerInstancePermissionList => "i_needed_modify_power_serverinstance_permission_list",
-            Self::NeededModifyPowerServerInstancePermissionFind => "i_needed_modify_power_serverinstance_permission_find",
-            Self::NeededModifyPowerVirtualServerCreate => "i_needed_modify_power_virtualserver_create",
-            Self::NeededModifyPowerVirtualServerDelete => "i_needed_modify_power_virtualserver_delete",
-            Self::NeededModifyPowerVirtualServerStartAny => "i_needed_modify_power_virtualserver_start_any",
-            Self::NeededModifyPowerVirtualServerStopAny => "i_needed_modify_power_virtualserver_stop_any",
-            Self::NeededModifyPowerVirtualServerChangeMachineID => "i_needed_modify_power_virtualserver_change_machine_id",
-            Self::NeededModifyPowerVirtualServerChangeTemplate => "i_needed_modify_power_virtualserver_change_template",
+            Self::NeededModifyPowerServerInstanceHelpView => {
+                "i_needed_modify_power_serverinstance_help_view"
+            }
+            Self::NeededModifyPowerServerInstanceInfoView => {
+                "i_needed_modify_power_serverinstance_info_view"
+            }
+            Self::NeededModifyPowerServerInstanceVirtualServerList => {
+                "i_needed_modify_power_serverinstance_virtualserver_list"
+            }
+            Self::NeededModifyPowerServerInstanceBindingList => {
+                "i_needed_modify_power_serverinstance_binding_list"
+            }
+            Self::NeededModifyPowerServerInstancePermissionList => {
+                "i_needed_modify_power_serverinstance_permission_list"
+            }
+            Self::NeededModifyPowerServerInstancePermissionFind => {
+                "i_needed_modify_power_serverinstance_permission_find"
+            }
+            Self::NeededModifyPowerVirtualServerCreate => {
+                "i_needed_modify_power_virtualserver_create"
+            }
+            Self::NeededModifyPowerVirtualServerDelete => {
+                "i_needed_modify_power_virtualserver_delete"
+            }
+            Self::NeededModifyPowerVirtualServerStartAny => {
+                "i_needed_modify_power_virtualserver_start_any"
+            }
+            Self::NeededModifyPowerVirtualServerStopAny => {
+                "i_needed_modify_power_virtualserver_stop_any"
+            }
+            Self::NeededModifyPowerVirtualServerChangeMachineID => {
+                "i_needed_modify_power_virtualserver_change_machine_id"
+            }
+            Self::NeededModifyPowerVirtualServerChangeTemplate => {
+                "i_needed_modify_power_virtualserver_change_template"
+            }
             Self::NeededModifyPowerServerQueryLogin => "i_needed_modify_power_serverquery_login",
-            Self::NeededModifyPowerServerQueryLoginCreate => "i_needed_modify_power_serverquery_login_create",
-            Self::NeededModifyPowerServerQueryLoginDelete => "i_needed_modify_power_serverquery_login_delete",
-            Self::NeededModifyPowerServerQueryLoginList => "i_needed_modify_power_serverquery_login_list",
-            Self::NeededModifyPowerServerInstanceTextMessageSend => "i_needed_modify_power_serverinstance_textmessage_send",
-            Self::NeededModifyPowerServerInstanceLogView => "i_needed_modify_power_serverinstance_log_view",
-            Self::NeededModifyPowerServerInstanceLogAdd => "i_needed_modify_power_serverinstance_log_add",
-            Self::NeededModifyPowerServerInstanceStop => "i_needed_modify_power_serverinstance_stop",
-            Self::NeededModifyPowerServerInstanceLicenseSignMessage => "i_needed_modify_power_serverinstance_licensesign_message",
-            Self::NeededModifyPowerServerInstanceModifySettings => "i_needed_modify_power_serverinstance_modify_settings",
-            Self::NeededModifyPowerServerInstanceModifyQueryGroup => "i_needed_modify_power_serverinstance_modify_querygroup",
-            Self::NeededModifyPowerServerInstanceModifyTemplates => "i_needed_modify_power_serverinstance_modify_templates",
-            Self::NeededModifyPowerVirtualServerSelect => "i_needed_modify_power_virtualserver_select",
-            Self::NeededModifyPowerVirtualServerInfoView => "i_needed_modify_power_virtualserver_info_view",
-            Self::NeededModifyPowerVirtualServerConnectionInfoView => "i_needed_modify_power_virtualserver_connectioninfo_view",
-            Self::NeededModifyPowerVirtualServerChannelList => "i_needed_modify_power_virtualserver_channel_list",
-            Self::NeededModifyPowerVirtualServerChannelSearch => "i_needed_modify_power_virtualserver_channel_search",
-            Self::NeededModifyPowerVirtualServerClientList => "i_needed_modify_power_virtualserver_client_list",
-            Self::NeededModifyPowerVirtualServerClientSearch => "i_needed_modify_power_virtualserver_client_search",
-            Self::NeededModifyPowerVirtualServerClientDBList => "i_needed_modify_power_virtualserver_client_dblist",
-            Self::NeededModifyPowerVirtualServerClientDBSearch => "i_needed_modify_power_virtualserver_client_dbsearch",
-            Self::NeededModifyPowerVirtualServerClientDBInfo => "i_needed_modify_power_virtualserver_client_dbinfo",
-            Self::NeededModifyPowerVirtualServerPermissionFind => "i_needed_modify_power_virtualserver_permission_find",
-            Self::NeededModifyPowerVirtualServerCustomSearch => "i_needed_modify_power_virtualserver_custom_search",
-            Self::NeededModifyPowerVirtualServerStart => "i_needed_modify_power_virtualserver_start",
+            Self::NeededModifyPowerServerQueryLoginCreate => {
+                "i_needed_modify_power_serverquery_login_create"
+            }
+            Self::NeededModifyPowerServerQueryLoginDelete => {
+                "i_needed_modify_power_serverquery_login_delete"
+            }
+            Self::NeededModifyPowerServerQueryLoginList => {
+                "i_needed_modify_power_serverquery_login_list"
+            }
+            Self::NeededModifyPowerServerInstanceTextMessageSend => {
+                "i_needed_modify_power_serverinstance_textmessage_send"
+            }
+            Self::NeededModifyPowerServerInstanceLogView => {
+                "i_needed_modify_power_serverinstance_log_view"
+            }
+            Self::NeededModifyPowerServerInstanceLogAdd => {
+                "i_needed_modify_power_serverinstance_log_add"
+            }
+            Self::NeededModifyPowerServerInstanceStop => {
+                "i_needed_modify_power_serverinstance_stop"
+            }
+            Self::NeededModifyPowerServerInstanceLicenseSignMessage => {
+                "i_needed_modify_power_serverinstance_licensesign_message"
+            }
+            Self::NeededModifyPowerServerInstanceModifySettings => {
+                "i_needed_modify_power_serverinstance_modify_settings"
+            }
+            Self::NeededModifyPowerServerInstanceModifyQueryGroup => {
+                "i_needed_modify_power_serverinstance_modify_querygroup"
+            }
+            Self::NeededModifyPowerServerInstanceModifyTemplates => {
+                "i_needed_modify_power_serverinstance_modify_templates"
+            }
+            Self::NeededModifyPowerVirtualServerSelect => {
+                "i_needed_modify_power_virtualserver_select"
+            }
+            Self::NeededModifyPowerVirtualServerInfoView => {
+                "i_needed_modify_power_virtualserver_info_view"
+            }
+            Self::NeededModifyPowerVirtualServerConnectionInfoView => {
+                "i_needed_modify_power_virtualserver_connectioninfo_view"
+            }
+            Self::NeededModifyPowerVirtualServerChannelList => {
+                "i_needed_modify_power_virtualserver_channel_list"
+            }
+            Self::NeededModifyPowerVirtualServerChannelSearch => {
+                "i_needed_modify_power_virtualserver_channel_search"
+            }
+            Self::NeededModifyPowerVirtualServerClientList => {
+                "i_needed_modify_power_virtualserver_client_list"
+            }
+            Self::NeededModifyPowerVirtualServerClientSearch => {
+                "i_needed_modify_power_virtualserver_client_search"
+            }
+            Self::NeededModifyPowerVirtualServerClientDBList => {
+                "i_needed_modify_power_virtualserver_client_dblist"
+            }
+            Self::NeededModifyPowerVirtualServerClientDBSearch => {
+                "i_needed_modify_power_virtualserver_client_dbsearch"
+            }
+            Self::NeededModifyPowerVirtualServerClientDBInfo => {
+                "i_needed_modify_power_virtualserver_client_dbinfo"
+            }
+            Self::NeededModifyPowerVirtualServerPermissionFind => {
+                "i_needed_modify_power_virtualserver_permission_find"
+            }
+            Self::NeededModifyPowerVirtualServerCustomSearch => {
+                "i_needed_modify_power_virtualserver_custom_search"
+            }
+            Self::NeededModifyPowerVirtualServerStart => {
+                "i_needed_modify_power_virtualserver_start"
+            }
             Self::NeededModifyPowerVirtualServerStop => "i_needed_modify_power_virtualserver_stop",
-            Self::NeededModifyPowerVirtualServerTokenList => "i_needed_modify_power_virtualserver_token_list",
-            Self::NeededModifyPowerVirtualServerTokenAdd => "i_needed_modify_power_virtualserver_token_add",
-            Self::NeededModifyPowerVirtualServerTokenUse => "i_needed_modify_power_virtualserver_token_use",
-            Self::NeededModifyPowerVirtualServerTokenDelete => "i_needed_modify_power_virtualserver_token_delete",
-            Self::NeededModifyPowerVirtualServerAPIKeyAdd => "i_needed_modify_power_virtualserver_apikey_add",
-            Self::NeededModifyPowerVirtualServerAPIKeyManage => "i_needed_modify_power_virtualserver_apikey_manage",
-            Self::NeededModifyPowerVirtualServerLogView => "i_needed_modify_power_virtualserver_log_view",
-            Self::NeededModifyPowerVirtualServerLogAdd => "i_needed_modify_power_virtualserver_log_add",
-            Self::NeededModifyPowerVirtualServerJoinIgnorePassword => "i_needed_modify_power_virtualserver_join_ignore_password",
-            Self::NeededModifyPowerVirtualServerNotifyRegister => "i_needed_modify_power_virtualserver_notify_register",
-            Self::NeededModifyPowerVirtualServerNotifyUnregister => "i_needed_modify_power_virtualserver_notify_unregister",
-            Self::NeededModifyPowerVirtualServerSnapshotCreate => "i_needed_modify_power_virtualserver_snapshot_create",
-            Self::NeededModifyPowerVirtualServerSnapshotDeploy => "i_needed_modify_power_virtualserver_snapshot_deploy",
-            Self::NeededModifyPowerVirtualServerPermissionReset => "i_needed_modify_power_virtualserver_permission_reset",
-            Self::NeededModifyPowerVirtualServerCanonicalNameManage => "i_needed_modify_power_virtualserver_canonical_name_manage",
-            Self::NeededModifyPowerVirtualServerModifyName => "i_needed_modify_power_virtualserver_modify_name",
-            Self::NeededModifyPowerVirtualServerModifyWelcomeMessage => "i_needed_modify_power_virtualserver_modify_welcomemessage",
-            Self::NeededModifyPowerVirtualServerModifyMaxClients => "i_needed_modify_power_virtualserver_modify_maxclients",
-            Self::NeededModifyPowerVirtualServerModifyReservedSlots => "i_needed_modify_power_virtualserver_modify_reserved_slots",
-            Self::NeededModifyPowerVirtualServerModifyPassword => "i_needed_modify_power_virtualserver_modify_password",
-            Self::NeededModifyPowerVirtualServerModifyDefaultServerGroup => "i_needed_modify_power_virtualserver_modify_default_servergroup",
-            Self::NeededModifyPowerVirtualServerModifyDefaultChannelGroup => "i_needed_modify_power_virtualserver_modify_default_channelgroup",
-            Self::NeededModifyPowerVirtualServerModifyDefaultChannelAdminGroup => "i_needed_modify_power_virtualserver_modify_default_channeladmingroup",
-            Self::NeededModifyPowerVirtualServerModifyChannelForcedSilence => "i_needed_modify_power_virtualserver_modify_channel_forced_silence",
-            Self::NeededModifyPowerVirtualServerModifyComplain => "i_needed_modify_power_virtualserver_modify_complain",
-            Self::NeededModifyPowerVirtualServerModifyAntiflood => "i_needed_modify_power_virtualserver_modify_antiflood",
-            Self::NeededModifyPowerVirtualServerModifyFTSettings => "i_needed_modify_power_virtualserver_modify_ft_settings",
-            Self::NeededModifyPowerVirtualServerModifyFTQuotas => "i_needed_modify_power_virtualserver_modify_ft_quotas",
-            Self::NeededModifyPowerVirtualServerModifyHostMessage => "i_needed_modify_power_virtualserver_modify_hostmessage",
-            Self::NeededModifyPowerVirtualServerModifyHostBanner => "i_needed_modify_power_virtualserver_modify_hostbanner",
-            Self::NeededModifyPowerVirtualServerModifyHostButton => "i_needed_modify_power_virtualserver_modify_hostbutton",
-            Self::NeededModifyPowerVirtualServerModifyPort => "i_needed_modify_power_virtualserver_modify_port",
-            Self::NeededModifyPowerVirtualServerModifyAutoStart => "i_needed_modify_power_virtualserver_modify_autostart",
-            Self::NeededModifyPowerVirtualServerModifyNeededIdentitySecurityLevel => "i_needed_modify_power_virtualserver_modify_needed_identity_security_level",
-            Self::NeededModifyPowerVirtualServerModifyPrioritySpeakerDimmModificator => "i_needed_modify_power_virtualserver_modify_priority_speaker_dimm_modificator",
-            Self::NeededModifyPowerVirtualServerModifyLogSettings => "i_needed_modify_power_virtualserver_modify_log_settings",
-            Self::NeededModifyPowerVirtualServerModifyMinClientVersion => "i_needed_modify_power_virtualserver_modify_min_client_version",
-            Self::NeededModifyPowerVirtualServerModifyIconID => "i_needed_modify_power_virtualserver_modify_icon_id",
-            Self::NeededModifyPowerVirtualServerModifyWebList => "i_needed_modify_power_virtualserver_modify_weblist",
-            Self::NeededModifyPowerVirtualServerModifyCodecEncryptionMode => "i_needed_modify_power_virtualserver_modify_codec_encryption_mode",
-            Self::NeededModifyPowerVirtualServerModifyTemporaryPasswords => "i_needed_modify_power_virtualserver_modify_temporary_passwords",
-            Self::NeededModifyPowerVirtualServerModifyTemporaryPasswordsOwn => "i_needed_modify_power_virtualserver_modify_temporary_passwords_own",
-            Self::NeededModifyPowerVirtualServerModifyChannelTempDeleteDelayDefault => "i_needed_modify_power_virtualserver_modify_channel_temp_delete_delay_default",
-            Self::NeededModifyPowerVirtualServerModifyNickname => "i_needed_modify_power_virtualserver_modify_nickname",
-            Self::NeededModifyPowerVirtualServerModifyIntegrations => "i_needed_modify_power_virtualserver_modify_integrations",
-            Self::NeededModifyPowerVirtualServerModifyMyTSIDConnect => "i_needed_modify_power_virtualserver_modify_mytsid_connect",
+            Self::NeededModifyPowerVirtualServerTokenList => {
+                "i_needed_modify_power_virtualserver_token_list"
+            }
+            Self::NeededModifyPowerVirtualServerTokenAdd => {
+                "i_needed_modify_power_virtualserver_token_add"
+            }
+            Self::NeededModifyPowerVirtualServerTokenUse => {
+                "i_needed_modify_power_virtualserver_token_use"
+            }
+            Self::NeededModifyPowerVirtualServerTokenDelete => {
+                "i_needed_modify_power_virtualserver_token_delete"
+            }
+            Self::NeededModifyPowerVirtualServerAPIKeyAdd => {
+                "i_needed_modify_power_virtualserver_apikey_add"
+            }
+            Self::NeededModifyPowerVirtualServerAPIKeyManage => {
+                "i_needed_modify_power_virtualserver_apikey_manage"
+            }
+            Self::NeededModifyPowerVirtualServerLogView => {
+                "i_needed_modify_power_virtualserver_log_view"
+            }
+            Self::NeededModifyPowerVirtualServerLogAdd => {
+                "i_needed_modify_power_virtualserver_log_add"
+            }
+            Self::NeededModifyPowerVirtualServerJoinIgnorePassword => {
+                "i_needed_modify_power_virtualserver_join_ignore_password"
+            }
+            Self::NeededModifyPowerVirtualServerNotifyRegister => {
+                "i_needed_modify_power_virtualserver_notify_register"
+            }
+            Self::NeededModifyPowerVirtualServerNotifyUnregister => {
+                "i_needed_modify_power_virtualserver_notify_unregister"
+            }
+            Self::NeededModifyPowerVirtualServerSnapshotCreate => {
+                "i_needed_modify_power_virtualserver_snapshot_create"
+            }
+            Self::NeededModifyPowerVirtualServerSnapshotDeploy => {
+                "i_needed_modify_power_virtualserver_snapshot_deploy"
+            }
+            Self::NeededModifyPowerVirtualServerPermissionReset => {
+                "i_needed_modify_power_virtualserver_permission_reset"
+            }
+            Self::NeededModifyPowerVirtualServerCanonicalNameManage => {
+                "i_needed_modify_power_virtualserver_canonical_name_manage"
+            }
+            Self::NeededModifyPowerVirtualServerModifyName => {
+                "i_needed_modify_power_virtualserver_modify_name"
+            }
+            Self::NeededModifyPowerVirtualServerModifyWelcomeMessage => {
+                "i_needed_modify_power_virtualserver_modify_welcomemessage"
+            }
+            Self::NeededModifyPowerVirtualServerModifyMaxClients => {
+                "i_needed_modify_power_virtualserver_modify_maxclients"
+            }
+            Self::NeededModifyPowerVirtualServerModifyReservedSlots => {
+                "i_needed_modify_power_virtualserver_modify_reserved_slots"
+            }
+            Self::NeededModifyPowerVirtualServerModifyPassword => {
+                "i_needed_modify_power_virtualserver_modify_password"
+            }
+            Self::NeededModifyPowerVirtualServerModifyDefaultServerGroup => {
+                "i_needed_modify_power_virtualserver_modify_default_servergroup"
+            }
+            Self::NeededModifyPowerVirtualServerModifyDefaultChannelGroup => {
+                "i_needed_modify_power_virtualserver_modify_default_channelgroup"
+            }
+            Self::NeededModifyPowerVirtualServerModifyDefaultChannelAdminGroup => {
+                "i_needed_modify_power_virtualserver_modify_default_channeladmingroup"
+            }
+            Self::NeededModifyPowerVirtualServerModifyChannelForcedSilence => {
+                "i_needed_modify_power_virtualserver_modify_channel_forced_silence"
+            }
+            Self::NeededModifyPowerVirtualServerModifyComplain => {
+                "i_needed_modify_power_virtualserver_modify_complain"
+            }
+            Self::NeededModifyPowerVirtualServerModifyAntiflood => {
+                "i_needed_modify_power_virtualserver_modify_antiflood"
+            }
+            Self::NeededModifyPowerVirtualServerModifyFTSettings => {
+                "i_needed_modify_power_virtualserver_modify_ft_settings"
+            }
+            Self::NeededModifyPowerVirtualServerModifyFTQuotas => {
+                "i_needed_modify_power_virtualserver_modify_ft_quotas"
+            }
+            Self::NeededModifyPowerVirtualServerModifyHostMessage => {
+                "i_needed_modify_power_virtualserver_modify_hostmessage"
+            }
+            Self::NeededModifyPowerVirtualServerModifyHostBanner => {
+                "i_needed_modify_power_virtualserver_modify_hostbanner"
+            }
+            Self::NeededModifyPowerVirtualServerModifyHostButton => {
+                "i_needed_modify_power_virtualserver_modify_hostbutton"
+            }
+            Self::NeededModifyPowerVirtualServerModifyPort => {
+                "i_needed_modify_power_virtualserver_modify_port"
+            }
+            Self::NeededModifyPowerVirtualServerModifyAutoStart => {
+                "i_needed_modify_power_virtualserver_modify_autostart"
+            }
+            Self::NeededModifyPowerVirtualServerModifyNeededIdentitySecurityLevel => {
+                "i_needed_modify_power_virtualserver_modify_needed_identity_security_level"
+            }
+            Self::NeededModifyPowerVirtualServerModifyPrioritySpeakerDimmModificator => {
+                "i_needed_modify_power_virtualserver_modify_priority_speaker_dimm_modificator"
+            }
+            Self::NeededModifyPowerVirtualServerModifyLogSettings => {
+                "i_needed_modify_power_virtualserver_modify_log_settings"
+            }
+            Self::NeededModifyPowerVirtualServerModifyMinClientVersion => {
+                "i_needed_modify_power_virtualserver_modify_min_client_version"
+            }
+            Self::NeededModifyPowerVirtualServerModifyIconID => {
+                "i_needed_modify_power_virtualserver_modify_icon_id"
+            }
+            Self::NeededModifyPowerVirtualServerModifyWebList => {
+                "i_needed_modify_power_virtualserver_modify_weblist"
+            }
+            Self::NeededModifyPowerVirtualServerModifyCodecEncryptionMode => {
+                "i_needed_modify_power_virtualserver_modify_codec_encryption_mode"
+            }
+            Self::NeededModifyPowerVirtualServerModifyTemporaryPasswords => {
+                "i_needed_modify_power_virtualserver_modify_temporary_passwords"
+            }
+            Self::NeededModifyPowerVirtualServerModifyTemporaryPasswordsOwn => {
+                "i_needed_modify_power_virtualserver_modify_temporary_passwords_own"
+            }
+            Self::NeededModifyPowerVirtualServerModifyChannelTempDeleteDelayDefault => {
+                "i_needed_modify_power_virtualserver_modify_channel_temp_delete_delay_default"
+            }
+            Self::NeededModifyPowerVirtualServerModifyNickname => {
+                "i_needed_modify_power_virtualserver_modify_nickname"
+            }
+            Self::NeededModifyPowerVirtualServerModifyIntegrations => {
+                "i_needed_modify_power_virtualserver_modify_integrations"
+            }
+            Self::NeededModifyPowerVirtualServerModifyMyTSIDConnect => {
+                "i_needed_modify_power_virtualserver_modify_mytsid_connect"
+            }
             Self::NeededModifyPowerChannelMinDepth => "i_needed_modify_power_channel_min_depth",
             Self::NeededModifyPowerChannelMaxDepth => "i_needed_modify_power_channel_max_depth",
-            Self::NeededModifyPowerChannelGroupInheritanceEnd => "i_needed_modify_power_channel_group_inheritance_end",
-            Self::NeededModifyPowerChannelPermissionModifyPower => "i_needed_modify_power_channel_permission_modify_power",
-            Self::NeededModifyPowerChannelNeededPermissionModifyPower => "i_needed_modify_power_channel_needed_permission_modify_power",
+            Self::NeededModifyPowerChannelGroupInheritanceEnd => {
+                "i_needed_modify_power_channel_group_inheritance_end"
+            }
+            Self::NeededModifyPowerChannelPermissionModifyPower => {
+                "i_needed_modify_power_channel_permission_modify_power"
+            }
+            Self::NeededModifyPowerChannelNeededPermissionModifyPower => {
+                "i_needed_modify_power_channel_needed_permission_modify_power"
+            }
             Self::NeededModifyPowerChannelInfoView => "i_needed_modify_power_channel_info_view",
-            Self::NeededModifyPowerChannelCreateChild => "i_needed_modify_power_channel_create_child",
-            Self::NeededModifyPowerChannelCreatePermanent => "i_needed_modify_power_channel_create_permanent",
-            Self::NeededModifyPowerChannelCreateSemiPermanent => "i_needed_modify_power_channel_create_semi_permanent",
-            Self::NeededModifyPowerChannelCreateTemporary => "i_needed_modify_power_channel_create_temporary",
-            Self::NeededModifyPowerChannelCreateWithTopic => "i_needed_modify_power_channel_create_with_topic",
-            Self::NeededModifyPowerChannelCreateWithDescription => "i_needed_modify_power_channel_create_with_description",
-            Self::NeededModifyPowerChannelCreateWithPassword => "i_needed_modify_power_channel_create_with_password",
-            Self::NeededModifyPowerChannelCreateWithBanner => "i_needed_modify_power_channel_create_with_banner",
-            Self::NeededModifyPowerChannelCreateModifyWithCodecOpusVoice => "i_needed_modify_power_channel_create_modify_with_codec_opusvoice",
-            Self::NeededModifyPowerChannelCreateModifyWithCodecOpusMusic => "i_needed_modify_power_channel_create_modify_with_codec_opusmusic",
-            Self::NeededModifyPowerChannelCreateModifyWithCodecMaxQuality => "i_needed_modify_power_channel_create_modify_with_codec_maxquality",
-            Self::NeededModifyPowerChannelCreateModifyWithCodecLatencyFactorMin => "i_needed_modify_power_channel_create_modify_with_codec_latency_factor_min",
-            Self::NeededModifyPowerChannelCreateWithMaxClients => "i_needed_modify_power_channel_create_with_maxclients",
-            Self::NeededModifyPowerChannelCreateWithMaxFamilyClients => "i_needed_modify_power_channel_create_with_maxfamilyclients",
-            Self::NeededModifyPowerChannelCreateWithSortOrder => "i_needed_modify_power_channel_create_with_sortorder",
-            Self::NeededModifyPowerChannelCreateWithDefault => "i_needed_modify_power_channel_create_with_default",
-            Self::NeededModifyPowerChannelCreateWithNeededTalkPower => "i_needed_modify_power_channel_create_with_needed_talk_power",
-            Self::NeededModifyPowerChannelCreateModifyWithForcePassword => "i_needed_modify_power_channel_create_modify_with_force_password",
-            Self::NeededModifyPowerChannelCreateModifyWithTempDeleteDelay => "i_needed_modify_power_channel_create_modify_with_temp_delete_delay",
-            Self::NeededModifyPowerChannelModifyParent => "i_needed_modify_power_channel_modify_parent",
-            Self::NeededModifyPowerChannelModifyMakeDefault => "i_needed_modify_power_channel_modify_make_default",
-            Self::NeededModifyPowerChannelModifyMakePermanent => "i_needed_modify_power_channel_modify_make_permanent",
-            Self::NeededModifyPowerChannelModifyMakeSemiPermanent => "i_needed_modify_power_channel_modify_make_semi_permanent",
-            Self::NeededModifyPowerChannelModifyMakeTemporary => "i_needed_modify_power_channel_modify_make_temporary",
+            Self::NeededModifyPowerChannelCreateChild => {
+                "i_needed_modify_power_channel_create_child"
+            }
+            Self::NeededModifyPowerChannelCreatePermanent => {
+                "i_needed_modify_power_channel_create_permanent"
+            }
+            Self::NeededModifyPowerChannelCreateSemiPermanent => {
+                "i_needed_modify_power_channel_create_semi_permanent"
+            }
+            Self::NeededModifyPowerChannelCreateTemporary => {
+                "i_needed_modify_power_channel_create_temporary"
+            }
+            Self::NeededModifyPowerChannelCreateWithTopic => {
+                "i_needed_modify_power_channel_create_with_topic"
+            }
+            Self::NeededModifyPowerChannelCreateWithDescription => {
+                "i_needed_modify_power_channel_create_with_description"
+            }
+            Self::NeededModifyPowerChannelCreateWithPassword => {
+                "i_needed_modify_power_channel_create_with_password"
+            }
+            Self::NeededModifyPowerChannelCreateWithBanner => {
+                "i_needed_modify_power_channel_create_with_banner"
+            }
+            Self::NeededModifyPowerChannelCreateModifyWithCodecOpusVoice => {
+                "i_needed_modify_power_channel_create_modify_with_codec_opusvoice"
+            }
+            Self::NeededModifyPowerChannelCreateModifyWithCodecOpusMusic => {
+                "i_needed_modify_power_channel_create_modify_with_codec_opusmusic"
+            }
+            Self::NeededModifyPowerChannelCreateModifyWithCodecMaxQuality => {
+                "i_needed_modify_power_channel_create_modify_with_codec_maxquality"
+            }
+            Self::NeededModifyPowerChannelCreateModifyWithCodecLatencyFactorMin => {
+                "i_needed_modify_power_channel_create_modify_with_codec_latency_factor_min"
+            }
+            Self::NeededModifyPowerChannelCreateWithMaxClients => {
+                "i_needed_modify_power_channel_create_with_maxclients"
+            }
+            Self::NeededModifyPowerChannelCreateWithMaxFamilyClients => {
+                "i_needed_modify_power_channel_create_with_maxfamilyclients"
+            }
+            Self::NeededModifyPowerChannelCreateWithSortOrder => {
+                "i_needed_modify_power_channel_create_with_sortorder"
+            }
+            Self::NeededModifyPowerChannelCreateWithDefault => {
+                "i_needed_modify_power_channel_create_with_default"
+            }
+            Self::NeededModifyPowerChannelCreateWithNeededTalkPower => {
+                "i_needed_modify_power_channel_create_with_needed_talk_power"
+            }
+            Self::NeededModifyPowerChannelCreateModifyWithForcePassword => {
+                "i_needed_modify_power_channel_create_modify_with_force_password"
+            }
+            Self::NeededModifyPowerChannelCreateModifyWithTempDeleteDelay => {
+                "i_needed_modify_power_channel_create_modify_with_temp_delete_delay"
+            }
+            Self::NeededModifyPowerChannelModifyParent => {
+                "i_needed_modify_power_channel_modify_parent"
+            }
+            Self::NeededModifyPowerChannelModifyMakeDefault => {
+                "i_needed_modify_power_channel_modify_make_default"
+            }
+            Self::NeededModifyPowerChannelModifyMakePermanent => {
+                "i_needed_modify_power_channel_modify_make_permanent"
+            }
+            Self::NeededModifyPowerChannelModifyMakeSemiPermanent => {
+                "i_needed_modify_power_channel_modify_make_semi_permanent"
+            }
+            Self::NeededModifyPowerChannelModifyMakeTemporary => {
+                "i_needed_modify_power_channel_modify_make_temporary"
+            }
             Self::NeededModifyPowerChannelModifyName => "i_needed_modify_power_channel_modify_name",
-            Self::NeededModifyPowerChannelModifyTopic => "i_needed_modify_power_channel_modify_topic",
-            Self::NeededModifyPowerChannelModifyDescription => "i_needed_modify_power_channel_modify_description",
-            Self::NeededModifyPowerChannelModifyPassword => "i_needed_modify_power_channel_modify_password",
-            Self::NeededModifyPowerChannelModifyBanner => "i_needed_modify_power_channel_modify_banner",
-            Self::NeededModifyPowerChannelModifyCodec => "i_needed_modify_power_channel_modify_codec",
-            Self::NeededModifyPowerChannelModifyCodecQuality => "i_needed_modify_power_channel_modify_codec_quality",
-            Self::NeededModifyPowerChannelModifyCodecLatencyFactor => "i_needed_modify_power_channel_modify_codec_latency_factor",
-            Self::NeededModifyPowerChannelModifyMaxClients => "i_needed_modify_power_channel_modify_maxclients",
-            Self::NeededModifyPowerChannelModifyMaxFamilyClients => "i_needed_modify_power_channel_modify_maxfamilyclients",
-            Self::NeededModifyPowerChannelModifySortOrder => "i_needed_modify_power_channel_modify_sortorder",
-            Self::NeededModifyPowerChannelModifyNeededTalkPower => "i_needed_modify_power_channel_modify_needed_talk_power",
-            Self::NeededModifyPowerChannelModifyPower => "i_needed_modify_power_channel_modify_power",
-            Self::NeededModifyPowerChannelNeededModifyPower => "i_needed_modify_power_channel_needed_modify_power",
-            Self::NeededModifyPowerChannelModifyMakeCodecEncrypted => "i_needed_modify_power_channel_modify_make_codec_encrypted",
-            Self::NeededModifyPowerChannelModifyTempDeleteDelay => "i_needed_modify_power_channel_modify_temp_delete_delay",
-            Self::NeededModifyPowerChannelModifyFTQuotas => "i_needed_modify_power_channel_modify_ft_quotas",
-            Self::NeededModifyPowerChannelDeletePermanent => "i_needed_modify_power_channel_delete_permanent",
-            Self::NeededModifyPowerChannelDeleteSemiPermanent => "i_needed_modify_power_channel_delete_semi_permanent",
-            Self::NeededModifyPowerChannelDeleteTemporary => "i_needed_modify_power_channel_delete_temporary",
-            Self::NeededModifyPowerChannelDeleteFlagForce => "i_needed_modify_power_channel_delete_flag_force",
-            Self::NeededModifyPowerChannelDeletePower => "i_needed_modify_power_channel_delete_power",
-            Self::NeededModifyPowerChannelNeededDeletePower => "i_needed_modify_power_channel_needed_delete_power",
-            Self::NeededModifyPowerChannelJoinPermanent => "i_needed_modify_power_channel_join_permanent",
-            Self::NeededModifyPowerChannelJoinSemiPermanent => "i_needed_modify_power_channel_join_semi_permanent",
-            Self::NeededModifyPowerChannelJoinTemporary => "i_needed_modify_power_channel_join_temporary",
-            Self::NeededModifyPowerChannelJoinIgnorePassword => "i_needed_modify_power_channel_join_ignore_password",
-            Self::NeededModifyPowerChannelJoinIgnoreMaxClients => "i_needed_modify_power_channel_join_ignore_maxclients",
+            Self::NeededModifyPowerChannelModifyTopic => {
+                "i_needed_modify_power_channel_modify_topic"
+            }
+            Self::NeededModifyPowerChannelModifyDescription => {
+                "i_needed_modify_power_channel_modify_description"
+            }
+            Self::NeededModifyPowerChannelModifyPassword => {
+                "i_needed_modify_power_channel_modify_password"
+            }
+            Self::NeededModifyPowerChannelModifyBanner => {
+                "i_needed_modify_power_channel_modify_banner"
+            }
+            Self::NeededModifyPowerChannelModifyCodec => {
+                "i_needed_modify_power_channel_modify_codec"
+            }
+            Self::NeededModifyPowerChannelModifyCodecQuality => {
+                "i_needed_modify_power_channel_modify_codec_quality"
+            }
+            Self::NeededModifyPowerChannelModifyCodecLatencyFactor => {
+                "i_needed_modify_power_channel_modify_codec_latency_factor"
+            }
+            Self::NeededModifyPowerChannelModifyMaxClients => {
+                "i_needed_modify_power_channel_modify_maxclients"
+            }
+            Self::NeededModifyPowerChannelModifyMaxFamilyClients => {
+                "i_needed_modify_power_channel_modify_maxfamilyclients"
+            }
+            Self::NeededModifyPowerChannelModifySortOrder => {
+                "i_needed_modify_power_channel_modify_sortorder"
+            }
+            Self::NeededModifyPowerChannelModifyNeededTalkPower => {
+                "i_needed_modify_power_channel_modify_needed_talk_power"
+            }
+            Self::NeededModifyPowerChannelModifyPower => {
+                "i_needed_modify_power_channel_modify_power"
+            }
+            Self::NeededModifyPowerChannelNeededModifyPower => {
+                "i_needed_modify_power_channel_needed_modify_power"
+            }
+            Self::NeededModifyPowerChannelModifyMakeCodecEncrypted => {
+                "i_needed_modify_power_channel_modify_make_codec_encrypted"
+            }
+            Self::NeededModifyPowerChannelModifyTempDeleteDelay => {
+                "i_needed_modify_power_channel_modify_temp_delete_delay"
+            }
+            Self::NeededModifyPowerChannelModifyFTQuotas => {
+                "i_needed_modify_power_channel_modify_ft_quotas"
+            }
+            Self::NeededModifyPowerChannelDeletePermanent => {
+                "i_needed_modify_power_channel_delete_permanent"
+            }
+            Self::NeededModifyPowerChannelDeleteSemiPermanent => {
+                "i_needed_modify_power_channel_delete_semi_permanent"
+            }
+            Self::NeededModifyPowerChannelDeleteTemporary => {
+                "i_needed_modify_power_channel_delete_temporary"
+            }
+            Self::NeededModifyPowerChannelDeleteFlagForce => {
+                "i_needed_modify_power_channel_delete_flag_force"
+            }
+            Self::NeededModifyPowerChannelDeletePower => {
+                "i_needed_modify_power_channel_delete_power"
+            }
+            Self::NeededModifyPowerChannelNeededDeletePower => {
+                "i_needed_modify_power_channel_needed_delete_power"
+            }
+            Self::NeededModifyPowerChannelJoinPermanent => {
+                "i_needed_modify_power_channel_join_permanent"
+            }
+            Self::NeededModifyPowerChannelJoinSemiPermanent => {
+                "i_needed_modify_power_channel_join_semi_permanent"
+            }
+            Self::NeededModifyPowerChannelJoinTemporary => {
+                "i_needed_modify_power_channel_join_temporary"
+            }
+            Self::NeededModifyPowerChannelJoinIgnorePassword => {
+                "i_needed_modify_power_channel_join_ignore_password"
+            }
+            Self::NeededModifyPowerChannelJoinIgnoreMaxClients => {
+                "i_needed_modify_power_channel_join_ignore_maxclients"
+            }
             Self::NeededModifyPowerChannelJoinPower => "i_needed_modify_power_channel_join_power",
-            Self::NeededModifyPowerChannelNeededJoinPower => "i_needed_modify_power_channel_needed_join_power",
-            Self::NeededModifyPowerChannelSubscribePower => "i_needed_modify_power_channel_subscribe_power",
-            Self::NeededModifyPowerChannelNeededSubscribePower => "i_needed_modify_power_channel_needed_subscribe_power",
-            Self::NeededModifyPowerChannelDescriptionViewPower => "i_needed_modify_power_channel_description_view_power",
-            Self::NeededModifyPowerChannelNeededDescriptionViewPower => "i_needed_modify_power_channel_needed_description_view_power",
+            Self::NeededModifyPowerChannelNeededJoinPower => {
+                "i_needed_modify_power_channel_needed_join_power"
+            }
+            Self::NeededModifyPowerChannelSubscribePower => {
+                "i_needed_modify_power_channel_subscribe_power"
+            }
+            Self::NeededModifyPowerChannelNeededSubscribePower => {
+                "i_needed_modify_power_channel_needed_subscribe_power"
+            }
+            Self::NeededModifyPowerChannelDescriptionViewPower => {
+                "i_needed_modify_power_channel_description_view_power"
+            }
+            Self::NeededModifyPowerChannelNeededDescriptionViewPower => {
+                "i_needed_modify_power_channel_needed_description_view_power"
+            }
             Self::NeededModifyPowerIconID => "i_needed_modify_power_icon_id",
             Self::NeededModifyPowerMaxIconFileSize => "i_needed_modify_power_max_icon_filesize",
             Self::NeededModifyPowerIconManage => "i_needed_modify_power_icon_manage",
             Self::NeededModifyPowerGroupIsPermanent => "i_needed_modify_power_group_is_permanent",
-            Self::NeededModifyPowerGroupAutoUpdateType => "i_needed_modify_power_group_auto_update_type",
-            Self::NeededModifyPowerGroupAutoUpdateMaxValue => "i_needed_modify_power_group_auto_update_max_value",
+            Self::NeededModifyPowerGroupAutoUpdateType => {
+                "i_needed_modify_power_group_auto_update_type"
+            }
+            Self::NeededModifyPowerGroupAutoUpdateMaxValue => {
+                "i_needed_modify_power_group_auto_update_max_value"
+            }
             Self::NeededModifyPowerGroupSortID => "i_needed_modify_power_group_sort_id",
-            Self::NeededModifyPowerGroupShowNameInTree => "i_needed_modify_power_group_show_name_in_tree",
-            Self::NeededModifyPowerVirtualServerServerGroupList => "i_needed_modify_power_virtualserver_servergroup_list",
-            Self::NeededModifyPowerVirtualServerServerGroupPermissionList => "i_needed_modify_power_virtualserver_servergroup_permission_list",
-            Self::NeededModifyPowerVirtualServerServerGroupClientList => "i_needed_modify_power_virtualserver_servergroup_client_list",
-            Self::NeededModifyPowerVirtualServerChannelGroupList => "i_needed_modify_power_virtualserver_channelgroup_list",
-            Self::NeededModifyPowerVirtualServerChannelGroupPermissionList => "i_needed_modify_power_virtualserver_channelgroup_permission_list",
-            Self::NeededModifyPowerVirtualServerChannelGroupClientList => "i_needed_modify_power_virtualserver_channelgroup_client_list",
-            Self::NeededModifyPowerVirtualServerClientPermissionList => "i_needed_modify_power_virtualserver_client_permission_list",
-            Self::NeededModifyPowerVirtualServerChannelPermissionList => "i_needed_modify_power_virtualserver_channel_permission_list",
-            Self::NeededModifyPowerVirtualServerChannelClientPermissionList => "i_needed_modify_power_virtualserver_channelclient_permission_list",
-            Self::NeededModifyPowerVirtualServerServerGroupCreate => "i_needed_modify_power_virtualserver_servergroup_create",
-            Self::NeededModifyPowerVirtualServerChannelGroupCreate => "i_needed_modify_power_virtualserver_channelgroup_create",
+            Self::NeededModifyPowerGroupShowNameInTree => {
+                "i_needed_modify_power_group_show_name_in_tree"
+            }
+            Self::NeededModifyPowerVirtualServerServerGroupList => {
+                "i_needed_modify_power_virtualserver_servergroup_list"
+            }
+            Self::NeededModifyPowerVirtualServerServerGroupPermissionList => {
+                "i_needed_modify_power_virtualserver_servergroup_permission_list"
+            }
+            Self::NeededModifyPowerVirtualServerServerGroupClientList => {
+                "i_needed_modify_power_virtualserver_servergroup_client_list"
+            }
+            Self::NeededModifyPowerVirtualServerChannelGroupList => {
+                "i_needed_modify_power_virtualserver_channelgroup_list"
+            }
+            Self::NeededModifyPowerVirtualServerChannelGroupPermissionList => {
+                "i_needed_modify_power_virtualserver_channelgroup_permission_list"
+            }
+            Self::NeededModifyPowerVirtualServerChannelGroupClientList => {
+                "i_needed_modify_power_virtualserver_channelgroup_client_list"
+            }
+            Self::NeededModifyPowerVirtualServerClientPermissionList => {
+                "i_needed_modify_power_virtualserver_client_permission_list"
+            }
+            Self::NeededModifyPowerVirtualServerChannelPermissionList => {
+                "i_needed_modify_power_virtualserver_channel_permission_list"
+            }
+            Self::NeededModifyPowerVirtualServerChannelClientPermissionList => {
+                "i_needed_modify_power_virtualserver_channelclient_permission_list"
+            }
+            Self::NeededModifyPowerVirtualServerServerGroupCreate => {
+                "i_needed_modify_power_virtualserver_servergroup_create"
+            }
+            Self::NeededModifyPowerVirtualServerChannelGroupCreate => {
+                "i_needed_modify_power_virtualserver_channelgroup_create"
+            }
             Self::NeededModifyPowerGroupModifyPower => "i_needed_modify_power_group_modify_power",
-            Self::NeededModifyPowerGroupNeededModifyPower => "i_needed_modify_power_group_needed_modify_power",
-            Self::NeededModifyPowerGroupMemberAddPower => "i_needed_modify_power_group_member_add_power",
-            Self::NeededModifyPowerGroupNeededMemberAddPower => "i_needed_modify_power_group_needed_member_add_power",
-            Self::NeededModifyPowerGroupMemberRemovePower => "i_needed_modify_power_group_member_remove_power",
-            Self::NeededModifyPowerGroupNeededMemberRemovePower => "i_needed_modify_power_group_needed_member_remove_power",
-            Self::NeededModifyPowerPermissionModifyPower => "i_needed_modify_power_permission_modify_power",
-            Self::NeededModifyPowerPermissionModifyPowerIgnore => "i_needed_modify_power_permission_modify_power_ignore",
-            Self::NeededModifyPowerVirtualServerServerGroupDelete => "i_needed_modify_power_virtualserver_servergroup_delete",
-            Self::NeededModifyPowerVirtualServerChannelGroupDelete => "i_needed_modify_power_virtualserver_channelgroup_delete",
-            Self::NeededModifyPowerClientPermissionModifyPower => "i_needed_modify_power_client_permission_modify_power",
-            Self::NeededModifyPowerClientNeededPermissionModifyPower => "i_needed_modify_power_client_needed_permission_modify_power",
-            Self::NeededModifyPowerClientMaxClonesUID => "i_needed_modify_power_client_max_clones_uid",
+            Self::NeededModifyPowerGroupNeededModifyPower => {
+                "i_needed_modify_power_group_needed_modify_power"
+            }
+            Self::NeededModifyPowerGroupMemberAddPower => {
+                "i_needed_modify_power_group_member_add_power"
+            }
+            Self::NeededModifyPowerGroupNeededMemberAddPower => {
+                "i_needed_modify_power_group_needed_member_add_power"
+            }
+            Self::NeededModifyPowerGroupMemberRemovePower => {
+                "i_needed_modify_power_group_member_remove_power"
+            }
+            Self::NeededModifyPowerGroupNeededMemberRemovePower => {
+                "i_needed_modify_power_group_needed_member_remove_power"
+            }
+            Self::NeededModifyPowerPermissionModifyPower => {
+                "i_needed_modify_power_permission_modify_power"
+            }
+            Self::NeededModifyPowerPermissionModifyPowerIgnore => {
+                "i_needed_modify_power_permission_modify_power_ignore"
+            }
+            Self::NeededModifyPowerVirtualServerServerGroupDelete => {
+                "i_needed_modify_power_virtualserver_servergroup_delete"
+            }
+            Self::NeededModifyPowerVirtualServerChannelGroupDelete => {
+                "i_needed_modify_power_virtualserver_channelgroup_delete"
+            }
+            Self::NeededModifyPowerClientPermissionModifyPower => {
+                "i_needed_modify_power_client_permission_modify_power"
+            }
+            Self::NeededModifyPowerClientNeededPermissionModifyPower => {
+                "i_needed_modify_power_client_needed_permission_modify_power"
+            }
+            Self::NeededModifyPowerClientMaxClonesUID => {
+                "i_needed_modify_power_client_max_clones_uid"
+            }
             Self::NeededModifyPowerClientMaxIdleTime => "i_needed_modify_power_client_max_idletime",
-            Self::NeededModifyPowerClientMaxAvatarFileSize => "i_needed_modify_power_client_max_avatar_filesize",
-            Self::NeededModifyPowerClientMaxChannelSubscriptions => "i_needed_modify_power_client_max_channel_subscriptions",
-            Self::NeededModifyPowerClientIsPrioritySpeaker => "i_needed_modify_power_client_is_priority_speaker",
-            Self::NeededModifyPowerClientSkipChannelGroupPermissions => "i_needed_modify_power_client_skip_channelgroup_permissions",
-            Self::NeededModifyPowerClientForcePushToTalk => "i_needed_modify_power_client_force_push_to_talk",
+            Self::NeededModifyPowerClientMaxAvatarFileSize => {
+                "i_needed_modify_power_client_max_avatar_filesize"
+            }
+            Self::NeededModifyPowerClientMaxChannelSubscriptions => {
+                "i_needed_modify_power_client_max_channel_subscriptions"
+            }
+            Self::NeededModifyPowerClientIsPrioritySpeaker => {
+                "i_needed_modify_power_client_is_priority_speaker"
+            }
+            Self::NeededModifyPowerClientSkipChannelGroupPermissions => {
+                "i_needed_modify_power_client_skip_channelgroup_permissions"
+            }
+            Self::NeededModifyPowerClientForcePushToTalk => {
+                "i_needed_modify_power_client_force_push_to_talk"
+            }
             Self::NeededModifyPowerClientIgnoreBans => "i_needed_modify_power_client_ignore_bans",
-            Self::NeededModifyPowerClientIgnoreAntiflood => "i_needed_modify_power_client_ignore_antiflood",
-            Self::NeededModifyPowerClientUseReservedSlot => "i_needed_modify_power_client_use_reserved_slot",
-            Self::NeededModifyPowerClientUseChannelCommander => "i_needed_modify_power_client_use_channel_commander",
-            Self::NeededModifyPowerClientRequestTalker => "i_needed_modify_power_client_request_talker",
-            Self::NeededModifyPowerClientAvatarDeleteOther => "i_needed_modify_power_client_avatar_delete_other",
+            Self::NeededModifyPowerClientIgnoreAntiflood => {
+                "i_needed_modify_power_client_ignore_antiflood"
+            }
+            Self::NeededModifyPowerClientUseReservedSlot => {
+                "i_needed_modify_power_client_use_reserved_slot"
+            }
+            Self::NeededModifyPowerClientUseChannelCommander => {
+                "i_needed_modify_power_client_use_channel_commander"
+            }
+            Self::NeededModifyPowerClientRequestTalker => {
+                "i_needed_modify_power_client_request_talker"
+            }
+            Self::NeededModifyPowerClientAvatarDeleteOther => {
+                "i_needed_modify_power_client_avatar_delete_other"
+            }
             Self::NeededModifyPowerClientIsSticky => "i_needed_modify_power_client_is_sticky",
-            Self::NeededModifyPowerClientIgnoreSticky => "i_needed_modify_power_client_ignore_sticky",
+            Self::NeededModifyPowerClientIgnoreSticky => {
+                "i_needed_modify_power_client_ignore_sticky"
+            }
             Self::NeededModifyPowerClientInfoView => "i_needed_modify_power_client_info_view",
-            Self::NeededModifyPowerClientPermissionOverviewView => "i_needed_modify_power_client_permissionoverview_view",
-            Self::NeededModifyPowerClientPermissionOverviewOwn => "i_needed_modify_power_client_permissionoverview_own",
-            Self::NeededModifyPowerClientRemoteAddressView => "i_needed_modify_power_client_remoteaddress_view",
-            Self::NeededModifyPowerClientServerQueryViewPower => "i_needed_modify_power_client_serverquery_view_power",
-            Self::NeededModifyPowerClientNeededServerQueryViewPower => "i_needed_modify_power_client_needed_serverquery_view_power",
-            Self::NeededModifyPowerClientCustomInfoView => "i_needed_modify_power_client_custom_info_view",
-            Self::NeededModifyPowerClientKickFromServerPower => "i_needed_modify_power_client_kick_from_server_power",
-            Self::NeededModifyPowerClientNeededKickFromServerPower => "i_needed_modify_power_client_needed_kick_from_server_power",
-            Self::NeededModifyPowerClientKickFromChannelPower => "i_needed_modify_power_client_kick_from_channel_power",
-            Self::NeededModifyPowerClientNeededKickFromChannelPower => "i_needed_modify_power_client_needed_kick_from_channel_power",
+            Self::NeededModifyPowerClientPermissionOverviewView => {
+                "i_needed_modify_power_client_permissionoverview_view"
+            }
+            Self::NeededModifyPowerClientPermissionOverviewOwn => {
+                "i_needed_modify_power_client_permissionoverview_own"
+            }
+            Self::NeededModifyPowerClientRemoteAddressView => {
+                "i_needed_modify_power_client_remoteaddress_view"
+            }
+            Self::NeededModifyPowerClientServerQueryViewPower => {
+                "i_needed_modify_power_client_serverquery_view_power"
+            }
+            Self::NeededModifyPowerClientNeededServerQueryViewPower => {
+                "i_needed_modify_power_client_needed_serverquery_view_power"
+            }
+            Self::NeededModifyPowerClientCustomInfoView => {
+                "i_needed_modify_power_client_custom_info_view"
+            }
+            Self::NeededModifyPowerClientKickFromServerPower => {
+                "i_needed_modify_power_client_kick_from_server_power"
+            }
+            Self::NeededModifyPowerClientNeededKickFromServerPower => {
+                "i_needed_modify_power_client_needed_kick_from_server_power"
+            }
+            Self::NeededModifyPowerClientKickFromChannelPower => {
+                "i_needed_modify_power_client_kick_from_channel_power"
+            }
+            Self::NeededModifyPowerClientNeededKickFromChannelPower => {
+                "i_needed_modify_power_client_needed_kick_from_channel_power"
+            }
             Self::NeededModifyPowerClientBanPower => "i_needed_modify_power_client_ban_power",
-            Self::NeededModifyPowerClientNeededBanPower => "i_needed_modify_power_client_needed_ban_power",
+            Self::NeededModifyPowerClientNeededBanPower => {
+                "i_needed_modify_power_client_needed_ban_power"
+            }
             Self::NeededModifyPowerClientMovePower => "i_needed_modify_power_client_move_power",
-            Self::NeededModifyPowerClientNeededMovePower => "i_needed_modify_power_client_needed_move_power",
-            Self::NeededModifyPowerClientComplainPower => "i_needed_modify_power_client_complain_power",
-            Self::NeededModifyPowerClientNeededComplainPower => "i_needed_modify_power_client_needed_complain_power",
-            Self::NeededModifyPowerClientComplainList => "i_needed_modify_power_client_complain_list",
-            Self::NeededModifyPowerClientComplainDeleteOwn => "i_needed_modify_power_client_complain_delete_own",
-            Self::NeededModifyPowerClientComplainDelete => "i_needed_modify_power_client_complain_delete",
+            Self::NeededModifyPowerClientNeededMovePower => {
+                "i_needed_modify_power_client_needed_move_power"
+            }
+            Self::NeededModifyPowerClientComplainPower => {
+                "i_needed_modify_power_client_complain_power"
+            }
+            Self::NeededModifyPowerClientNeededComplainPower => {
+                "i_needed_modify_power_client_needed_complain_power"
+            }
+            Self::NeededModifyPowerClientComplainList => {
+                "i_needed_modify_power_client_complain_list"
+            }
+            Self::NeededModifyPowerClientComplainDeleteOwn => {
+                "i_needed_modify_power_client_complain_delete_own"
+            }
+            Self::NeededModifyPowerClientComplainDelete => {
+                "i_needed_modify_power_client_complain_delete"
+            }
             Self::NeededModifyPowerClientBanList => "i_needed_modify_power_client_ban_list",
             Self::NeededModifyPowerClientBanCreate => "i_needed_modify_power_client_ban_create",
-            Self::NeededModifyPowerClientBanDeleteOwn => "i_needed_modify_power_client_ban_delete_own",
+            Self::NeededModifyPowerClientBanDeleteOwn => {
+                "i_needed_modify_power_client_ban_delete_own"
+            }
             Self::NeededModifyPowerClientBanDelete => "i_needed_modify_power_client_ban_delete",
-            Self::NeededModifyPowerClientBanMaxBanTime => "i_needed_modify_power_client_ban_max_bantime",
-            Self::NeededModifyPowerChannelTextMessageDelete => "i_needed_modify_power_channel_textmessage_delete",
-            Self::NeededModifyPowerClientPrivateTextMessagePower => "i_needed_modify_power_client_private_textmessage_power",
-            Self::NeededModifyPowerClientNeededPrivateTextMessagePower => "i_needed_modify_power_client_needed_private_textmessage_power",
-            Self::NeededModifyPowerClientServerTextMessageSend => "i_needed_modify_power_client_server_textmessage_send",
-            Self::NeededModifyPowerClientChannelTextMessageSend => "i_needed_modify_power_client_channel_textmessage_send",
-            Self::NeededModifyPowerClientOfflineTextMessageSend => "i_needed_modify_power_client_offline_textmessage_send",
+            Self::NeededModifyPowerClientBanMaxBanTime => {
+                "i_needed_modify_power_client_ban_max_bantime"
+            }
+            Self::NeededModifyPowerChannelTextMessageDelete => {
+                "i_needed_modify_power_channel_textmessage_delete"
+            }
+            Self::NeededModifyPowerClientPrivateTextMessagePower => {
+                "i_needed_modify_power_client_private_textmessage_power"
+            }
+            Self::NeededModifyPowerClientNeededPrivateTextMessagePower => {
+                "i_needed_modify_power_client_needed_private_textmessage_power"
+            }
+            Self::NeededModifyPowerClientServerTextMessageSend => {
+                "i_needed_modify_power_client_server_textmessage_send"
+            }
+            Self::NeededModifyPowerClientChannelTextMessageSend => {
+                "i_needed_modify_power_client_channel_textmessage_send"
+            }
+            Self::NeededModifyPowerClientOfflineTextMessageSend => {
+                "i_needed_modify_power_client_offline_textmessage_send"
+            }
             Self::NeededModifyPowerClientTalkPower => "i_needed_modify_power_client_talk_power",
-            Self::NeededModifyPowerClientNeededTalkPower => "i_needed_modify_power_client_needed_talk_power",
+            Self::NeededModifyPowerClientNeededTalkPower => {
+                "i_needed_modify_power_client_needed_talk_power"
+            }
             Self::NeededModifyPowerClientPokePower => "i_needed_modify_power_client_poke_power",
-            Self::NeededModifyPowerClientNeededPokePower => "i_needed_modify_power_client_needed_poke_power",
-            Self::NeededModifyPowerClientSetFlagTalker => "i_needed_modify_power_client_set_flag_talker",
-            Self::NeededModifyPowerClientWhisperPower => "i_needed_modify_power_client_whisper_power",
-            Self::NeededModifyPowerClientNeededWhisperPower => "i_needed_modify_power_client_needed_whisper_power",
-            Self::NeededModifyPowerClientModifyDescription => "i_needed_modify_power_client_modify_description",
-            Self::NeededModifyPowerClientModifyOwnDescription => "i_needed_modify_power_client_modify_own_description",
-            Self::NeededModifyPowerClientModifyDBProperties => "i_needed_modify_power_client_modify_dbproperties",
-            Self::NeededModifyPowerClientDeleteDBProperties => "i_needed_modify_power_client_delete_dbproperties",
-            Self::NeededModifyPowerClientCreateModifyServerQueryLogin => "i_needed_modify_power_client_create_modify_serverquery_login",
+            Self::NeededModifyPowerClientNeededPokePower => {
+                "i_needed_modify_power_client_needed_poke_power"
+            }
+            Self::NeededModifyPowerClientSetFlagTalker => {
+                "i_needed_modify_power_client_set_flag_talker"
+            }
+            Self::NeededModifyPowerClientWhisperPower => {
+                "i_needed_modify_power_client_whisper_power"
+            }
+            Self::NeededModifyPowerClientNeededWhisperPower => {
+                "i_needed_modify_power_client_needed_whisper_power"
+            }
+            Self::NeededModifyPowerClientModifyDescription => {
+                "i_needed_modify_power_client_modify_description"
+            }
+            Self::NeededModifyPowerClientModifyOwnDescription => {
+                "i_needed_modify_power_client_modify_own_description"
+            }
+            Self::NeededModifyPowerClientModifyDBProperties => {
+                "i_needed_modify_power_client_modify_dbproperties"
+            }
+            Self::NeededModifyPowerClientDeleteDBProperties => {
+                "i_needed_modify_power_client_delete_dbproperties"
+            }
+            Self::NeededModifyPowerClientCreateModifyServerQueryLogin => {
+                "i_needed_modify_power_client_create_modify_serverquery_login"
+            }
             Self::NeededModifyPowerFTIgnorePassword => "i_needed_modify_power_ft_ignore_password",
             Self::NeededModifyPowerFTTransferList => "i_needed_modify_power_ft_transfer_list",
-            Self::NeededModifyPowerFTFileUploadPower => "i_needed_modify_power_ft_file_upload_power",
-            Self::NeededModifyPowerFTNeededFileUploadPower => "i_needed_modify_power_ft_needed_file_upload_power",
-            Self::NeededModifyPowerFTFileDownloadPower => "i_needed_modify_power_ft_file_download_power",
-            Self::NeededModifyPowerFTNeededFileDownloadPower => "i_needed_modify_power_ft_needed_file_download_power",
-            Self::NeededModifyPowerFTFileDeletePower => "i_needed_modify_power_ft_file_delete_power",
-            Self::NeededModifyPowerFTNeededFileDeletePower => "i_needed_modify_power_ft_needed_file_delete_power",
-            Self::NeededModifyPowerFTFileRenamePower => "i_needed_modify_power_ft_file_rename_power",
-            Self::NeededModifyPowerFTNeededFileRenamePower => "i_needed_modify_power_ft_needed_file_rename_power",
-            Self::NeededModifyPowerFTFileBrowsePower => "i_needed_modify_power_ft_file_browse_power",
-            Self::NeededModifyPowerFTNeededFileBrowsePower => "i_needed_modify_power_ft_needed_file_browse_power",
-            Self::NeededModifyPowerFTDirectoryCreatePower => "i_needed_modify_power_ft_directory_create_power",
-            Self::NeededModifyPowerFTNeededDirectoryCreatePower => "i_needed_modify_power_ft_needed_directory_create_power",
-            Self::NeededModifyPowerFTQuotaMBDownloadPerClient => "i_needed_modify_power_ft_quota_mb_download_per_client",
-            Self::NeededModifyPowerFTQuotaMBUploadPerClient => "i_needed_modify_power_ft_quota_mb_upload_per_client",
-            Self::NeededModifyPowerFTStorageMBPerClient => "i_needed_modify_power_ft_storage_mb_per_client",
+            Self::NeededModifyPowerFTFileUploadPower => {
+                "i_needed_modify_power_ft_file_upload_power"
+            }
+            Self::NeededModifyPowerFTNeededFileUploadPower => {
+                "i_needed_modify_power_ft_needed_file_upload_power"
+            }
+            Self::NeededModifyPowerFTFileDownloadPower => {
+                "i_needed_modify_power_ft_file_download_power"
+            }
+            Self::NeededModifyPowerFTNeededFileDownloadPower => {
+                "i_needed_modify_power_ft_needed_file_download_power"
+            }
+            Self::NeededModifyPowerFTFileDeletePower => {
+                "i_needed_modify_power_ft_file_delete_power"
+            }
+            Self::NeededModifyPowerFTNeededFileDeletePower => {
+                "i_needed_modify_power_ft_needed_file_delete_power"
+            }
+            Self::NeededModifyPowerFTFileRenamePower => {
+                "i_needed_modify_power_ft_file_rename_power"
+            }
+            Self::NeededModifyPowerFTNeededFileRenamePower => {
+                "i_needed_modify_power_ft_needed_file_rename_power"
+            }
+            Self::NeededModifyPowerFTFileBrowsePower => {
+                "i_needed_modify_power_ft_file_browse_power"
+            }
+            Self::NeededModifyPowerFTNeededFileBrowsePower => {
+                "i_needed_modify_power_ft_needed_file_browse_power"
+            }
+            Self::NeededModifyPowerFTDirectoryCreatePower => {
+                "i_needed_modify_power_ft_directory_create_power"
+            }
+            Self::NeededModifyPowerFTNeededDirectoryCreatePower => {
+                "i_needed_modify_power_ft_needed_directory_create_power"
+            }
+            Self::NeededModifyPowerFTQuotaMBDownloadPerClient => {
+                "i_needed_modify_power_ft_quota_mb_download_per_client"
+            }
+            Self::NeededModifyPowerFTQuotaMBUploadPerClient => {
+                "i_needed_modify_power_ft_quota_mb_upload_per_client"
+            }
+            Self::NeededModifyPowerFTStorageMBPerClient => {
+                "i_needed_modify_power_ft_storage_mb_per_client"
+            }
             Self::NeededModifyPowerFTMaxFileSizeMB => "i_needed_modify_power_ft_max_file_size_mb",
         }
     }
@@ -3650,14 +4156,24 @@ impl PermissionName {
             "b_virtualserver_permission_reset" => Some(Self::VirtualServerPermissionReset),
             "b_virtualserver_canonical_name_manage" => Some(Self::VirtualServerCanonicalNameManage),
             "b_virtualserver_modify_name" => Some(Self::VirtualServerModifyName),
-            "b_virtualserver_modify_welcomemessage" => Some(Self::VirtualServerModifyWelcomeMessage),
+            "b_virtualserver_modify_welcomemessage" => {
+                Some(Self::VirtualServerModifyWelcomeMessage)
+            }
             "b_virtualserver_modify_maxclients" => Some(Self::VirtualServerModifyMaxClients),
             "b_virtualserver_modify_reserved_slots" => Some(Self::VirtualServerModifyReservedSlots),
             "b_virtualserver_modify_password" => Some(Self::VirtualServerModifyPassword),
-            "b_virtualserver_modify_default_servergroup" => Some(Self::VirtualServerModifyDefaultServerGroup),
-            "b_virtualserver_modify_default_channelgroup" => Some(Self::VirtualServerModifyDefaultChannelGroup),
-            "b_virtualserver_modify_default_channeladmingroup" => Some(Self::VirtualServerModifyDefaultChannelAdminGroup),
-            "b_virtualserver_modify_channel_forced_silence" => Some(Self::VirtualServerModifyChannelForcedSilence),
+            "b_virtualserver_modify_default_servergroup" => {
+                Some(Self::VirtualServerModifyDefaultServerGroup)
+            }
+            "b_virtualserver_modify_default_channelgroup" => {
+                Some(Self::VirtualServerModifyDefaultChannelGroup)
+            }
+            "b_virtualserver_modify_default_channeladmingroup" => {
+                Some(Self::VirtualServerModifyDefaultChannelAdminGroup)
+            }
+            "b_virtualserver_modify_channel_forced_silence" => {
+                Some(Self::VirtualServerModifyChannelForcedSilence)
+            }
             "b_virtualserver_modify_complain" => Some(Self::VirtualServerModifyComplain),
             "b_virtualserver_modify_antiflood" => Some(Self::VirtualServerModifyAntiflood),
             "b_virtualserver_modify_ft_settings" => Some(Self::VirtualServerModifyFTSettings),
@@ -3667,16 +4183,30 @@ impl PermissionName {
             "b_virtualserver_modify_hostbutton" => Some(Self::VirtualServerModifyHostButton),
             "b_virtualserver_modify_port" => Some(Self::VirtualServerModifyPort),
             "b_virtualserver_modify_autostart" => Some(Self::VirtualServerModifyAutoStart),
-            "b_virtualserver_modify_needed_identity_security_level" => Some(Self::VirtualServerModifyNeededIdentitySecurityLevel),
-            "b_virtualserver_modify_priority_speaker_dimm_modificator" => Some(Self::VirtualServerModifyPrioritySpeakerDimmModificator),
+            "b_virtualserver_modify_needed_identity_security_level" => {
+                Some(Self::VirtualServerModifyNeededIdentitySecurityLevel)
+            }
+            "b_virtualserver_modify_priority_speaker_dimm_modificator" => {
+                Some(Self::VirtualServerModifyPrioritySpeakerDimmModificator)
+            }
             "b_virtualserver_modify_log_settings" => Some(Self::VirtualServerModifyLogSettings),
-            "b_virtualserver_modify_min_client_version" => Some(Self::VirtualServerModifyMinClientVersion),
+            "b_virtualserver_modify_min_client_version" => {
+                Some(Self::VirtualServerModifyMinClientVersion)
+            }
             "b_virtualserver_modify_icon_id" => Some(Self::VirtualServerModifyIconID),
             "b_virtualserver_modify_weblist" => Some(Self::VirtualServerModifyWebList),
-            "b_virtualserver_modify_codec_encryption_mode" => Some(Self::VirtualServerModifyCodecEncryptionMode),
-            "b_virtualserver_modify_temporary_passwords" => Some(Self::VirtualServerModifyTemporaryPasswords),
-            "b_virtualserver_modify_temporary_passwords_own" => Some(Self::VirtualServerModifyTemporaryPasswordsOwn),
-            "b_virtualserver_modify_channel_temp_delete_delay_default" => Some(Self::VirtualServerModifyChannelTempDeleteDelayDefault),
+            "b_virtualserver_modify_codec_encryption_mode" => {
+                Some(Self::VirtualServerModifyCodecEncryptionMode)
+            }
+            "b_virtualserver_modify_temporary_passwords" => {
+                Some(Self::VirtualServerModifyTemporaryPasswords)
+            }
+            "b_virtualserver_modify_temporary_passwords_own" => {
+                Some(Self::VirtualServerModifyTemporaryPasswordsOwn)
+            }
+            "b_virtualserver_modify_channel_temp_delete_delay_default" => {
+                Some(Self::VirtualServerModifyChannelTempDeleteDelayDefault)
+            }
             "b_virtualserver_modify_nickname" => Some(Self::VirtualServerModifyNickname),
             "b_virtualserver_modify_integrations" => Some(Self::VirtualServerModifyIntegrations),
             "b_virtualserver_modify_mytsid_connect" => Some(Self::VirtualServerModifyMyTSIDConnect),
@@ -3684,7 +4214,9 @@ impl PermissionName {
             "i_channel_max_depth" => Some(Self::ChannelMaxDepth),
             "b_channel_group_inheritance_end" => Some(Self::ChannelGroupInheritanceEnd),
             "i_channel_permission_modify_power" => Some(Self::ChannelPermissionModifyPower),
-            "i_channel_needed_permission_modify_power" => Some(Self::ChannelNeededPermissionModifyPower),
+            "i_channel_needed_permission_modify_power" => {
+                Some(Self::ChannelNeededPermissionModifyPower)
+            }
             "b_channel_info_view" => Some(Self::ChannelInfoView),
             "b_channel_create_child" => Some(Self::ChannelCreateChild),
             "b_channel_create_permanent" => Some(Self::ChannelCreatePermanent),
@@ -3694,17 +4226,33 @@ impl PermissionName {
             "b_channel_create_with_description" => Some(Self::ChannelCreateWithDescription),
             "b_channel_create_with_password" => Some(Self::ChannelCreateWithPassword),
             "b_channel_create_with_banner" => Some(Self::ChannelCreateWithBanner),
-            "b_channel_create_modify_with_codec_opusvoice" => Some(Self::ChannelCreateModifyWithCodecOpusVoice),
-            "b_channel_create_modify_with_codec_opusmusic" => Some(Self::ChannelCreateModifyWithCodecOpusMusic),
-            "i_channel_create_modify_with_codec_maxquality" => Some(Self::ChannelCreateModifyWithCodecMaxQuality),
-            "i_channel_create_modify_with_codec_latency_factor_min" => Some(Self::ChannelCreateModifyWithCodecLatencyFactorMin),
+            "b_channel_create_modify_with_codec_opusvoice" => {
+                Some(Self::ChannelCreateModifyWithCodecOpusVoice)
+            }
+            "b_channel_create_modify_with_codec_opusmusic" => {
+                Some(Self::ChannelCreateModifyWithCodecOpusMusic)
+            }
+            "i_channel_create_modify_with_codec_maxquality" => {
+                Some(Self::ChannelCreateModifyWithCodecMaxQuality)
+            }
+            "i_channel_create_modify_with_codec_latency_factor_min" => {
+                Some(Self::ChannelCreateModifyWithCodecLatencyFactorMin)
+            }
             "b_channel_create_with_maxclients" => Some(Self::ChannelCreateWithMaxClients),
-            "b_channel_create_with_maxfamilyclients" => Some(Self::ChannelCreateWithMaxFamilyClients),
+            "b_channel_create_with_maxfamilyclients" => {
+                Some(Self::ChannelCreateWithMaxFamilyClients)
+            }
             "b_channel_create_with_sortorder" => Some(Self::ChannelCreateWithSortOrder),
             "b_channel_create_with_default" => Some(Self::ChannelCreateWithDefault),
-            "b_channel_create_with_needed_talk_power" => Some(Self::ChannelCreateWithNeededTalkPower),
-            "b_channel_create_modify_with_force_password" => Some(Self::ChannelCreateModifyWithForcePassword),
-            "i_channel_create_modify_with_temp_delete_delay" => Some(Self::ChannelCreateModifyWithTempDeleteDelay),
+            "b_channel_create_with_needed_talk_power" => {
+                Some(Self::ChannelCreateWithNeededTalkPower)
+            }
+            "b_channel_create_modify_with_force_password" => {
+                Some(Self::ChannelCreateModifyWithForcePassword)
+            }
+            "i_channel_create_modify_with_temp_delete_delay" => {
+                Some(Self::ChannelCreateModifyWithTempDeleteDelay)
+            }
             "b_channel_modify_parent" => Some(Self::ChannelModifyParent),
             "b_channel_modify_make_default" => Some(Self::ChannelModifyMakeDefault),
             "b_channel_modify_make_permanent" => Some(Self::ChannelModifyMakePermanent),
@@ -3743,7 +4291,9 @@ impl PermissionName {
             "i_channel_subscribe_power" => Some(Self::ChannelSubscribePower),
             "i_channel_needed_subscribe_power" => Some(Self::ChannelNeededSubscribePower),
             "i_channel_description_view_power" => Some(Self::ChannelDescriptionViewPower),
-            "i_channel_needed_description_view_power" => Some(Self::ChannelNeededDescriptionViewPower),
+            "i_channel_needed_description_view_power" => {
+                Some(Self::ChannelNeededDescriptionViewPower)
+            }
             "i_icon_id" => Some(Self::IconID),
             "i_max_icon_filesize" => Some(Self::MaxIconFileSize),
             "b_icon_manage" => Some(Self::IconManage),
@@ -3753,14 +4303,28 @@ impl PermissionName {
             "i_group_sort_id" => Some(Self::GroupSortID),
             "i_group_show_name_in_tree" => Some(Self::GroupShowNameInTree),
             "b_virtualserver_servergroup_list" => Some(Self::VirtualServerServerGroupList),
-            "b_virtualserver_servergroup_permission_list" => Some(Self::VirtualServerServerGroupPermissionList),
-            "b_virtualserver_servergroup_client_list" => Some(Self::VirtualServerServerGroupClientList),
+            "b_virtualserver_servergroup_permission_list" => {
+                Some(Self::VirtualServerServerGroupPermissionList)
+            }
+            "b_virtualserver_servergroup_client_list" => {
+                Some(Self::VirtualServerServerGroupClientList)
+            }
             "b_virtualserver_channelgroup_list" => Some(Self::VirtualServerChannelGroupList),
-            "b_virtualserver_channelgroup_permission_list" => Some(Self::VirtualServerChannelGroupPermissionList),
-            "b_virtualserver_channelgroup_client_list" => Some(Self::VirtualServerChannelGroupClientList),
-            "b_virtualserver_client_permission_list" => Some(Self::VirtualServerClientPermissionList),
-            "b_virtualserver_channel_permission_list" => Some(Self::VirtualServerChannelPermissionList),
-            "b_virtualserver_channelclient_permission_list" => Some(Self::VirtualServerChannelClientPermissionList),
+            "b_virtualserver_channelgroup_permission_list" => {
+                Some(Self::VirtualServerChannelGroupPermissionList)
+            }
+            "b_virtualserver_channelgroup_client_list" => {
+                Some(Self::VirtualServerChannelGroupClientList)
+            }
+            "b_virtualserver_client_permission_list" => {
+                Some(Self::VirtualServerClientPermissionList)
+            }
+            "b_virtualserver_channel_permission_list" => {
+                Some(Self::VirtualServerChannelPermissionList)
+            }
+            "b_virtualserver_channelclient_permission_list" => {
+                Some(Self::VirtualServerChannelClientPermissionList)
+            }
             "b_virtualserver_servergroup_create" => Some(Self::VirtualServerServerGroupCreate),
             "b_virtualserver_channelgroup_create" => Some(Self::VirtualServerChannelGroupCreate),
             "i_group_modify_power" => Some(Self::GroupModifyPower),
@@ -3774,13 +4338,17 @@ impl PermissionName {
             "b_virtualserver_servergroup_delete" => Some(Self::VirtualServerServerGroupDelete),
             "b_virtualserver_channelgroup_delete" => Some(Self::VirtualServerChannelGroupDelete),
             "i_client_permission_modify_power" => Some(Self::ClientPermissionModifyPower),
-            "i_client_needed_permission_modify_power" => Some(Self::ClientNeededPermissionModifyPower),
+            "i_client_needed_permission_modify_power" => {
+                Some(Self::ClientNeededPermissionModifyPower)
+            }
             "i_client_max_clones_uid" => Some(Self::ClientMaxClonesUID),
             "i_client_max_idletime" => Some(Self::ClientMaxIdleTime),
             "i_client_max_avatar_filesize" => Some(Self::ClientMaxAvatarFileSize),
             "i_client_max_channel_subscriptions" => Some(Self::ClientMaxChannelSubscriptions),
             "b_client_is_priority_speaker" => Some(Self::ClientIsPrioritySpeaker),
-            "b_client_skip_channelgroup_permissions" => Some(Self::ClientSkipChannelGroupPermissions),
+            "b_client_skip_channelgroup_permissions" => {
+                Some(Self::ClientSkipChannelGroupPermissions)
+            }
             "b_client_force_push_to_talk" => Some(Self::ClientForcePushToTalk),
             "b_client_ignore_bans" => Some(Self::ClientIgnoreBans),
             "b_client_ignore_antiflood" => Some(Self::ClientIgnoreAntiflood),
@@ -3795,12 +4363,16 @@ impl PermissionName {
             "b_client_permissionoverview_own" => Some(Self::ClientPermissionOverviewOwn),
             "b_client_remoteaddress_view" => Some(Self::ClientRemoteAddressView),
             "i_client_serverquery_view_power" => Some(Self::ClientServerQueryViewPower),
-            "i_client_needed_serverquery_view_power" => Some(Self::ClientNeededServerQueryViewPower),
+            "i_client_needed_serverquery_view_power" => {
+                Some(Self::ClientNeededServerQueryViewPower)
+            }
             "b_client_custom_info_view" => Some(Self::ClientCustomInfoView),
             "i_client_kick_from_server_power" => Some(Self::ClientKickFromServerPower),
             "i_client_needed_kick_from_server_power" => Some(Self::ClientNeededKickFromServerPower),
             "i_client_kick_from_channel_power" => Some(Self::ClientKickFromChannelPower),
-            "i_client_needed_kick_from_channel_power" => Some(Self::ClientNeededKickFromChannelPower),
+            "i_client_needed_kick_from_channel_power" => {
+                Some(Self::ClientNeededKickFromChannelPower)
+            }
             "i_client_ban_power" => Some(Self::ClientBanPower),
             "i_client_needed_ban_power" => Some(Self::ClientNeededBanPower),
             "i_client_move_power" => Some(Self::ClientMovePower),
@@ -3817,7 +4389,9 @@ impl PermissionName {
             "i_client_ban_max_bantime" => Some(Self::ClientBanMaxBanTime),
             "b_channel_textmessage_delete" => Some(Self::ChannelTextMessageDelete),
             "i_client_private_textmessage_power" => Some(Self::ClientPrivateTextMessagePower),
-            "i_client_needed_private_textmessage_power" => Some(Self::ClientNeededPrivateTextMessagePower),
+            "i_client_needed_private_textmessage_power" => {
+                Some(Self::ClientNeededPrivateTextMessagePower)
+            }
             "b_client_server_textmessage_send" => Some(Self::ClientServerTextMessageSend),
             "b_client_channel_textmessage_send" => Some(Self::ClientChannelTextMessageSend),
             "b_client_offline_textmessage_send" => Some(Self::ClientOfflineTextMessageSend),
@@ -3832,7 +4406,9 @@ impl PermissionName {
             "b_client_modify_own_description" => Some(Self::ClientModifyOwnDescription),
             "b_client_modify_dbproperties" => Some(Self::ClientModifyDBProperties),
             "b_client_delete_dbproperties" => Some(Self::ClientDeleteDBProperties),
-            "b_client_create_modify_serverquery_login" => Some(Self::ClientCreateModifyServerQueryLogin),
+            "b_client_create_modify_serverquery_login" => {
+                Some(Self::ClientCreateModifyServerQueryLogin)
+            }
             "b_ft_ignore_password" => Some(Self::FTIgnorePassword),
             "b_ft_transfer_list" => Some(Self::FTTransferList),
             "i_ft_file_upload_power" => Some(Self::FTFileUploadPower),
@@ -3851,261 +4427,755 @@ impl PermissionName {
             "i_ft_quota_mb_upload_per_client" => Some(Self::FTQuotaMBUploadPerClient),
             "i_ft_storage_mb_per_client" => Some(Self::FTStorageMBPerClient),
             "i_ft_max_file_size_mb" => Some(Self::FTMaxFileSizeMB),
-            "i_needed_modify_power_serverinstance_help_view" => Some(Self::NeededModifyPowerServerInstanceHelpView),
-            "i_needed_modify_power_serverinstance_info_view" => Some(Self::NeededModifyPowerServerInstanceInfoView),
-            "i_needed_modify_power_serverinstance_virtualserver_list" => Some(Self::NeededModifyPowerServerInstanceVirtualServerList),
-            "i_needed_modify_power_serverinstance_binding_list" => Some(Self::NeededModifyPowerServerInstanceBindingList),
-            "i_needed_modify_power_serverinstance_permission_list" => Some(Self::NeededModifyPowerServerInstancePermissionList),
-            "i_needed_modify_power_serverinstance_permission_find" => Some(Self::NeededModifyPowerServerInstancePermissionFind),
-            "i_needed_modify_power_virtualserver_create" => Some(Self::NeededModifyPowerVirtualServerCreate),
-            "i_needed_modify_power_virtualserver_delete" => Some(Self::NeededModifyPowerVirtualServerDelete),
-            "i_needed_modify_power_virtualserver_start_any" => Some(Self::NeededModifyPowerVirtualServerStartAny),
-            "i_needed_modify_power_virtualserver_stop_any" => Some(Self::NeededModifyPowerVirtualServerStopAny),
-            "i_needed_modify_power_virtualserver_change_machine_id" => Some(Self::NeededModifyPowerVirtualServerChangeMachineID),
-            "i_needed_modify_power_virtualserver_change_template" => Some(Self::NeededModifyPowerVirtualServerChangeTemplate),
-            "i_needed_modify_power_serverquery_login" => Some(Self::NeededModifyPowerServerQueryLogin),
-            "i_needed_modify_power_serverquery_login_create" => Some(Self::NeededModifyPowerServerQueryLoginCreate),
-            "i_needed_modify_power_serverquery_login_delete" => Some(Self::NeededModifyPowerServerQueryLoginDelete),
-            "i_needed_modify_power_serverquery_login_list" => Some(Self::NeededModifyPowerServerQueryLoginList),
-            "i_needed_modify_power_serverinstance_textmessage_send" => Some(Self::NeededModifyPowerServerInstanceTextMessageSend),
-            "i_needed_modify_power_serverinstance_log_view" => Some(Self::NeededModifyPowerServerInstanceLogView),
-            "i_needed_modify_power_serverinstance_log_add" => Some(Self::NeededModifyPowerServerInstanceLogAdd),
-            "i_needed_modify_power_serverinstance_stop" => Some(Self::NeededModifyPowerServerInstanceStop),
-            "i_needed_modify_power_serverinstance_licensesign_message" => Some(Self::NeededModifyPowerServerInstanceLicenseSignMessage),
-            "i_needed_modify_power_serverinstance_modify_settings" => Some(Self::NeededModifyPowerServerInstanceModifySettings),
-            "i_needed_modify_power_serverinstance_modify_querygroup" => Some(Self::NeededModifyPowerServerInstanceModifyQueryGroup),
-            "i_needed_modify_power_serverinstance_modify_templates" => Some(Self::NeededModifyPowerServerInstanceModifyTemplates),
-            "i_needed_modify_power_virtualserver_select" => Some(Self::NeededModifyPowerVirtualServerSelect),
-            "i_needed_modify_power_virtualserver_info_view" => Some(Self::NeededModifyPowerVirtualServerInfoView),
-            "i_needed_modify_power_virtualserver_connectioninfo_view" => Some(Self::NeededModifyPowerVirtualServerConnectionInfoView),
-            "i_needed_modify_power_virtualserver_channel_list" => Some(Self::NeededModifyPowerVirtualServerChannelList),
-            "i_needed_modify_power_virtualserver_channel_search" => Some(Self::NeededModifyPowerVirtualServerChannelSearch),
-            "i_needed_modify_power_virtualserver_client_list" => Some(Self::NeededModifyPowerVirtualServerClientList),
-            "i_needed_modify_power_virtualserver_client_search" => Some(Self::NeededModifyPowerVirtualServerClientSearch),
-            "i_needed_modify_power_virtualserver_client_dblist" => Some(Self::NeededModifyPowerVirtualServerClientDBList),
-            "i_needed_modify_power_virtualserver_client_dbsearch" => Some(Self::NeededModifyPowerVirtualServerClientDBSearch),
-            "i_needed_modify_power_virtualserver_client_dbinfo" => Some(Self::NeededModifyPowerVirtualServerClientDBInfo),
-            "i_needed_modify_power_virtualserver_permission_find" => Some(Self::NeededModifyPowerVirtualServerPermissionFind),
-            "i_needed_modify_power_virtualserver_custom_search" => Some(Self::NeededModifyPowerVirtualServerCustomSearch),
-            "i_needed_modify_power_virtualserver_start" => Some(Self::NeededModifyPowerVirtualServerStart),
-            "i_needed_modify_power_virtualserver_stop" => Some(Self::NeededModifyPowerVirtualServerStop),
-            "i_needed_modify_power_virtualserver_token_list" => Some(Self::NeededModifyPowerVirtualServerTokenList),
-            "i_needed_modify_power_virtualserver_token_add" => Some(Self::NeededModifyPowerVirtualServerTokenAdd),
-            "i_needed_modify_power_virtualserver_token_use" => Some(Self::NeededModifyPowerVirtualServerTokenUse),
-            "i_needed_modify_power_virtualserver_token_delete" => Some(Self::NeededModifyPowerVirtualServerTokenDelete),
-            "i_needed_modify_power_virtualserver_apikey_add" => Some(Self::NeededModifyPowerVirtualServerAPIKeyAdd),
-            "i_needed_modify_power_virtualserver_apikey_manage" => Some(Self::NeededModifyPowerVirtualServerAPIKeyManage),
-            "i_needed_modify_power_virtualserver_log_view" => Some(Self::NeededModifyPowerVirtualServerLogView),
-            "i_needed_modify_power_virtualserver_log_add" => Some(Self::NeededModifyPowerVirtualServerLogAdd),
-            "i_needed_modify_power_virtualserver_join_ignore_password" => Some(Self::NeededModifyPowerVirtualServerJoinIgnorePassword),
-            "i_needed_modify_power_virtualserver_notify_register" => Some(Self::NeededModifyPowerVirtualServerNotifyRegister),
-            "i_needed_modify_power_virtualserver_notify_unregister" => Some(Self::NeededModifyPowerVirtualServerNotifyUnregister),
-            "i_needed_modify_power_virtualserver_snapshot_create" => Some(Self::NeededModifyPowerVirtualServerSnapshotCreate),
-            "i_needed_modify_power_virtualserver_snapshot_deploy" => Some(Self::NeededModifyPowerVirtualServerSnapshotDeploy),
-            "i_needed_modify_power_virtualserver_permission_reset" => Some(Self::NeededModifyPowerVirtualServerPermissionReset),
-            "i_needed_modify_power_virtualserver_canonical_name_manage" => Some(Self::NeededModifyPowerVirtualServerCanonicalNameManage),
-            "i_needed_modify_power_virtualserver_modify_name" => Some(Self::NeededModifyPowerVirtualServerModifyName),
-            "i_needed_modify_power_virtualserver_modify_welcomemessage" => Some(Self::NeededModifyPowerVirtualServerModifyWelcomeMessage),
-            "i_needed_modify_power_virtualserver_modify_maxclients" => Some(Self::NeededModifyPowerVirtualServerModifyMaxClients),
-            "i_needed_modify_power_virtualserver_modify_reserved_slots" => Some(Self::NeededModifyPowerVirtualServerModifyReservedSlots),
-            "i_needed_modify_power_virtualserver_modify_password" => Some(Self::NeededModifyPowerVirtualServerModifyPassword),
-            "i_needed_modify_power_virtualserver_modify_default_servergroup" => Some(Self::NeededModifyPowerVirtualServerModifyDefaultServerGroup),
-            "i_needed_modify_power_virtualserver_modify_default_channelgroup" => Some(Self::NeededModifyPowerVirtualServerModifyDefaultChannelGroup),
-            "i_needed_modify_power_virtualserver_modify_default_channeladmingroup" => Some(Self::NeededModifyPowerVirtualServerModifyDefaultChannelAdminGroup),
-            "i_needed_modify_power_virtualserver_modify_channel_forced_silence" => Some(Self::NeededModifyPowerVirtualServerModifyChannelForcedSilence),
-            "i_needed_modify_power_virtualserver_modify_complain" => Some(Self::NeededModifyPowerVirtualServerModifyComplain),
-            "i_needed_modify_power_virtualserver_modify_antiflood" => Some(Self::NeededModifyPowerVirtualServerModifyAntiflood),
-            "i_needed_modify_power_virtualserver_modify_ft_settings" => Some(Self::NeededModifyPowerVirtualServerModifyFTSettings),
-            "i_needed_modify_power_virtualserver_modify_ft_quotas" => Some(Self::NeededModifyPowerVirtualServerModifyFTQuotas),
-            "i_needed_modify_power_virtualserver_modify_hostmessage" => Some(Self::NeededModifyPowerVirtualServerModifyHostMessage),
-            "i_needed_modify_power_virtualserver_modify_hostbanner" => Some(Self::NeededModifyPowerVirtualServerModifyHostBanner),
-            "i_needed_modify_power_virtualserver_modify_hostbutton" => Some(Self::NeededModifyPowerVirtualServerModifyHostButton),
-            "i_needed_modify_power_virtualserver_modify_port" => Some(Self::NeededModifyPowerVirtualServerModifyPort),
-            "i_needed_modify_power_virtualserver_modify_autostart" => Some(Self::NeededModifyPowerVirtualServerModifyAutoStart),
-            "i_needed_modify_power_virtualserver_modify_needed_identity_security_level" => Some(Self::NeededModifyPowerVirtualServerModifyNeededIdentitySecurityLevel),
-            "i_needed_modify_power_virtualserver_modify_priority_speaker_dimm_modificator" => Some(Self::NeededModifyPowerVirtualServerModifyPrioritySpeakerDimmModificator),
-            "i_needed_modify_power_virtualserver_modify_log_settings" => Some(Self::NeededModifyPowerVirtualServerModifyLogSettings),
-            "i_needed_modify_power_virtualserver_modify_min_client_version" => Some(Self::NeededModifyPowerVirtualServerModifyMinClientVersion),
-            "i_needed_modify_power_virtualserver_modify_icon_id" => Some(Self::NeededModifyPowerVirtualServerModifyIconID),
-            "i_needed_modify_power_virtualserver_modify_weblist" => Some(Self::NeededModifyPowerVirtualServerModifyWebList),
-            "i_needed_modify_power_virtualserver_modify_codec_encryption_mode" => Some(Self::NeededModifyPowerVirtualServerModifyCodecEncryptionMode),
-            "i_needed_modify_power_virtualserver_modify_temporary_passwords" => Some(Self::NeededModifyPowerVirtualServerModifyTemporaryPasswords),
-            "i_needed_modify_power_virtualserver_modify_temporary_passwords_own" => Some(Self::NeededModifyPowerVirtualServerModifyTemporaryPasswordsOwn),
-            "i_needed_modify_power_virtualserver_modify_channel_temp_delete_delay_default" => Some(Self::NeededModifyPowerVirtualServerModifyChannelTempDeleteDelayDefault),
-            "i_needed_modify_power_virtualserver_modify_nickname" => Some(Self::NeededModifyPowerVirtualServerModifyNickname),
-            "i_needed_modify_power_virtualserver_modify_integrations" => Some(Self::NeededModifyPowerVirtualServerModifyIntegrations),
-            "i_needed_modify_power_virtualserver_modify_mytsid_connect" => Some(Self::NeededModifyPowerVirtualServerModifyMyTSIDConnect),
-            "i_needed_modify_power_channel_min_depth" => Some(Self::NeededModifyPowerChannelMinDepth),
-            "i_needed_modify_power_channel_max_depth" => Some(Self::NeededModifyPowerChannelMaxDepth),
-            "i_needed_modify_power_channel_group_inheritance_end" => Some(Self::NeededModifyPowerChannelGroupInheritanceEnd),
-            "i_needed_modify_power_channel_permission_modify_power" => Some(Self::NeededModifyPowerChannelPermissionModifyPower),
-            "i_needed_modify_power_channel_needed_permission_modify_power" => Some(Self::NeededModifyPowerChannelNeededPermissionModifyPower),
-            "i_needed_modify_power_channel_info_view" => Some(Self::NeededModifyPowerChannelInfoView),
-            "i_needed_modify_power_channel_create_child" => Some(Self::NeededModifyPowerChannelCreateChild),
-            "i_needed_modify_power_channel_create_permanent" => Some(Self::NeededModifyPowerChannelCreatePermanent),
-            "i_needed_modify_power_channel_create_semi_permanent" => Some(Self::NeededModifyPowerChannelCreateSemiPermanent),
-            "i_needed_modify_power_channel_create_temporary" => Some(Self::NeededModifyPowerChannelCreateTemporary),
-            "i_needed_modify_power_channel_create_with_topic" => Some(Self::NeededModifyPowerChannelCreateWithTopic),
-            "i_needed_modify_power_channel_create_with_description" => Some(Self::NeededModifyPowerChannelCreateWithDescription),
-            "i_needed_modify_power_channel_create_with_password" => Some(Self::NeededModifyPowerChannelCreateWithPassword),
-            "i_needed_modify_power_channel_create_with_banner" => Some(Self::NeededModifyPowerChannelCreateWithBanner),
-            "i_needed_modify_power_channel_create_modify_with_codec_opusvoice" => Some(Self::NeededModifyPowerChannelCreateModifyWithCodecOpusVoice),
-            "i_needed_modify_power_channel_create_modify_with_codec_opusmusic" => Some(Self::NeededModifyPowerChannelCreateModifyWithCodecOpusMusic),
-            "i_needed_modify_power_channel_create_modify_with_codec_maxquality" => Some(Self::NeededModifyPowerChannelCreateModifyWithCodecMaxQuality),
-            "i_needed_modify_power_channel_create_modify_with_codec_latency_factor_min" => Some(Self::NeededModifyPowerChannelCreateModifyWithCodecLatencyFactorMin),
-            "i_needed_modify_power_channel_create_with_maxclients" => Some(Self::NeededModifyPowerChannelCreateWithMaxClients),
-            "i_needed_modify_power_channel_create_with_maxfamilyclients" => Some(Self::NeededModifyPowerChannelCreateWithMaxFamilyClients),
-            "i_needed_modify_power_channel_create_with_sortorder" => Some(Self::NeededModifyPowerChannelCreateWithSortOrder),
-            "i_needed_modify_power_channel_create_with_default" => Some(Self::NeededModifyPowerChannelCreateWithDefault),
-            "i_needed_modify_power_channel_create_with_needed_talk_power" => Some(Self::NeededModifyPowerChannelCreateWithNeededTalkPower),
-            "i_needed_modify_power_channel_create_modify_with_force_password" => Some(Self::NeededModifyPowerChannelCreateModifyWithForcePassword),
-            "i_needed_modify_power_channel_create_modify_with_temp_delete_delay" => Some(Self::NeededModifyPowerChannelCreateModifyWithTempDeleteDelay),
-            "i_needed_modify_power_channel_modify_parent" => Some(Self::NeededModifyPowerChannelModifyParent),
-            "i_needed_modify_power_channel_modify_make_default" => Some(Self::NeededModifyPowerChannelModifyMakeDefault),
-            "i_needed_modify_power_channel_modify_make_permanent" => Some(Self::NeededModifyPowerChannelModifyMakePermanent),
-            "i_needed_modify_power_channel_modify_make_semi_permanent" => Some(Self::NeededModifyPowerChannelModifyMakeSemiPermanent),
-            "i_needed_modify_power_channel_modify_make_temporary" => Some(Self::NeededModifyPowerChannelModifyMakeTemporary),
-            "i_needed_modify_power_channel_modify_name" => Some(Self::NeededModifyPowerChannelModifyName),
-            "i_needed_modify_power_channel_modify_topic" => Some(Self::NeededModifyPowerChannelModifyTopic),
-            "i_needed_modify_power_channel_modify_description" => Some(Self::NeededModifyPowerChannelModifyDescription),
-            "i_needed_modify_power_channel_modify_password" => Some(Self::NeededModifyPowerChannelModifyPassword),
-            "i_needed_modify_power_channel_modify_banner" => Some(Self::NeededModifyPowerChannelModifyBanner),
-            "i_needed_modify_power_channel_modify_codec" => Some(Self::NeededModifyPowerChannelModifyCodec),
-            "i_needed_modify_power_channel_modify_codec_quality" => Some(Self::NeededModifyPowerChannelModifyCodecQuality),
-            "i_needed_modify_power_channel_modify_codec_latency_factor" => Some(Self::NeededModifyPowerChannelModifyCodecLatencyFactor),
-            "i_needed_modify_power_channel_modify_maxclients" => Some(Self::NeededModifyPowerChannelModifyMaxClients),
-            "i_needed_modify_power_channel_modify_maxfamilyclients" => Some(Self::NeededModifyPowerChannelModifyMaxFamilyClients),
-            "i_needed_modify_power_channel_modify_sortorder" => Some(Self::NeededModifyPowerChannelModifySortOrder),
-            "i_needed_modify_power_channel_modify_needed_talk_power" => Some(Self::NeededModifyPowerChannelModifyNeededTalkPower),
-            "i_needed_modify_power_channel_modify_power" => Some(Self::NeededModifyPowerChannelModifyPower),
-            "i_needed_modify_power_channel_needed_modify_power" => Some(Self::NeededModifyPowerChannelNeededModifyPower),
-            "i_needed_modify_power_channel_modify_make_codec_encrypted" => Some(Self::NeededModifyPowerChannelModifyMakeCodecEncrypted),
-            "i_needed_modify_power_channel_modify_temp_delete_delay" => Some(Self::NeededModifyPowerChannelModifyTempDeleteDelay),
-            "i_needed_modify_power_channel_modify_ft_quotas" => Some(Self::NeededModifyPowerChannelModifyFTQuotas),
-            "i_needed_modify_power_channel_delete_permanent" => Some(Self::NeededModifyPowerChannelDeletePermanent),
-            "i_needed_modify_power_channel_delete_semi_permanent" => Some(Self::NeededModifyPowerChannelDeleteSemiPermanent),
-            "i_needed_modify_power_channel_delete_temporary" => Some(Self::NeededModifyPowerChannelDeleteTemporary),
-            "i_needed_modify_power_channel_delete_flag_force" => Some(Self::NeededModifyPowerChannelDeleteFlagForce),
-            "i_needed_modify_power_channel_delete_power" => Some(Self::NeededModifyPowerChannelDeletePower),
-            "i_needed_modify_power_channel_needed_delete_power" => Some(Self::NeededModifyPowerChannelNeededDeletePower),
-            "i_needed_modify_power_channel_join_permanent" => Some(Self::NeededModifyPowerChannelJoinPermanent),
-            "i_needed_modify_power_channel_join_semi_permanent" => Some(Self::NeededModifyPowerChannelJoinSemiPermanent),
-            "i_needed_modify_power_channel_join_temporary" => Some(Self::NeededModifyPowerChannelJoinTemporary),
-            "i_needed_modify_power_channel_join_ignore_password" => Some(Self::NeededModifyPowerChannelJoinIgnorePassword),
-            "i_needed_modify_power_channel_join_ignore_maxclients" => Some(Self::NeededModifyPowerChannelJoinIgnoreMaxClients),
-            "i_needed_modify_power_channel_join_power" => Some(Self::NeededModifyPowerChannelJoinPower),
-            "i_needed_modify_power_channel_needed_join_power" => Some(Self::NeededModifyPowerChannelNeededJoinPower),
-            "i_needed_modify_power_channel_subscribe_power" => Some(Self::NeededModifyPowerChannelSubscribePower),
-            "i_needed_modify_power_channel_needed_subscribe_power" => Some(Self::NeededModifyPowerChannelNeededSubscribePower),
-            "i_needed_modify_power_channel_description_view_power" => Some(Self::NeededModifyPowerChannelDescriptionViewPower),
-            "i_needed_modify_power_channel_needed_description_view_power" => Some(Self::NeededModifyPowerChannelNeededDescriptionViewPower),
+            "i_needed_modify_power_serverinstance_help_view" => {
+                Some(Self::NeededModifyPowerServerInstanceHelpView)
+            }
+            "i_needed_modify_power_serverinstance_info_view" => {
+                Some(Self::NeededModifyPowerServerInstanceInfoView)
+            }
+            "i_needed_modify_power_serverinstance_virtualserver_list" => {
+                Some(Self::NeededModifyPowerServerInstanceVirtualServerList)
+            }
+            "i_needed_modify_power_serverinstance_binding_list" => {
+                Some(Self::NeededModifyPowerServerInstanceBindingList)
+            }
+            "i_needed_modify_power_serverinstance_permission_list" => {
+                Some(Self::NeededModifyPowerServerInstancePermissionList)
+            }
+            "i_needed_modify_power_serverinstance_permission_find" => {
+                Some(Self::NeededModifyPowerServerInstancePermissionFind)
+            }
+            "i_needed_modify_power_virtualserver_create" => {
+                Some(Self::NeededModifyPowerVirtualServerCreate)
+            }
+            "i_needed_modify_power_virtualserver_delete" => {
+                Some(Self::NeededModifyPowerVirtualServerDelete)
+            }
+            "i_needed_modify_power_virtualserver_start_any" => {
+                Some(Self::NeededModifyPowerVirtualServerStartAny)
+            }
+            "i_needed_modify_power_virtualserver_stop_any" => {
+                Some(Self::NeededModifyPowerVirtualServerStopAny)
+            }
+            "i_needed_modify_power_virtualserver_change_machine_id" => {
+                Some(Self::NeededModifyPowerVirtualServerChangeMachineID)
+            }
+            "i_needed_modify_power_virtualserver_change_template" => {
+                Some(Self::NeededModifyPowerVirtualServerChangeTemplate)
+            }
+            "i_needed_modify_power_serverquery_login" => {
+                Some(Self::NeededModifyPowerServerQueryLogin)
+            }
+            "i_needed_modify_power_serverquery_login_create" => {
+                Some(Self::NeededModifyPowerServerQueryLoginCreate)
+            }
+            "i_needed_modify_power_serverquery_login_delete" => {
+                Some(Self::NeededModifyPowerServerQueryLoginDelete)
+            }
+            "i_needed_modify_power_serverquery_login_list" => {
+                Some(Self::NeededModifyPowerServerQueryLoginList)
+            }
+            "i_needed_modify_power_serverinstance_textmessage_send" => {
+                Some(Self::NeededModifyPowerServerInstanceTextMessageSend)
+            }
+            "i_needed_modify_power_serverinstance_log_view" => {
+                Some(Self::NeededModifyPowerServerInstanceLogView)
+            }
+            "i_needed_modify_power_serverinstance_log_add" => {
+                Some(Self::NeededModifyPowerServerInstanceLogAdd)
+            }
+            "i_needed_modify_power_serverinstance_stop" => {
+                Some(Self::NeededModifyPowerServerInstanceStop)
+            }
+            "i_needed_modify_power_serverinstance_licensesign_message" => {
+                Some(Self::NeededModifyPowerServerInstanceLicenseSignMessage)
+            }
+            "i_needed_modify_power_serverinstance_modify_settings" => {
+                Some(Self::NeededModifyPowerServerInstanceModifySettings)
+            }
+            "i_needed_modify_power_serverinstance_modify_querygroup" => {
+                Some(Self::NeededModifyPowerServerInstanceModifyQueryGroup)
+            }
+            "i_needed_modify_power_serverinstance_modify_templates" => {
+                Some(Self::NeededModifyPowerServerInstanceModifyTemplates)
+            }
+            "i_needed_modify_power_virtualserver_select" => {
+                Some(Self::NeededModifyPowerVirtualServerSelect)
+            }
+            "i_needed_modify_power_virtualserver_info_view" => {
+                Some(Self::NeededModifyPowerVirtualServerInfoView)
+            }
+            "i_needed_modify_power_virtualserver_connectioninfo_view" => {
+                Some(Self::NeededModifyPowerVirtualServerConnectionInfoView)
+            }
+            "i_needed_modify_power_virtualserver_channel_list" => {
+                Some(Self::NeededModifyPowerVirtualServerChannelList)
+            }
+            "i_needed_modify_power_virtualserver_channel_search" => {
+                Some(Self::NeededModifyPowerVirtualServerChannelSearch)
+            }
+            "i_needed_modify_power_virtualserver_client_list" => {
+                Some(Self::NeededModifyPowerVirtualServerClientList)
+            }
+            "i_needed_modify_power_virtualserver_client_search" => {
+                Some(Self::NeededModifyPowerVirtualServerClientSearch)
+            }
+            "i_needed_modify_power_virtualserver_client_dblist" => {
+                Some(Self::NeededModifyPowerVirtualServerClientDBList)
+            }
+            "i_needed_modify_power_virtualserver_client_dbsearch" => {
+                Some(Self::NeededModifyPowerVirtualServerClientDBSearch)
+            }
+            "i_needed_modify_power_virtualserver_client_dbinfo" => {
+                Some(Self::NeededModifyPowerVirtualServerClientDBInfo)
+            }
+            "i_needed_modify_power_virtualserver_permission_find" => {
+                Some(Self::NeededModifyPowerVirtualServerPermissionFind)
+            }
+            "i_needed_modify_power_virtualserver_custom_search" => {
+                Some(Self::NeededModifyPowerVirtualServerCustomSearch)
+            }
+            "i_needed_modify_power_virtualserver_start" => {
+                Some(Self::NeededModifyPowerVirtualServerStart)
+            }
+            "i_needed_modify_power_virtualserver_stop" => {
+                Some(Self::NeededModifyPowerVirtualServerStop)
+            }
+            "i_needed_modify_power_virtualserver_token_list" => {
+                Some(Self::NeededModifyPowerVirtualServerTokenList)
+            }
+            "i_needed_modify_power_virtualserver_token_add" => {
+                Some(Self::NeededModifyPowerVirtualServerTokenAdd)
+            }
+            "i_needed_modify_power_virtualserver_token_use" => {
+                Some(Self::NeededModifyPowerVirtualServerTokenUse)
+            }
+            "i_needed_modify_power_virtualserver_token_delete" => {
+                Some(Self::NeededModifyPowerVirtualServerTokenDelete)
+            }
+            "i_needed_modify_power_virtualserver_apikey_add" => {
+                Some(Self::NeededModifyPowerVirtualServerAPIKeyAdd)
+            }
+            "i_needed_modify_power_virtualserver_apikey_manage" => {
+                Some(Self::NeededModifyPowerVirtualServerAPIKeyManage)
+            }
+            "i_needed_modify_power_virtualserver_log_view" => {
+                Some(Self::NeededModifyPowerVirtualServerLogView)
+            }
+            "i_needed_modify_power_virtualserver_log_add" => {
+                Some(Self::NeededModifyPowerVirtualServerLogAdd)
+            }
+            "i_needed_modify_power_virtualserver_join_ignore_password" => {
+                Some(Self::NeededModifyPowerVirtualServerJoinIgnorePassword)
+            }
+            "i_needed_modify_power_virtualserver_notify_register" => {
+                Some(Self::NeededModifyPowerVirtualServerNotifyRegister)
+            }
+            "i_needed_modify_power_virtualserver_notify_unregister" => {
+                Some(Self::NeededModifyPowerVirtualServerNotifyUnregister)
+            }
+            "i_needed_modify_power_virtualserver_snapshot_create" => {
+                Some(Self::NeededModifyPowerVirtualServerSnapshotCreate)
+            }
+            "i_needed_modify_power_virtualserver_snapshot_deploy" => {
+                Some(Self::NeededModifyPowerVirtualServerSnapshotDeploy)
+            }
+            "i_needed_modify_power_virtualserver_permission_reset" => {
+                Some(Self::NeededModifyPowerVirtualServerPermissionReset)
+            }
+            "i_needed_modify_power_virtualserver_canonical_name_manage" => {
+                Some(Self::NeededModifyPowerVirtualServerCanonicalNameManage)
+            }
+            "i_needed_modify_power_virtualserver_modify_name" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyName)
+            }
+            "i_needed_modify_power_virtualserver_modify_welcomemessage" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyWelcomeMessage)
+            }
+            "i_needed_modify_power_virtualserver_modify_maxclients" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyMaxClients)
+            }
+            "i_needed_modify_power_virtualserver_modify_reserved_slots" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyReservedSlots)
+            }
+            "i_needed_modify_power_virtualserver_modify_password" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyPassword)
+            }
+            "i_needed_modify_power_virtualserver_modify_default_servergroup" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyDefaultServerGroup)
+            }
+            "i_needed_modify_power_virtualserver_modify_default_channelgroup" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyDefaultChannelGroup)
+            }
+            "i_needed_modify_power_virtualserver_modify_default_channeladmingroup" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyDefaultChannelAdminGroup)
+            }
+            "i_needed_modify_power_virtualserver_modify_channel_forced_silence" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyChannelForcedSilence)
+            }
+            "i_needed_modify_power_virtualserver_modify_complain" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyComplain)
+            }
+            "i_needed_modify_power_virtualserver_modify_antiflood" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyAntiflood)
+            }
+            "i_needed_modify_power_virtualserver_modify_ft_settings" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyFTSettings)
+            }
+            "i_needed_modify_power_virtualserver_modify_ft_quotas" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyFTQuotas)
+            }
+            "i_needed_modify_power_virtualserver_modify_hostmessage" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyHostMessage)
+            }
+            "i_needed_modify_power_virtualserver_modify_hostbanner" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyHostBanner)
+            }
+            "i_needed_modify_power_virtualserver_modify_hostbutton" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyHostButton)
+            }
+            "i_needed_modify_power_virtualserver_modify_port" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyPort)
+            }
+            "i_needed_modify_power_virtualserver_modify_autostart" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyAutoStart)
+            }
+            "i_needed_modify_power_virtualserver_modify_needed_identity_security_level" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyNeededIdentitySecurityLevel)
+            }
+            "i_needed_modify_power_virtualserver_modify_priority_speaker_dimm_modificator" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyPrioritySpeakerDimmModificator)
+            }
+            "i_needed_modify_power_virtualserver_modify_log_settings" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyLogSettings)
+            }
+            "i_needed_modify_power_virtualserver_modify_min_client_version" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyMinClientVersion)
+            }
+            "i_needed_modify_power_virtualserver_modify_icon_id" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyIconID)
+            }
+            "i_needed_modify_power_virtualserver_modify_weblist" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyWebList)
+            }
+            "i_needed_modify_power_virtualserver_modify_codec_encryption_mode" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyCodecEncryptionMode)
+            }
+            "i_needed_modify_power_virtualserver_modify_temporary_passwords" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyTemporaryPasswords)
+            }
+            "i_needed_modify_power_virtualserver_modify_temporary_passwords_own" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyTemporaryPasswordsOwn)
+            }
+            "i_needed_modify_power_virtualserver_modify_channel_temp_delete_delay_default" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyChannelTempDeleteDelayDefault)
+            }
+            "i_needed_modify_power_virtualserver_modify_nickname" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyNickname)
+            }
+            "i_needed_modify_power_virtualserver_modify_integrations" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyIntegrations)
+            }
+            "i_needed_modify_power_virtualserver_modify_mytsid_connect" => {
+                Some(Self::NeededModifyPowerVirtualServerModifyMyTSIDConnect)
+            }
+            "i_needed_modify_power_channel_min_depth" => {
+                Some(Self::NeededModifyPowerChannelMinDepth)
+            }
+            "i_needed_modify_power_channel_max_depth" => {
+                Some(Self::NeededModifyPowerChannelMaxDepth)
+            }
+            "i_needed_modify_power_channel_group_inheritance_end" => {
+                Some(Self::NeededModifyPowerChannelGroupInheritanceEnd)
+            }
+            "i_needed_modify_power_channel_permission_modify_power" => {
+                Some(Self::NeededModifyPowerChannelPermissionModifyPower)
+            }
+            "i_needed_modify_power_channel_needed_permission_modify_power" => {
+                Some(Self::NeededModifyPowerChannelNeededPermissionModifyPower)
+            }
+            "i_needed_modify_power_channel_info_view" => {
+                Some(Self::NeededModifyPowerChannelInfoView)
+            }
+            "i_needed_modify_power_channel_create_child" => {
+                Some(Self::NeededModifyPowerChannelCreateChild)
+            }
+            "i_needed_modify_power_channel_create_permanent" => {
+                Some(Self::NeededModifyPowerChannelCreatePermanent)
+            }
+            "i_needed_modify_power_channel_create_semi_permanent" => {
+                Some(Self::NeededModifyPowerChannelCreateSemiPermanent)
+            }
+            "i_needed_modify_power_channel_create_temporary" => {
+                Some(Self::NeededModifyPowerChannelCreateTemporary)
+            }
+            "i_needed_modify_power_channel_create_with_topic" => {
+                Some(Self::NeededModifyPowerChannelCreateWithTopic)
+            }
+            "i_needed_modify_power_channel_create_with_description" => {
+                Some(Self::NeededModifyPowerChannelCreateWithDescription)
+            }
+            "i_needed_modify_power_channel_create_with_password" => {
+                Some(Self::NeededModifyPowerChannelCreateWithPassword)
+            }
+            "i_needed_modify_power_channel_create_with_banner" => {
+                Some(Self::NeededModifyPowerChannelCreateWithBanner)
+            }
+            "i_needed_modify_power_channel_create_modify_with_codec_opusvoice" => {
+                Some(Self::NeededModifyPowerChannelCreateModifyWithCodecOpusVoice)
+            }
+            "i_needed_modify_power_channel_create_modify_with_codec_opusmusic" => {
+                Some(Self::NeededModifyPowerChannelCreateModifyWithCodecOpusMusic)
+            }
+            "i_needed_modify_power_channel_create_modify_with_codec_maxquality" => {
+                Some(Self::NeededModifyPowerChannelCreateModifyWithCodecMaxQuality)
+            }
+            "i_needed_modify_power_channel_create_modify_with_codec_latency_factor_min" => {
+                Some(Self::NeededModifyPowerChannelCreateModifyWithCodecLatencyFactorMin)
+            }
+            "i_needed_modify_power_channel_create_with_maxclients" => {
+                Some(Self::NeededModifyPowerChannelCreateWithMaxClients)
+            }
+            "i_needed_modify_power_channel_create_with_maxfamilyclients" => {
+                Some(Self::NeededModifyPowerChannelCreateWithMaxFamilyClients)
+            }
+            "i_needed_modify_power_channel_create_with_sortorder" => {
+                Some(Self::NeededModifyPowerChannelCreateWithSortOrder)
+            }
+            "i_needed_modify_power_channel_create_with_default" => {
+                Some(Self::NeededModifyPowerChannelCreateWithDefault)
+            }
+            "i_needed_modify_power_channel_create_with_needed_talk_power" => {
+                Some(Self::NeededModifyPowerChannelCreateWithNeededTalkPower)
+            }
+            "i_needed_modify_power_channel_create_modify_with_force_password" => {
+                Some(Self::NeededModifyPowerChannelCreateModifyWithForcePassword)
+            }
+            "i_needed_modify_power_channel_create_modify_with_temp_delete_delay" => {
+                Some(Self::NeededModifyPowerChannelCreateModifyWithTempDeleteDelay)
+            }
+            "i_needed_modify_power_channel_modify_parent" => {
+                Some(Self::NeededModifyPowerChannelModifyParent)
+            }
+            "i_needed_modify_power_channel_modify_make_default" => {
+                Some(Self::NeededModifyPowerChannelModifyMakeDefault)
+            }
+            "i_needed_modify_power_channel_modify_make_permanent" => {
+                Some(Self::NeededModifyPowerChannelModifyMakePermanent)
+            }
+            "i_needed_modify_power_channel_modify_make_semi_permanent" => {
+                Some(Self::NeededModifyPowerChannelModifyMakeSemiPermanent)
+            }
+            "i_needed_modify_power_channel_modify_make_temporary" => {
+                Some(Self::NeededModifyPowerChannelModifyMakeTemporary)
+            }
+            "i_needed_modify_power_channel_modify_name" => {
+                Some(Self::NeededModifyPowerChannelModifyName)
+            }
+            "i_needed_modify_power_channel_modify_topic" => {
+                Some(Self::NeededModifyPowerChannelModifyTopic)
+            }
+            "i_needed_modify_power_channel_modify_description" => {
+                Some(Self::NeededModifyPowerChannelModifyDescription)
+            }
+            "i_needed_modify_power_channel_modify_password" => {
+                Some(Self::NeededModifyPowerChannelModifyPassword)
+            }
+            "i_needed_modify_power_channel_modify_banner" => {
+                Some(Self::NeededModifyPowerChannelModifyBanner)
+            }
+            "i_needed_modify_power_channel_modify_codec" => {
+                Some(Self::NeededModifyPowerChannelModifyCodec)
+            }
+            "i_needed_modify_power_channel_modify_codec_quality" => {
+                Some(Self::NeededModifyPowerChannelModifyCodecQuality)
+            }
+            "i_needed_modify_power_channel_modify_codec_latency_factor" => {
+                Some(Self::NeededModifyPowerChannelModifyCodecLatencyFactor)
+            }
+            "i_needed_modify_power_channel_modify_maxclients" => {
+                Some(Self::NeededModifyPowerChannelModifyMaxClients)
+            }
+            "i_needed_modify_power_channel_modify_maxfamilyclients" => {
+                Some(Self::NeededModifyPowerChannelModifyMaxFamilyClients)
+            }
+            "i_needed_modify_power_channel_modify_sortorder" => {
+                Some(Self::NeededModifyPowerChannelModifySortOrder)
+            }
+            "i_needed_modify_power_channel_modify_needed_talk_power" => {
+                Some(Self::NeededModifyPowerChannelModifyNeededTalkPower)
+            }
+            "i_needed_modify_power_channel_modify_power" => {
+                Some(Self::NeededModifyPowerChannelModifyPower)
+            }
+            "i_needed_modify_power_channel_needed_modify_power" => {
+                Some(Self::NeededModifyPowerChannelNeededModifyPower)
+            }
+            "i_needed_modify_power_channel_modify_make_codec_encrypted" => {
+                Some(Self::NeededModifyPowerChannelModifyMakeCodecEncrypted)
+            }
+            "i_needed_modify_power_channel_modify_temp_delete_delay" => {
+                Some(Self::NeededModifyPowerChannelModifyTempDeleteDelay)
+            }
+            "i_needed_modify_power_channel_modify_ft_quotas" => {
+                Some(Self::NeededModifyPowerChannelModifyFTQuotas)
+            }
+            "i_needed_modify_power_channel_delete_permanent" => {
+                Some(Self::NeededModifyPowerChannelDeletePermanent)
+            }
+            "i_needed_modify_power_channel_delete_semi_permanent" => {
+                Some(Self::NeededModifyPowerChannelDeleteSemiPermanent)
+            }
+            "i_needed_modify_power_channel_delete_temporary" => {
+                Some(Self::NeededModifyPowerChannelDeleteTemporary)
+            }
+            "i_needed_modify_power_channel_delete_flag_force" => {
+                Some(Self::NeededModifyPowerChannelDeleteFlagForce)
+            }
+            "i_needed_modify_power_channel_delete_power" => {
+                Some(Self::NeededModifyPowerChannelDeletePower)
+            }
+            "i_needed_modify_power_channel_needed_delete_power" => {
+                Some(Self::NeededModifyPowerChannelNeededDeletePower)
+            }
+            "i_needed_modify_power_channel_join_permanent" => {
+                Some(Self::NeededModifyPowerChannelJoinPermanent)
+            }
+            "i_needed_modify_power_channel_join_semi_permanent" => {
+                Some(Self::NeededModifyPowerChannelJoinSemiPermanent)
+            }
+            "i_needed_modify_power_channel_join_temporary" => {
+                Some(Self::NeededModifyPowerChannelJoinTemporary)
+            }
+            "i_needed_modify_power_channel_join_ignore_password" => {
+                Some(Self::NeededModifyPowerChannelJoinIgnorePassword)
+            }
+            "i_needed_modify_power_channel_join_ignore_maxclients" => {
+                Some(Self::NeededModifyPowerChannelJoinIgnoreMaxClients)
+            }
+            "i_needed_modify_power_channel_join_power" => {
+                Some(Self::NeededModifyPowerChannelJoinPower)
+            }
+            "i_needed_modify_power_channel_needed_join_power" => {
+                Some(Self::NeededModifyPowerChannelNeededJoinPower)
+            }
+            "i_needed_modify_power_channel_subscribe_power" => {
+                Some(Self::NeededModifyPowerChannelSubscribePower)
+            }
+            "i_needed_modify_power_channel_needed_subscribe_power" => {
+                Some(Self::NeededModifyPowerChannelNeededSubscribePower)
+            }
+            "i_needed_modify_power_channel_description_view_power" => {
+                Some(Self::NeededModifyPowerChannelDescriptionViewPower)
+            }
+            "i_needed_modify_power_channel_needed_description_view_power" => {
+                Some(Self::NeededModifyPowerChannelNeededDescriptionViewPower)
+            }
             "i_needed_modify_power_icon_id" => Some(Self::NeededModifyPowerIconID),
-            "i_needed_modify_power_max_icon_filesize" => Some(Self::NeededModifyPowerMaxIconFileSize),
+            "i_needed_modify_power_max_icon_filesize" => {
+                Some(Self::NeededModifyPowerMaxIconFileSize)
+            }
             "i_needed_modify_power_icon_manage" => Some(Self::NeededModifyPowerIconManage),
-            "i_needed_modify_power_group_is_permanent" => Some(Self::NeededModifyPowerGroupIsPermanent),
-            "i_needed_modify_power_group_auto_update_type" => Some(Self::NeededModifyPowerGroupAutoUpdateType),
-            "i_needed_modify_power_group_auto_update_max_value" => Some(Self::NeededModifyPowerGroupAutoUpdateMaxValue),
+            "i_needed_modify_power_group_is_permanent" => {
+                Some(Self::NeededModifyPowerGroupIsPermanent)
+            }
+            "i_needed_modify_power_group_auto_update_type" => {
+                Some(Self::NeededModifyPowerGroupAutoUpdateType)
+            }
+            "i_needed_modify_power_group_auto_update_max_value" => {
+                Some(Self::NeededModifyPowerGroupAutoUpdateMaxValue)
+            }
             "i_needed_modify_power_group_sort_id" => Some(Self::NeededModifyPowerGroupSortID),
-            "i_needed_modify_power_group_show_name_in_tree" => Some(Self::NeededModifyPowerGroupShowNameInTree),
-            "i_needed_modify_power_virtualserver_servergroup_list" => Some(Self::NeededModifyPowerVirtualServerServerGroupList),
-            "i_needed_modify_power_virtualserver_servergroup_permission_list" => Some(Self::NeededModifyPowerVirtualServerServerGroupPermissionList),
-            "i_needed_modify_power_virtualserver_servergroup_client_list" => Some(Self::NeededModifyPowerVirtualServerServerGroupClientList),
-            "i_needed_modify_power_virtualserver_channelgroup_list" => Some(Self::NeededModifyPowerVirtualServerChannelGroupList),
-            "i_needed_modify_power_virtualserver_channelgroup_permission_list" => Some(Self::NeededModifyPowerVirtualServerChannelGroupPermissionList),
-            "i_needed_modify_power_virtualserver_channelgroup_client_list" => Some(Self::NeededModifyPowerVirtualServerChannelGroupClientList),
-            "i_needed_modify_power_virtualserver_client_permission_list" => Some(Self::NeededModifyPowerVirtualServerClientPermissionList),
-            "i_needed_modify_power_virtualserver_channel_permission_list" => Some(Self::NeededModifyPowerVirtualServerChannelPermissionList),
-            "i_needed_modify_power_virtualserver_channelclient_permission_list" => Some(Self::NeededModifyPowerVirtualServerChannelClientPermissionList),
-            "i_needed_modify_power_virtualserver_servergroup_create" => Some(Self::NeededModifyPowerVirtualServerServerGroupCreate),
-            "i_needed_modify_power_virtualserver_channelgroup_create" => Some(Self::NeededModifyPowerVirtualServerChannelGroupCreate),
-            "i_needed_modify_power_group_modify_power" => Some(Self::NeededModifyPowerGroupModifyPower),
-            "i_needed_modify_power_group_needed_modify_power" => Some(Self::NeededModifyPowerGroupNeededModifyPower),
-            "i_needed_modify_power_group_member_add_power" => Some(Self::NeededModifyPowerGroupMemberAddPower),
-            "i_needed_modify_power_group_needed_member_add_power" => Some(Self::NeededModifyPowerGroupNeededMemberAddPower),
-            "i_needed_modify_power_group_member_remove_power" => Some(Self::NeededModifyPowerGroupMemberRemovePower),
-            "i_needed_modify_power_group_needed_member_remove_power" => Some(Self::NeededModifyPowerGroupNeededMemberRemovePower),
-            "i_needed_modify_power_permission_modify_power" => Some(Self::NeededModifyPowerPermissionModifyPower),
-            "i_needed_modify_power_permission_modify_power_ignore" => Some(Self::NeededModifyPowerPermissionModifyPowerIgnore),
-            "i_needed_modify_power_virtualserver_servergroup_delete" => Some(Self::NeededModifyPowerVirtualServerServerGroupDelete),
-            "i_needed_modify_power_virtualserver_channelgroup_delete" => Some(Self::NeededModifyPowerVirtualServerChannelGroupDelete),
-            "i_needed_modify_power_client_permission_modify_power" => Some(Self::NeededModifyPowerClientPermissionModifyPower),
-            "i_needed_modify_power_client_needed_permission_modify_power" => Some(Self::NeededModifyPowerClientNeededPermissionModifyPower),
-            "i_needed_modify_power_client_max_clones_uid" => Some(Self::NeededModifyPowerClientMaxClonesUID),
-            "i_needed_modify_power_client_max_idletime" => Some(Self::NeededModifyPowerClientMaxIdleTime),
-            "i_needed_modify_power_client_max_avatar_filesize" => Some(Self::NeededModifyPowerClientMaxAvatarFileSize),
-            "i_needed_modify_power_client_max_channel_subscriptions" => Some(Self::NeededModifyPowerClientMaxChannelSubscriptions),
-            "i_needed_modify_power_client_is_priority_speaker" => Some(Self::NeededModifyPowerClientIsPrioritySpeaker),
-            "i_needed_modify_power_client_skip_channelgroup_permissions" => Some(Self::NeededModifyPowerClientSkipChannelGroupPermissions),
-            "i_needed_modify_power_client_force_push_to_talk" => Some(Self::NeededModifyPowerClientForcePushToTalk),
-            "i_needed_modify_power_client_ignore_bans" => Some(Self::NeededModifyPowerClientIgnoreBans),
-            "i_needed_modify_power_client_ignore_antiflood" => Some(Self::NeededModifyPowerClientIgnoreAntiflood),
-            "i_needed_modify_power_client_use_reserved_slot" => Some(Self::NeededModifyPowerClientUseReservedSlot),
-            "i_needed_modify_power_client_use_channel_commander" => Some(Self::NeededModifyPowerClientUseChannelCommander),
-            "i_needed_modify_power_client_request_talker" => Some(Self::NeededModifyPowerClientRequestTalker),
-            "i_needed_modify_power_client_avatar_delete_other" => Some(Self::NeededModifyPowerClientAvatarDeleteOther),
+            "i_needed_modify_power_group_show_name_in_tree" => {
+                Some(Self::NeededModifyPowerGroupShowNameInTree)
+            }
+            "i_needed_modify_power_virtualserver_servergroup_list" => {
+                Some(Self::NeededModifyPowerVirtualServerServerGroupList)
+            }
+            "i_needed_modify_power_virtualserver_servergroup_permission_list" => {
+                Some(Self::NeededModifyPowerVirtualServerServerGroupPermissionList)
+            }
+            "i_needed_modify_power_virtualserver_servergroup_client_list" => {
+                Some(Self::NeededModifyPowerVirtualServerServerGroupClientList)
+            }
+            "i_needed_modify_power_virtualserver_channelgroup_list" => {
+                Some(Self::NeededModifyPowerVirtualServerChannelGroupList)
+            }
+            "i_needed_modify_power_virtualserver_channelgroup_permission_list" => {
+                Some(Self::NeededModifyPowerVirtualServerChannelGroupPermissionList)
+            }
+            "i_needed_modify_power_virtualserver_channelgroup_client_list" => {
+                Some(Self::NeededModifyPowerVirtualServerChannelGroupClientList)
+            }
+            "i_needed_modify_power_virtualserver_client_permission_list" => {
+                Some(Self::NeededModifyPowerVirtualServerClientPermissionList)
+            }
+            "i_needed_modify_power_virtualserver_channel_permission_list" => {
+                Some(Self::NeededModifyPowerVirtualServerChannelPermissionList)
+            }
+            "i_needed_modify_power_virtualserver_channelclient_permission_list" => {
+                Some(Self::NeededModifyPowerVirtualServerChannelClientPermissionList)
+            }
+            "i_needed_modify_power_virtualserver_servergroup_create" => {
+                Some(Self::NeededModifyPowerVirtualServerServerGroupCreate)
+            }
+            "i_needed_modify_power_virtualserver_channelgroup_create" => {
+                Some(Self::NeededModifyPowerVirtualServerChannelGroupCreate)
+            }
+            "i_needed_modify_power_group_modify_power" => {
+                Some(Self::NeededModifyPowerGroupModifyPower)
+            }
+            "i_needed_modify_power_group_needed_modify_power" => {
+                Some(Self::NeededModifyPowerGroupNeededModifyPower)
+            }
+            "i_needed_modify_power_group_member_add_power" => {
+                Some(Self::NeededModifyPowerGroupMemberAddPower)
+            }
+            "i_needed_modify_power_group_needed_member_add_power" => {
+                Some(Self::NeededModifyPowerGroupNeededMemberAddPower)
+            }
+            "i_needed_modify_power_group_member_remove_power" => {
+                Some(Self::NeededModifyPowerGroupMemberRemovePower)
+            }
+            "i_needed_modify_power_group_needed_member_remove_power" => {
+                Some(Self::NeededModifyPowerGroupNeededMemberRemovePower)
+            }
+            "i_needed_modify_power_permission_modify_power" => {
+                Some(Self::NeededModifyPowerPermissionModifyPower)
+            }
+            "i_needed_modify_power_permission_modify_power_ignore" => {
+                Some(Self::NeededModifyPowerPermissionModifyPowerIgnore)
+            }
+            "i_needed_modify_power_virtualserver_servergroup_delete" => {
+                Some(Self::NeededModifyPowerVirtualServerServerGroupDelete)
+            }
+            "i_needed_modify_power_virtualserver_channelgroup_delete" => {
+                Some(Self::NeededModifyPowerVirtualServerChannelGroupDelete)
+            }
+            "i_needed_modify_power_client_permission_modify_power" => {
+                Some(Self::NeededModifyPowerClientPermissionModifyPower)
+            }
+            "i_needed_modify_power_client_needed_permission_modify_power" => {
+                Some(Self::NeededModifyPowerClientNeededPermissionModifyPower)
+            }
+            "i_needed_modify_power_client_max_clones_uid" => {
+                Some(Self::NeededModifyPowerClientMaxClonesUID)
+            }
+            "i_needed_modify_power_client_max_idletime" => {
+                Some(Self::NeededModifyPowerClientMaxIdleTime)
+            }
+            "i_needed_modify_power_client_max_avatar_filesize" => {
+                Some(Self::NeededModifyPowerClientMaxAvatarFileSize)
+            }
+            "i_needed_modify_power_client_max_channel_subscriptions" => {
+                Some(Self::NeededModifyPowerClientMaxChannelSubscriptions)
+            }
+            "i_needed_modify_power_client_is_priority_speaker" => {
+                Some(Self::NeededModifyPowerClientIsPrioritySpeaker)
+            }
+            "i_needed_modify_power_client_skip_channelgroup_permissions" => {
+                Some(Self::NeededModifyPowerClientSkipChannelGroupPermissions)
+            }
+            "i_needed_modify_power_client_force_push_to_talk" => {
+                Some(Self::NeededModifyPowerClientForcePushToTalk)
+            }
+            "i_needed_modify_power_client_ignore_bans" => {
+                Some(Self::NeededModifyPowerClientIgnoreBans)
+            }
+            "i_needed_modify_power_client_ignore_antiflood" => {
+                Some(Self::NeededModifyPowerClientIgnoreAntiflood)
+            }
+            "i_needed_modify_power_client_use_reserved_slot" => {
+                Some(Self::NeededModifyPowerClientUseReservedSlot)
+            }
+            "i_needed_modify_power_client_use_channel_commander" => {
+                Some(Self::NeededModifyPowerClientUseChannelCommander)
+            }
+            "i_needed_modify_power_client_request_talker" => {
+                Some(Self::NeededModifyPowerClientRequestTalker)
+            }
+            "i_needed_modify_power_client_avatar_delete_other" => {
+                Some(Self::NeededModifyPowerClientAvatarDeleteOther)
+            }
             "i_needed_modify_power_client_is_sticky" => Some(Self::NeededModifyPowerClientIsSticky),
-            "i_needed_modify_power_client_ignore_sticky" => Some(Self::NeededModifyPowerClientIgnoreSticky),
+            "i_needed_modify_power_client_ignore_sticky" => {
+                Some(Self::NeededModifyPowerClientIgnoreSticky)
+            }
             "i_needed_modify_power_client_info_view" => Some(Self::NeededModifyPowerClientInfoView),
-            "i_needed_modify_power_client_permissionoverview_view" => Some(Self::NeededModifyPowerClientPermissionOverviewView),
-            "i_needed_modify_power_client_permissionoverview_own" => Some(Self::NeededModifyPowerClientPermissionOverviewOwn),
-            "i_needed_modify_power_client_remoteaddress_view" => Some(Self::NeededModifyPowerClientRemoteAddressView),
-            "i_needed_modify_power_client_serverquery_view_power" => Some(Self::NeededModifyPowerClientServerQueryViewPower),
-            "i_needed_modify_power_client_needed_serverquery_view_power" => Some(Self::NeededModifyPowerClientNeededServerQueryViewPower),
-            "i_needed_modify_power_client_custom_info_view" => Some(Self::NeededModifyPowerClientCustomInfoView),
-            "i_needed_modify_power_client_kick_from_server_power" => Some(Self::NeededModifyPowerClientKickFromServerPower),
-            "i_needed_modify_power_client_needed_kick_from_server_power" => Some(Self::NeededModifyPowerClientNeededKickFromServerPower),
-            "i_needed_modify_power_client_kick_from_channel_power" => Some(Self::NeededModifyPowerClientKickFromChannelPower),
-            "i_needed_modify_power_client_needed_kick_from_channel_power" => Some(Self::NeededModifyPowerClientNeededKickFromChannelPower),
+            "i_needed_modify_power_client_permissionoverview_view" => {
+                Some(Self::NeededModifyPowerClientPermissionOverviewView)
+            }
+            "i_needed_modify_power_client_permissionoverview_own" => {
+                Some(Self::NeededModifyPowerClientPermissionOverviewOwn)
+            }
+            "i_needed_modify_power_client_remoteaddress_view" => {
+                Some(Self::NeededModifyPowerClientRemoteAddressView)
+            }
+            "i_needed_modify_power_client_serverquery_view_power" => {
+                Some(Self::NeededModifyPowerClientServerQueryViewPower)
+            }
+            "i_needed_modify_power_client_needed_serverquery_view_power" => {
+                Some(Self::NeededModifyPowerClientNeededServerQueryViewPower)
+            }
+            "i_needed_modify_power_client_custom_info_view" => {
+                Some(Self::NeededModifyPowerClientCustomInfoView)
+            }
+            "i_needed_modify_power_client_kick_from_server_power" => {
+                Some(Self::NeededModifyPowerClientKickFromServerPower)
+            }
+            "i_needed_modify_power_client_needed_kick_from_server_power" => {
+                Some(Self::NeededModifyPowerClientNeededKickFromServerPower)
+            }
+            "i_needed_modify_power_client_kick_from_channel_power" => {
+                Some(Self::NeededModifyPowerClientKickFromChannelPower)
+            }
+            "i_needed_modify_power_client_needed_kick_from_channel_power" => {
+                Some(Self::NeededModifyPowerClientNeededKickFromChannelPower)
+            }
             "i_needed_modify_power_client_ban_power" => Some(Self::NeededModifyPowerClientBanPower),
-            "i_needed_modify_power_client_needed_ban_power" => Some(Self::NeededModifyPowerClientNeededBanPower),
-            "i_needed_modify_power_client_move_power" => Some(Self::NeededModifyPowerClientMovePower),
-            "i_needed_modify_power_client_needed_move_power" => Some(Self::NeededModifyPowerClientNeededMovePower),
-            "i_needed_modify_power_client_complain_power" => Some(Self::NeededModifyPowerClientComplainPower),
-            "i_needed_modify_power_client_needed_complain_power" => Some(Self::NeededModifyPowerClientNeededComplainPower),
-            "i_needed_modify_power_client_complain_list" => Some(Self::NeededModifyPowerClientComplainList),
-            "i_needed_modify_power_client_complain_delete_own" => Some(Self::NeededModifyPowerClientComplainDeleteOwn),
-            "i_needed_modify_power_client_complain_delete" => Some(Self::NeededModifyPowerClientComplainDelete),
+            "i_needed_modify_power_client_needed_ban_power" => {
+                Some(Self::NeededModifyPowerClientNeededBanPower)
+            }
+            "i_needed_modify_power_client_move_power" => {
+                Some(Self::NeededModifyPowerClientMovePower)
+            }
+            "i_needed_modify_power_client_needed_move_power" => {
+                Some(Self::NeededModifyPowerClientNeededMovePower)
+            }
+            "i_needed_modify_power_client_complain_power" => {
+                Some(Self::NeededModifyPowerClientComplainPower)
+            }
+            "i_needed_modify_power_client_needed_complain_power" => {
+                Some(Self::NeededModifyPowerClientNeededComplainPower)
+            }
+            "i_needed_modify_power_client_complain_list" => {
+                Some(Self::NeededModifyPowerClientComplainList)
+            }
+            "i_needed_modify_power_client_complain_delete_own" => {
+                Some(Self::NeededModifyPowerClientComplainDeleteOwn)
+            }
+            "i_needed_modify_power_client_complain_delete" => {
+                Some(Self::NeededModifyPowerClientComplainDelete)
+            }
             "i_needed_modify_power_client_ban_list" => Some(Self::NeededModifyPowerClientBanList),
-            "i_needed_modify_power_client_ban_create" => Some(Self::NeededModifyPowerClientBanCreate),
-            "i_needed_modify_power_client_ban_delete_own" => Some(Self::NeededModifyPowerClientBanDeleteOwn),
-            "i_needed_modify_power_client_ban_delete" => Some(Self::NeededModifyPowerClientBanDelete),
-            "i_needed_modify_power_client_ban_max_bantime" => Some(Self::NeededModifyPowerClientBanMaxBanTime),
-            "i_needed_modify_power_channel_textmessage_delete" => Some(Self::NeededModifyPowerChannelTextMessageDelete),
-            "i_needed_modify_power_client_private_textmessage_power" => Some(Self::NeededModifyPowerClientPrivateTextMessagePower),
-            "i_needed_modify_power_client_needed_private_textmessage_power" => Some(Self::NeededModifyPowerClientNeededPrivateTextMessagePower),
-            "i_needed_modify_power_client_server_textmessage_send" => Some(Self::NeededModifyPowerClientServerTextMessageSend),
-            "i_needed_modify_power_client_channel_textmessage_send" => Some(Self::NeededModifyPowerClientChannelTextMessageSend),
-            "i_needed_modify_power_client_offline_textmessage_send" => Some(Self::NeededModifyPowerClientOfflineTextMessageSend),
-            "i_needed_modify_power_client_talk_power" => Some(Self::NeededModifyPowerClientTalkPower),
-            "i_needed_modify_power_client_needed_talk_power" => Some(Self::NeededModifyPowerClientNeededTalkPower),
-            "i_needed_modify_power_client_poke_power" => Some(Self::NeededModifyPowerClientPokePower),
-            "i_needed_modify_power_client_needed_poke_power" => Some(Self::NeededModifyPowerClientNeededPokePower),
-            "i_needed_modify_power_client_set_flag_talker" => Some(Self::NeededModifyPowerClientSetFlagTalker),
-            "i_needed_modify_power_client_whisper_power" => Some(Self::NeededModifyPowerClientWhisperPower),
-            "i_needed_modify_power_client_needed_whisper_power" => Some(Self::NeededModifyPowerClientNeededWhisperPower),
-            "i_needed_modify_power_client_modify_description" => Some(Self::NeededModifyPowerClientModifyDescription),
-            "i_needed_modify_power_client_modify_own_description" => Some(Self::NeededModifyPowerClientModifyOwnDescription),
-            "i_needed_modify_power_client_modify_dbproperties" => Some(Self::NeededModifyPowerClientModifyDBProperties),
-            "i_needed_modify_power_client_delete_dbproperties" => Some(Self::NeededModifyPowerClientDeleteDBProperties),
-            "i_needed_modify_power_client_create_modify_serverquery_login" => Some(Self::NeededModifyPowerClientCreateModifyServerQueryLogin),
-            "i_needed_modify_power_ft_ignore_password" => Some(Self::NeededModifyPowerFTIgnorePassword),
+            "i_needed_modify_power_client_ban_create" => {
+                Some(Self::NeededModifyPowerClientBanCreate)
+            }
+            "i_needed_modify_power_client_ban_delete_own" => {
+                Some(Self::NeededModifyPowerClientBanDeleteOwn)
+            }
+            "i_needed_modify_power_client_ban_delete" => {
+                Some(Self::NeededModifyPowerClientBanDelete)
+            }
+            "i_needed_modify_power_client_ban_max_bantime" => {
+                Some(Self::NeededModifyPowerClientBanMaxBanTime)
+            }
+            "i_needed_modify_power_channel_textmessage_delete" => {
+                Some(Self::NeededModifyPowerChannelTextMessageDelete)
+            }
+            "i_needed_modify_power_client_private_textmessage_power" => {
+                Some(Self::NeededModifyPowerClientPrivateTextMessagePower)
+            }
+            "i_needed_modify_power_client_needed_private_textmessage_power" => {
+                Some(Self::NeededModifyPowerClientNeededPrivateTextMessagePower)
+            }
+            "i_needed_modify_power_client_server_textmessage_send" => {
+                Some(Self::NeededModifyPowerClientServerTextMessageSend)
+            }
+            "i_needed_modify_power_client_channel_textmessage_send" => {
+                Some(Self::NeededModifyPowerClientChannelTextMessageSend)
+            }
+            "i_needed_modify_power_client_offline_textmessage_send" => {
+                Some(Self::NeededModifyPowerClientOfflineTextMessageSend)
+            }
+            "i_needed_modify_power_client_talk_power" => {
+                Some(Self::NeededModifyPowerClientTalkPower)
+            }
+            "i_needed_modify_power_client_needed_talk_power" => {
+                Some(Self::NeededModifyPowerClientNeededTalkPower)
+            }
+            "i_needed_modify_power_client_poke_power" => {
+                Some(Self::NeededModifyPowerClientPokePower)
+            }
+            "i_needed_modify_power_client_needed_poke_power" => {
+                Some(Self::NeededModifyPowerClientNeededPokePower)
+            }
+            "i_needed_modify_power_client_set_flag_talker" => {
+                Some(Self::NeededModifyPowerClientSetFlagTalker)
+            }
+            "i_needed_modify_power_client_whisper_power" => {
+                Some(Self::NeededModifyPowerClientWhisperPower)
+            }
+            "i_needed_modify_power_client_needed_whisper_power" => {
+                Some(Self::NeededModifyPowerClientNeededWhisperPower)
+            }
+            "i_needed_modify_power_client_modify_description" => {
+                Some(Self::NeededModifyPowerClientModifyDescription)
+            }
+            "i_needed_modify_power_client_modify_own_description" => {
+                Some(Self::NeededModifyPowerClientModifyOwnDescription)
+            }
+            "i_needed_modify_power_client_modify_dbproperties" => {
+                Some(Self::NeededModifyPowerClientModifyDBProperties)
+            }
+            "i_needed_modify_power_client_delete_dbproperties" => {
+                Some(Self::NeededModifyPowerClientDeleteDBProperties)
+            }
+            "i_needed_modify_power_client_create_modify_serverquery_login" => {
+                Some(Self::NeededModifyPowerClientCreateModifyServerQueryLogin)
+            }
+            "i_needed_modify_power_ft_ignore_password" => {
+                Some(Self::NeededModifyPowerFTIgnorePassword)
+            }
             "i_needed_modify_power_ft_transfer_list" => Some(Self::NeededModifyPowerFTTransferList),
-            "i_needed_modify_power_ft_file_upload_power" => Some(Self::NeededModifyPowerFTFileUploadPower),
-            "i_needed_modify_power_ft_needed_file_upload_power" => Some(Self::NeededModifyPowerFTNeededFileUploadPower),
-            "i_needed_modify_power_ft_file_download_power" => Some(Self::NeededModifyPowerFTFileDownloadPower),
-            "i_needed_modify_power_ft_needed_file_download_power" => Some(Self::NeededModifyPowerFTNeededFileDownloadPower),
-            "i_needed_modify_power_ft_file_delete_power" => Some(Self::NeededModifyPowerFTFileDeletePower),
-            "i_needed_modify_power_ft_needed_file_delete_power" => Some(Self::NeededModifyPowerFTNeededFileDeletePower),
-            "i_needed_modify_power_ft_file_rename_power" => Some(Self::NeededModifyPowerFTFileRenamePower),
-            "i_needed_modify_power_ft_needed_file_rename_power" => Some(Self::NeededModifyPowerFTNeededFileRenamePower),
-            "i_needed_modify_power_ft_file_browse_power" => Some(Self::NeededModifyPowerFTFileBrowsePower),
-            "i_needed_modify_power_ft_needed_file_browse_power" => Some(Self::NeededModifyPowerFTNeededFileBrowsePower),
-            "i_needed_modify_power_ft_directory_create_power" => Some(Self::NeededModifyPowerFTDirectoryCreatePower),
-            "i_needed_modify_power_ft_needed_directory_create_power" => Some(Self::NeededModifyPowerFTNeededDirectoryCreatePower),
-            "i_needed_modify_power_ft_quota_mb_download_per_client" => Some(Self::NeededModifyPowerFTQuotaMBDownloadPerClient),
-            "i_needed_modify_power_ft_quota_mb_upload_per_client" => Some(Self::NeededModifyPowerFTQuotaMBUploadPerClient),
-            "i_needed_modify_power_ft_storage_mb_per_client" => Some(Self::NeededModifyPowerFTStorageMBPerClient),
-            "i_needed_modify_power_ft_max_file_size_mb" => Some(Self::NeededModifyPowerFTMaxFileSizeMB),
+            "i_needed_modify_power_ft_file_upload_power" => {
+                Some(Self::NeededModifyPowerFTFileUploadPower)
+            }
+            "i_needed_modify_power_ft_needed_file_upload_power" => {
+                Some(Self::NeededModifyPowerFTNeededFileUploadPower)
+            }
+            "i_needed_modify_power_ft_file_download_power" => {
+                Some(Self::NeededModifyPowerFTFileDownloadPower)
+            }
+            "i_needed_modify_power_ft_needed_file_download_power" => {
+                Some(Self::NeededModifyPowerFTNeededFileDownloadPower)
+            }
+            "i_needed_modify_power_ft_file_delete_power" => {
+                Some(Self::NeededModifyPowerFTFileDeletePower)
+            }
+            "i_needed_modify_power_ft_needed_file_delete_power" => {
+                Some(Self::NeededModifyPowerFTNeededFileDeletePower)
+            }
+            "i_needed_modify_power_ft_file_rename_power" => {
+                Some(Self::NeededModifyPowerFTFileRenamePower)
+            }
+            "i_needed_modify_power_ft_needed_file_rename_power" => {
+                Some(Self::NeededModifyPowerFTNeededFileRenamePower)
+            }
+            "i_needed_modify_power_ft_file_browse_power" => {
+                Some(Self::NeededModifyPowerFTFileBrowsePower)
+            }
+            "i_needed_modify_power_ft_needed_file_browse_power" => {
+                Some(Self::NeededModifyPowerFTNeededFileBrowsePower)
+            }
+            "i_needed_modify_power_ft_directory_create_power" => {
+                Some(Self::NeededModifyPowerFTDirectoryCreatePower)
+            }
+            "i_needed_modify_power_ft_needed_directory_create_power" => {
+                Some(Self::NeededModifyPowerFTNeededDirectoryCreatePower)
+            }
+            "i_needed_modify_power_ft_quota_mb_download_per_client" => {
+                Some(Self::NeededModifyPowerFTQuotaMBDownloadPerClient)
+            }
+            "i_needed_modify_power_ft_quota_mb_upload_per_client" => {
+                Some(Self::NeededModifyPowerFTQuotaMBUploadPerClient)
+            }
+            "i_needed_modify_power_ft_storage_mb_per_client" => {
+                Some(Self::NeededModifyPowerFTStorageMBPerClient)
+            }
+            "i_needed_modify_power_ft_max_file_size_mb" => {
+                Some(Self::NeededModifyPowerFTMaxFileSizeMB)
+            }
             _ => None,
         }
     }

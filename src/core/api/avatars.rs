@@ -9,12 +9,12 @@ use md5::{Digest, Md5};
 use crate::Client;
 use crate::Error;
 use crate::ErrorCode;
+use crate::core::command::{CommandOptions, build_command_ordered};
+use crate::core::types::{FileDownloadOptions, FileOptions, FileUploadOptions};
 use crate::file::classic::transfer::{
     DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES, FileTransferOptions, bytes_to_move, check_aborted,
     download_file_data_internal, resolve_transfer_host, upload_file_data_internal,
 };
-use crate::core::command::{CommandOptions, build_command_ordered};
-use crate::core::types::{FileDownloadOptions, FileOptions, FileUploadOptions};
 
 use crate::file::classic::commands::{
     DIAL_CLEANUP_WINDOW, best_effort_stop_transfer, delete_file, init_file_download_with_signal,

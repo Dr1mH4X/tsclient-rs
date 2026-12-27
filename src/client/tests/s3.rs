@@ -17,9 +17,9 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
     );
     let sent_no_s3 = Arc::new(Mutex::new(Vec::<String>::new()));
     let sent_no_s3_ref = Arc::clone(&sent_no_s3);
-    no_s3.inner.lock().unwrap().mock_transport = true;
-    *no_s3.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
-        sent_no_s3_ref.lock().unwrap().push(cmd);
+    no_s3.inner.lock().mock_transport = true;
+    *no_s3.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
+        sent_no_s3_ref.lock().push(cmd);
         Box::pin(async { Ok(()) })
     });
     assert!(matches!(
@@ -62,7 +62,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
             .await,
         Err(Error::S3Unsupported(_))
     ));
-    assert!(sent_no_s3.lock().unwrap().is_empty());
+    assert!(sent_no_s3.lock().is_empty());
 
     // 2. Full TS6 S3 mock + loopback HTTP storage server.
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -119,14 +119,14 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
                 let body = req_buf[end..end + content_len].to_vec();
 
                 if method == "PUT" {
-                    store.lock().unwrap().insert(path_only, body);
+                    store.lock().insert(path_only, body);
                     let _ = sock
                         .write_all(
                             b"HTTP/1.1 200 OK\r\nETag: \"etag-ok\"\r\nContent-Length: 0\r\n\r\n",
                         )
                         .await;
                 } else if method == "GET" {
-                    let maybe = store.lock().unwrap().get(&path_only).cloned();
+                    let maybe = store.lock().get(&path_only).cloned();
                     match maybe {
                         Some(data) => {
                             let resp = format!(
@@ -158,7 +158,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
         ClientOptions::default(),
     );
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.capabilities = crate::parse_server_capabilities(&HashMap::from([
@@ -175,14 +175,14 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
     let sent = Arc::new(Mutex::new(Vec::<String>::new()));
     let sent_ref = Arc::clone(&sent);
     let inner_ref = Arc::clone(&client.inner);
-    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+    let sender = Arc::new(client.handler.lock().create_packet_sender());
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
         let sender = Arc::clone(&sender);
         Box::pin(async move {
-            sent_ref.lock().unwrap().push(cmd.clone());
+            sent_ref.lock().push(cmd.clone());
             let rows = crate::core::helpers::split_command_rows(&cmd);
             let parsed_last = crate::core::command::parse_command(rows.last().unwrap()).unwrap();
             let rc = parsed_last
@@ -190,7 +190,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
                 .get("return_code")
                 .cloned()
                 .unwrap_or_default();
-            let mut inner = inner_ref.lock().unwrap();
+            let mut inner = inner_ref.lock();
             if cmd.starts_with("s3ft_getpresignedurl ") {
                 let key = parsed_last.params.get("key").cloned().unwrap_or_default();
                 let url = format!("http://127.0.0.1:{http_port}{key}?sig=secret");
@@ -397,7 +397,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
     let expected_s3_icon = crate::s3_icon_path(ico_id);
     assert_eq!(expected_s3_icon, format!("/icons/icon_{ico_id}"));
     assert!(
-        storage_map.lock().unwrap().contains_key(&expected_s3_icon),
+        storage_map.lock().contains_key(&expected_s3_icon),
         "S3 icon must be uploaded to /icons/icon_<id>"
     );
     assert_eq!(
@@ -483,7 +483,6 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
     let esc_s3_icon = crate::core::command::escape(&expected_s3_icon).0;
     assert!(
         sent.lock()
-            .unwrap()
             .iter()
             .any(|c| c.starts_with("s3ft_deletefile ") && c.contains(&format!("key={esc_s3_icon}")))
     );

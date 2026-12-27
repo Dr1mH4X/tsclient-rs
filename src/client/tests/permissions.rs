@@ -11,7 +11,7 @@ async fn batch4_permissions_end_to_end() {
         ClientOptions::default(),
     );
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.cmd_track.signal_welcome_complete();
@@ -24,10 +24,10 @@ async fn batch4_permissions_end_to_end() {
     let empty_ref = Arc::clone(&empty_mode);
     let reset_ref = Arc::clone(&reset_via_notify);
     let inner_ref = Arc::clone(&client.inner);
-    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+    let sender = Arc::new(client.handler.lock().create_packet_sender());
 
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let empty_ref = Arc::clone(&empty_ref);
         let reset_ref = Arc::clone(&reset_ref);
@@ -41,8 +41,8 @@ async fn batch4_permissions_end_to_end() {
             let rc = crate::core::command::parse_command(&cmd)
                 .and_then(|c| c.params.get("return_code").cloned())
                 .unwrap_or_default();
-            sent_ref.lock().unwrap().push(clean.clone());
-            let mut inner = inner_ref.lock().unwrap();
+            sent_ref.lock().push(clean.clone());
+            let mut inner = inner_ref.lock();
 
             let is_empty = empty_ref.load(std::sync::atomic::Ordering::Acquire);
             if is_empty

@@ -330,7 +330,9 @@ impl CommandTracker {
         correlation: Option<String>,
         echo: Vec<(&'static str, String)>,
     ) -> (i32, oneshot::Receiver<CommandResult>) {
-        let tracked_corr = spec.and_then(|s| s.correlated).map(TrackedCorrelatedSpec::from);
+        let tracked_corr = spec
+            .and_then(|s| s.correlated)
+            .map(TrackedCorrelatedSpec::from);
         let tracked_inline = spec.map(|s| TrackedInlineSpec {
             notifications: s.notifications.iter().copied().map(Cow::Borrowed).collect(),
             own_rows_only: s.own_rows_only,
@@ -506,9 +508,8 @@ impl CommandTracker {
             if is_failure {
                 self.correlated.remove(&rc);
                 to_settle.retain(|&id| id != rc);
-                let code = crate::core::errors::parse_error_code(
-                    params.get("status").map(String::as_str),
-                );
+                let code =
+                    crate::core::errors::parse_error_code(params.get("status").map(String::as_str));
                 let err = Error::ServerError {
                     id: code.to_string(),
                     server_message: params.get("msg").cloned().unwrap_or_default(),
@@ -531,7 +532,10 @@ impl CommandTracker {
             }
 
             let should_settle = {
-                let entry = self.correlated.get_mut(&rc).unwrap();
+                let entry = self
+                    .correlated
+                    .get_mut(&rc)
+                    .expect("matched correlated entry must still exist");
                 entry.rows.push(params.clone());
                 entry.settled_ok || entry.spec.ends_command
             };
@@ -752,9 +756,7 @@ fn row_answers(meta: Option<&TrackedInlineSpec>, row: &BufferedRow, own_clid_str
     {
         return false;
     }
-    if meta.own_rows_only
-        && row.params.get("invokerid").map(String::as_str) != Some(own_clid_str)
-    {
+    if meta.own_rows_only && row.params.get("invokerid").map(String::as_str) != Some(own_clid_str) {
         return false;
     }
     for (key, expected) in &meta.echo {
@@ -771,10 +773,7 @@ fn row_answers(meta: Option<&TrackedInlineSpec>, row: &BufferedRow, own_clid_str
 /// Returns the error (or None on success) and the resolved return_code.
 pub fn parse_server_error(params: &HashMap<String, String>) -> (Option<Error>, Option<i32>) {
     let (err, rc) = crate::core::errors::parse_server_error_details(params);
-    (
-        err.map(Error::from),
-        rc.and_then(|v| i32::try_from(v).ok()),
-    )
+    (err.map(Error::from), rc.and_then(|v| i32::try_from(v).ok()))
 }
 
 /// Append a return_code parameter to a command string if not already present.
@@ -1135,7 +1134,12 @@ mod tests {
         );
         let failed = rx2.try_recv().expect("failure status resolved");
         match failed.err {
-            Some(crate::Error::ServerError { id, server_message, extra_message, .. }) => {
+            Some(crate::Error::ServerError {
+                id,
+                server_message,
+                extra_message,
+                ..
+            }) => {
                 assert_eq!(id, "2054");
                 assert_eq!(server_message, "file already exists");
                 assert_eq!(extra_message.as_deref(), Some("/a.txt"));

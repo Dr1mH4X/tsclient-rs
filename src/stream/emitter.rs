@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::Unsubscribe;
@@ -72,7 +73,7 @@ impl<E: Clone + Send + Sync + 'static> EventHub<E> {
     pub(crate) fn emit(&self, event: E) -> Option<usize> {
         let bucket_idx = (self.bucket_of)(&event);
         let (listeners_to_call, overflowed) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             inner.all_subscribers.retain(|tx| !tx.is_closed());
             if let Some(subs) = inner.bucket_subscribers.get_mut(bucket_idx) {
                 subs.retain(|tx| !tx.is_closed());
@@ -130,7 +131,7 @@ impl<E: Clone + Send + Sync + 'static> EventHub<E> {
     /// Subscribe to all events; replays every kept bucket that had no active subscriber/listener.
     pub(crate) fn subscribe(&self) -> StreamSubscription<E> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         inner.all_subscribers.retain(|s| !s.is_closed());
         for subs in &mut inner.bucket_subscribers {
             subs.retain(|s| !s.is_closed());
@@ -156,7 +157,7 @@ impl<E: Clone + Send + Sync + 'static> EventHub<E> {
     /// Subscribe to a single event bucket; only replays that bucket's buffered history (leaving other buckets untouched).
     pub(crate) fn subscribe_bucket(&self, bucket_idx: usize) -> StreamSubscription<E> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         inner.all_subscribers.retain(|s| !s.is_closed());
         if let Some(subs) = inner.bucket_subscribers.get_mut(bucket_idx) {
             subs.retain(|s| !s.is_closed());
@@ -186,7 +187,7 @@ impl<E: Clone + Send + Sync + 'static> EventHub<E> {
         let replay: Vec<E>;
         let id: u64;
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             inner.all_subscribers.retain(|s| !s.is_closed());
             if let Some(subs) = inner.bucket_subscribers.get_mut(bucket_idx) {
                 subs.retain(|s| !s.is_closed());
@@ -217,11 +218,11 @@ impl<E: Clone + Send + Sync + 'static> EventHub<E> {
         }
         let weak = Arc::downgrade(&self.inner);
         Unsubscribe::from_fn(move || {
-            if let Some(inner) = weak.upgrade()
-                && let Ok(mut guard) = inner.lock()
-                && let Some(list) = guard.bucket_listeners.get_mut(bucket_idx)
-            {
-                list.retain(|(entry_id, _)| *entry_id != id);
+            if let Some(inner) = weak.upgrade() {
+                let mut guard = inner.lock();
+                if let Some(list) = guard.bucket_listeners.get_mut(bucket_idx) {
+                    list.retain(|(entry_id, _)| *entry_id != id);
+                }
             }
         })
     }

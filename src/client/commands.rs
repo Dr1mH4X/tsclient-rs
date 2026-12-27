@@ -3,12 +3,15 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
-use crate::{AbortSignal, Error};
+use crate::client::command_tracker as commands;
+use crate::client::throttle::CommandThrottle;
+use crate::client::transport::PacketSender;
 use crate::core::api::{
     ApiKey, ApiKeyCreated, ApiKeyListOptions, ApiKeyOptions, AvatarTransferOptions, Binding,
     BindingListOptions, ChannelMapping, ClientDatabaseEditOptions, ClientDatabaseEntry,
@@ -27,13 +30,6 @@ use crate::core::command::{
     ResponseSpec, encode_request,
 };
 use crate::core::events::{build_command_chain, build_line_chain, build_typed_command_chain};
-use crate::file::classic::{DownloadFileOptions, UploadFileOptions};
-#[cfg(feature = "s3")]
-use crate::file::s3::{DownloadS3FileOptions, S3AvatarOptions, UploadS3FileOptions};
-use crate::client::command_tracker as commands;
-use crate::client::throttle::CommandThrottle;
-use crate::file::classic::transfer::{self, FileTransferOptions, FtNotification};
-use crate::client::transport::PacketSender;
 use crate::core::types::{
     ActiveTransfer, ApiKeyScope, BanAddOptions, BanClientOptions, BanClientsOptions, BanCriteria,
     BanEntry, BanListOptions, BatchOptions, ChannelCreateProperties, ChannelEditProperties,
@@ -52,6 +48,11 @@ use crate::core::types::{
     CompleteS3UploadOptions, S3FileDownloadInfo, S3FileEntry, S3FileOptions, S3FileRename,
     S3FileUploadInfo,
 };
+use crate::file::classic::transfer::{self, FileTransferOptions, FtNotification};
+use crate::file::classic::{DownloadFileOptions, UploadFileOptions};
+#[cfg(feature = "s3")]
+use crate::file::s3::{DownloadS3FileOptions, S3AvatarOptions, UploadS3FileOptions};
+use crate::{AbortSignal, Error};
 
 use super::{Client, ClientInner};
 
@@ -60,10 +61,43 @@ struct SendCallContext {
     voice_response: Option<ResponseSpec>,
     on_sent: Option<OnSentCallback>,
     no_wait: bool,
+    expected_epoch: Option<u64>,
 }
 
 tokio::task_local! {
     static SEND_CALL_CTX: Arc<Mutex<SendCallContext>>;
+}
+
+pub(super) async fn send_through_line_chain(
+    line_sender: &crate::core::types::LineSender,
+    cmd: String,
+    options: Option<CommandOptions>,
+    voice_response: Option<ResponseSpec>,
+    expected_epoch: Option<u64>,
+) -> Result<Vec<HashMap<String, String>>, Error> {
+    let opts = options.unwrap_or_default();
+    let name = crate::core::command::parse_command(&cmd)
+        .map(|p| p.name)
+        .unwrap_or_default();
+    let line = CommandLine { name, text: cmd };
+    let ctx = Arc::new(Mutex::new(SendCallContext {
+        voice_response,
+        on_sent: opts.on_sent,
+        no_wait: false,
+        expected_epoch,
+    }));
+    SEND_CALL_CTX
+        .scope(ctx, async {
+            line_sender(
+                line,
+                LineOptions {
+                    signal: opts.signal,
+                    timeout_ms: opts.timeout_ms,
+                },
+            )
+            .await
+        })
+        .await
 }
 
 pub(super) async fn send_no_wait_through_line_chain(
@@ -71,12 +105,15 @@ pub(super) async fn send_no_wait_through_line_chain(
     cmd: String,
     signal: Option<&crate::core::types::AbortSignal>,
 ) -> Result<(), Error> {
-    let name = cmd.split_whitespace().next().unwrap_or("").to_string();
+    let name = crate::core::command::parse_command(&cmd)
+        .map(|p| p.name)
+        .unwrap_or_default();
     let line = CommandLine { name, text: cmd };
     let ctx = Arc::new(Mutex::new(SendCallContext {
         voice_response: None,
         on_sent: None,
         no_wait: true,
+        expected_epoch: None,
     }));
     SEND_CALL_CTX
         .scope(ctx, async {
@@ -109,7 +146,7 @@ async fn exec_no_wait_parts(
             sig.reason().unwrap_or_else(|| "aborted".to_string()),
         ));
     }
-    if !inner_arc.lock().unwrap().can_send(handler_arc, false) {
+    if !inner_arc.lock().can_send(handler_arc, false) {
         return Err(Error::NotConnected);
     }
     {
@@ -120,10 +157,10 @@ async fn exec_no_wait_parts(
             res = throttle.wait(signal) => res?,
         }
     }
-    if !inner_arc.lock().unwrap().can_send(handler_arc, false) {
+    if !inner_arc.lock().can_send(handler_arc, false) {
         return Err(Error::NotConnected);
     }
-    let handler = final_cmd_handler_arc.lock().unwrap().clone();
+    let handler = final_cmd_handler_arc.lock().clone();
     handler(cmd.to_string()).await
 }
 
@@ -159,21 +196,32 @@ impl Client {
                 let throttle_arc = Arc::clone(&throttle_arc);
                 let final_cmd_handler_arc = Arc::clone(&final_cmd_handler_arc);
                 let logger = Arc::clone(&logger);
-                let (voice_response, on_sent, no_wait) = SEND_CALL_CTX
+                let (voice_response, on_sent, no_wait, expected_epoch) = SEND_CALL_CTX
                     .try_with(|ctx| {
-                        let mut guard = ctx.lock().unwrap();
+                        let guard = ctx.lock();
+                        let on_sent: Option<OnSentCallback> = if guard.on_sent.is_some() {
+                            let ctx = Arc::clone(ctx);
+                            Some(Arc::new(move || {
+                                if let Some(cb) = ctx.lock().on_sent.take() {
+                                    cb();
+                                }
+                            }))
+                        } else {
+                            None
+                        };
                         (
-                            guard.voice_response.take(),
-                            guard.on_sent.take(),
+                            guard.voice_response.clone(),
+                            on_sent,
                             guard.no_wait,
+                            guard.expected_epoch,
                         )
                     })
-                    .unwrap_or((None, None, false));
+                    .unwrap_or((None, None, false, None));
                 Box::pin(async move {
                     let Some(inner_arc) = inner_weak.upgrade() else {
                         return Err(Error::NotConnected);
                     };
-                    let session_down = inner_arc.lock().unwrap().session_down.clone();
+                    let session_down = inner_arc.lock().session_down.clone();
                     if no_wait {
                         exec_no_wait_parts(
                             &inner_arc,
@@ -196,8 +244,7 @@ impl Client {
                         logger.as_ref(),
                         &line.text,
                         timeout_ms,
-                        None,
-                        None,
+                        expected_epoch,
                         on_sent,
                         voice_response.as_ref(),
                         options.signal.as_ref(),
@@ -208,17 +255,17 @@ impl Client {
             });
         let chain = build_line_chain(middlewares, base);
         // Bound the ENTIRE `line_middleware` chain by `timeout_ms`, user `signal`, and `session_down`.
-        Arc::new(move |line: CommandLine, options: LineOptions| {
+        Arc::new(move |line: CommandLine, mut options: LineOptions| {
             let chain = Arc::clone(&chain);
             let inner_outer = inner_outer.clone();
             let no_wait = SEND_CALL_CTX
-                .try_with(|ctx| ctx.lock().unwrap().no_wait)
+                .try_with(|ctx| ctx.lock().no_wait)
                 .unwrap_or(false);
             Box::pin(async move {
                 let Some(inner_arc) = inner_outer.upgrade() else {
                     return Err(Error::NotConnected);
                 };
-                let session_down = inner_arc.lock().unwrap().session_down.clone();
+                let session_down = inner_arc.lock().session_down.clone();
                 if let Some(ref sig) = options.signal
                     && sig.is_aborted()
                 {
@@ -227,14 +274,16 @@ impl Client {
                     ));
                 }
                 let cmd_name = line.name.clone();
-                let signal_opt = options.signal.clone();
+                let caller_signal = options.signal.take();
+                let line_signal = AbortSignal::new();
+                options.signal = Some(line_signal.clone());
                 let timeout_ms = options.timeout_ms.unwrap_or(10_000);
                 let fut = chain(line, options);
                 let user_abort = async {
-                    match signal_opt.as_ref() {
+                    match caller_signal.as_ref() {
                         Some(sig) => {
                             sig.wait_for_abort().await;
-                            Error::Teamspeak(sig.reason().unwrap_or_else(|| "aborted".to_string()))
+                            sig.reason().unwrap_or_else(|| "aborted".to_string())
                         }
                         None => std::future::pending().await,
                     }
@@ -244,23 +293,31 @@ impl Client {
                         std::future::pending().await
                     } else {
                         tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
-                        Error::CommandTimeout { command: cmd_name }
+                        Error::CommandTimeout {
+                            command: cmd_name.clone(),
+                        }
                     }
                 };
                 tokio::select! {
                     biased;
-                    err = user_abort => Err(err),
+                    reason = user_abort => {
+                        line_signal.abort_with_reason(reason.clone());
+                        Err(Error::Teamspeak(reason))
+                    }
                     res = fut => res,
                     _ = session_down.wait_for_abort() => {
                         let cause = inner_arc
                             .lock()
-                            .unwrap()
                             .last_disconnect_error
                             .clone()
                             .unwrap_or(Error::NotConnected);
+                        line_signal.abort_with_reason(cause.to_string());
                         Err(cause)
                     }
-                    err = timeout_fut => Err(err),
+                    err = timeout_fut => {
+                        line_signal.abort_with_reason(err.to_string());
+                        Err(err)
+                    }
                 }
             })
         })
@@ -285,6 +342,7 @@ impl Client {
                         voice_response,
                         on_sent: opts.on_sent,
                         no_wait: false,
+                        expected_epoch: None,
                     }));
                     SEND_CALL_CTX
                         .scope(ctx, async {
@@ -323,29 +381,14 @@ impl Client {
         cmd: &str,
         options: Option<CommandOptions>,
     ) -> Result<Vec<HashMap<String, String>>, Error> {
-        let opts = options.unwrap_or_default();
-        let name = cmd.split_whitespace().next().unwrap_or("").to_string();
-        let line = CommandLine {
-            name,
-            text: cmd.to_string(),
-        };
-        let ctx = Arc::new(Mutex::new(SendCallContext {
-            voice_response: None,
-            on_sent: opts.on_sent,
-            no_wait: false,
-        }));
-        SEND_CALL_CTX
-            .scope(ctx, async {
-                (self.final_line_sender)(
-                    line,
-                    LineOptions {
-                        signal: opts.signal,
-                        timeout_ms: opts.timeout_ms,
-                    },
-                )
-                .await
-            })
-            .await
+        send_through_line_chain(
+            &self.final_line_sender,
+            cmd.to_string(),
+            options,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Send a command without waiting for a server `error` reply, with optional abort signal.
@@ -375,19 +418,24 @@ impl Client {
         cmd: &str,
         timeout_ms: u64,
     ) -> Result<Vec<HashMap<String, String>>, Error> {
-        self.handle
-            .exec_command_with_response(cmd, timeout_ms)
-            .await
+        self.exec_with_options(
+            cmd,
+            Some(CommandOptions {
+                timeout_ms: Some(timeout_ms),
+                ..Default::default()
+            }),
+        )
+        .await
     }
 
     pub fn use_command_middleware(&self, mw: Vec<Box<dyn CommandMiddleware>>) -> &Self {
-        let sender = self.handler.lock().unwrap().create_packet_sender();
+        let sender = self.handler.lock().create_packet_sender();
         let new_handler = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             inner.cmd_middlewares.extend(mw);
             Self::build_cmd_handler_simple(&inner.cmd_middlewares, &sender)
         };
-        *self.final_cmd_handler.lock().unwrap() = new_handler;
+        *self.final_cmd_handler.lock() = new_handler;
         self
     }
 
@@ -501,10 +549,7 @@ impl Client {
         crate::core::api::edit_instance(self, settings, options).await
     }
 
-    pub async fn list_bindings(
-        &self,
-        options: BindingListOptions,
-    ) -> Result<Vec<Binding>, Error> {
+    pub async fn list_bindings(&self, options: BindingListOptions) -> Result<Vec<Binding>, Error> {
         crate::core::api::list_bindings(self, options).await
     }
 
@@ -540,19 +585,11 @@ impl Client {
         crate::core::api::start_server(self, sid, options).await
     }
 
-    pub async fn stop_server(
-        &self,
-        sid: u64,
-        options: ServerStopOptions,
-    ) -> Result<(), Error> {
+    pub async fn stop_server(&self, sid: u64, options: ServerStopOptions) -> Result<(), Error> {
         crate::core::api::stop_server(self, sid, options).await
     }
 
-    pub async fn delete_server(
-        &self,
-        sid: u64,
-        options: ServerDeleteOptions,
-    ) -> Result<(), Error> {
+    pub async fn delete_server(&self, sid: u64, options: ServerDeleteOptions) -> Result<(), Error> {
         crate::core::api::delete_server(self, sid, options).await
     }
 
@@ -779,8 +816,14 @@ impl Client {
         name: &str,
         group_type: GroupType,
     ) -> Result<u64, Error> {
-        crate::core::api::copy_server_group(self, source_group_id, target_group_id, name, group_type)
-            .await
+        crate::core::api::copy_server_group(
+            self,
+            source_group_id,
+            target_group_id,
+            name,
+            group_type,
+        )
+        .await
     }
 
     pub async fn add_client_to_server_group(
@@ -814,7 +857,8 @@ impl Client {
         client_db_ids: &[u64],
         options: BatchOptions,
     ) -> Result<(), Error> {
-        crate::core::api::remove_clients_from_server_group(self, group_id, client_db_ids, options).await
+        crate::core::api::remove_clients_from_server_group(self, group_id, client_db_ids, options)
+            .await
     }
 
     pub async fn list_server_group_clients(
@@ -855,8 +899,14 @@ impl Client {
         name: &str,
         group_type: GroupType,
     ) -> Result<u64, Error> {
-        crate::core::api::copy_channel_group(self, source_group_id, target_group_id, name, group_type)
-            .await
+        crate::core::api::copy_channel_group(
+            self,
+            source_group_id,
+            target_group_id,
+            name,
+            group_type,
+        )
+        .await
     }
 
     pub async fn set_client_channel_group(
@@ -976,7 +1026,8 @@ impl Client {
         value: i32,
         options: ServerGroupPermissionOptions,
     ) -> Result<(), Error> {
-        crate::core::api::add_server_group_permission(self, group_id, permission, value, options).await
+        crate::core::api::add_server_group_permission(self, group_id, permission, value, options)
+            .await
     }
 
     pub async fn add_server_group_permissions(
@@ -1002,7 +1053,8 @@ impl Client {
         permissions: &[PermissionKey],
         options: BatchOptions,
     ) -> Result<(), Error> {
-        crate::core::api::delete_server_group_permissions(self, group_id, permissions, options).await
+        crate::core::api::delete_server_group_permissions(self, group_id, permissions, options)
+            .await
     }
 
     pub async fn add_server_group_permission_by_type(
@@ -1039,7 +1091,8 @@ impl Client {
         group_type: GroupAutoUpdateType,
         permissions: &[PermissionKey],
     ) -> Result<(), Error> {
-        crate::core::api::delete_server_group_permissions_by_type(self, group_type, permissions).await
+        crate::core::api::delete_server_group_permissions_by_type(self, group_type, permissions)
+            .await
     }
 
     pub async fn list_channel_group_permissions(
@@ -1082,7 +1135,8 @@ impl Client {
         permissions: &[PermissionKey],
         options: BatchOptions,
     ) -> Result<(), Error> {
-        crate::core::api::delete_channel_group_permissions(self, group_id, permissions, options).await
+        crate::core::api::delete_channel_group_permissions(self, group_id, permissions, options)
+            .await
     }
 
     pub async fn list_channel_permissions(
@@ -1142,7 +1196,8 @@ impl Client {
         value: i32,
         options: ClientPermissionOptions,
     ) -> Result<(), Error> {
-        crate::core::api::add_client_permission(self, client_db_id, permission, value, options).await
+        crate::core::api::add_client_permission(self, client_db_id, permission, value, options)
+            .await
     }
 
     pub async fn add_client_permissions(
@@ -1176,7 +1231,8 @@ impl Client {
         client_db_id: u64,
         options: PermissionListOptions,
     ) -> Result<Vec<PermissionEntry>, Error> {
-        crate::core::api::list_channel_client_permissions(self, channel_id, client_db_id, options).await
+        crate::core::api::list_channel_client_permissions(self, channel_id, client_db_id, options)
+            .await
     }
 
     pub async fn add_channel_client_permission(
@@ -1186,8 +1242,14 @@ impl Client {
         permission: impl Into<PermissionKey>,
         value: i32,
     ) -> Result<(), Error> {
-        crate::core::api::add_channel_client_permission(self, channel_id, client_db_id, permission, value)
-            .await
+        crate::core::api::add_channel_client_permission(
+            self,
+            channel_id,
+            client_db_id,
+            permission,
+            value,
+        )
+        .await
     }
 
     pub async fn add_channel_client_permissions(
@@ -1213,8 +1275,13 @@ impl Client {
         client_db_id: u64,
         permission: impl Into<PermissionKey>,
     ) -> Result<(), Error> {
-        crate::core::api::delete_channel_client_permission(self, channel_id, client_db_id, permission)
-            .await
+        crate::core::api::delete_channel_client_permission(
+            self,
+            channel_id,
+            client_db_id,
+            permission,
+        )
+        .await
     }
 
     pub async fn delete_channel_client_permissions(
@@ -1223,8 +1290,13 @@ impl Client {
         client_db_id: u64,
         permissions: &[PermissionKey],
     ) -> Result<(), Error> {
-        crate::core::api::delete_channel_client_permissions(self, channel_id, client_db_id, permissions)
-            .await
+        crate::core::api::delete_channel_client_permissions(
+            self,
+            channel_id,
+            client_db_id,
+            permissions,
+        )
+        .await
     }
 
     // ---- Offline client database, custom properties, whoami & version ---------
@@ -1441,14 +1513,14 @@ impl Client {
     }
 
     pub(crate) fn apply_server_info_response(&self, row: &HashMap<String, String>) {
-        self.inner.lock().unwrap().merge_server_info(row, false);
+        self.inner.lock().merge_server_info(row, false);
     }
 
     pub(crate) fn apply_server_variables_response(
         &self,
         row: &HashMap<String, String>,
     ) -> ServerInfo {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         inner.merge_server_info(row, false);
         inner
             .server_info()
@@ -1504,7 +1576,7 @@ impl Client {
     ) -> Result<FileUploadInfo, Error> {
         transfer::check_aborted(signal)?;
         let (cftid, mut ft_rx) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             inner.ft_track.register()
         };
         let cmd = transfer::build_ft_init_upload_with_options(
@@ -1532,7 +1604,7 @@ impl Client {
                     std::future::pending::<()>().await;
                 }
             } => {
-                self.inner.lock().unwrap().ft_track.unregister(cftid);
+                self.inner.lock().ft_track.unregister(cftid);
                 return Err(Error::FileTransfer(
                     signal
                         .and_then(AbortSignal::reason)
@@ -1540,7 +1612,7 @@ impl Client {
                 ));
             }
             cmd_res = self.exec_with_options(&cmd, Some(cmd_opts)) => {
-                self.inner.lock().unwrap().ft_track.unregister(cftid);
+                self.inner.lock().ft_track.unregister(cftid);
                 let rows = cmd_res?;
                 if let Some(row) = rows.first() {
                     let ftkey = row.get("ftkey").cloned().unwrap_or_default();
@@ -1573,7 +1645,9 @@ impl Client {
         match result {
             FtNotification::Upload(mut info) => {
                 if info.file_transfer_key.is_empty() {
-                    return Err(Error::NoData(crate::core::errors::NoDataError::new("ftinitupload")));
+                    return Err(Error::NoData(crate::core::errors::NoDataError::new(
+                        "ftinitupload",
+                    )));
                 }
                 info.size = size;
                 Ok(info)
@@ -1583,7 +1657,9 @@ impl Client {
             }
             FtNotification::Status(st) => {
                 if st.status == 0 {
-                    return Err(Error::NoData(crate::core::errors::NoDataError::new("ftinitupload")));
+                    return Err(Error::NoData(crate::core::errors::NoDataError::new(
+                        "ftinitupload",
+                    )));
                 }
                 Err(Error::ServerError {
                     id: st.status.to_string(),
@@ -1637,7 +1713,7 @@ impl Client {
     ) -> Result<FileDownloadInfo, Error> {
         transfer::check_aborted(signal)?;
         let (cftid, mut ft_rx) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             inner.ft_track.register()
         };
         let cmd = transfer::build_ft_init_download_with_options(
@@ -1663,7 +1739,7 @@ impl Client {
                     std::future::pending::<()>().await;
                 }
             } => {
-                self.inner.lock().unwrap().ft_track.unregister(cftid);
+                self.inner.lock().ft_track.unregister(cftid);
                 return Err(Error::FileTransfer(
                     signal
                         .and_then(AbortSignal::reason)
@@ -1671,7 +1747,7 @@ impl Client {
                 ));
             }
             cmd_res = self.exec_with_options(&cmd, Some(cmd_opts)) => {
-                self.inner.lock().unwrap().ft_track.unregister(cftid);
+                self.inner.lock().ft_track.unregister(cftid);
                 let rows = cmd_res?;
                 if let Some(row) = rows.first() {
                     let ftkey = row.get("ftkey").cloned().unwrap_or_default();
@@ -1704,7 +1780,9 @@ impl Client {
         match result {
             FtNotification::Download(mut info) => {
                 if info.file_transfer_key.is_empty() {
-                    return Err(Error::NoData(crate::core::errors::NoDataError::new("ftinitdownload")));
+                    return Err(Error::NoData(crate::core::errors::NoDataError::new(
+                        "ftinitdownload",
+                    )));
                 }
                 info.seek_position = options.seek_position;
                 Ok(info)
@@ -1714,7 +1792,9 @@ impl Client {
             }
             FtNotification::Status(st) => {
                 if st.status == 0 {
-                    return Err(Error::NoData(crate::core::errors::NoDataError::new("ftinitdownload")));
+                    return Err(Error::NoData(crate::core::errors::NoDataError::new(
+                        "ftinitdownload",
+                    )));
                 }
                 Err(Error::ServerError {
                     id: st.status.to_string(),
@@ -1734,7 +1814,7 @@ impl Client {
         timeout: Duration,
     ) -> Result<FtNotification, Error> {
         let result = tokio::time::timeout(timeout, receiver).await;
-        self.inner.lock().unwrap().ft_track.unregister(cftid);
+        self.inner.lock().ft_track.unregister(cftid);
         result
             .map_err(|_| Error::FileTransferTimeout)?
             .map_err(|_| Error::Teamspeak("file transfer channel closed".into()))
@@ -2169,9 +2249,8 @@ impl<'a> CommandRegistrationGuard<'a> {
     }
 
     fn cleanup(&mut self) {
-        if let Some(rc) = self.rc.take()
-            && let Ok(mut inner) = self.inner.lock()
-        {
+        if let Some(rc) = self.rc.take() {
+            let mut inner = self.inner.lock();
             if self.sent {
                 inner.cmd_track.unregister(rc);
             } else {
@@ -2236,7 +2315,6 @@ pub(super) async fn exec_command_parts(
     cmd: &str,
     timeout_ms: u64,
     expected_epoch: Option<u64>,
-    sent_flag: Option<&std::sync::atomic::AtomicBool>,
     mut on_sent: Option<OnSentCallback>,
     custom_spec: Option<&ResponseSpec>,
     signal: Option<&crate::core::types::AbortSignal>,
@@ -2258,7 +2336,7 @@ pub(super) async fn exec_command_parts(
             sig.reason().unwrap_or_else(|| "aborted".to_string()),
         ));
     }
-    if !inner_arc.lock().unwrap().can_send(handler_arc, false) {
+    if !inner_arc.lock().can_send(handler_arc, false) {
         return Err(Error::NotConnected);
     }
 
@@ -2268,7 +2346,7 @@ pub(super) async fn exec_command_parts(
         .unwrap_or_else(|| cmd.split_whitespace().next().unwrap_or("").to_string());
     let trace_ctx = if crate::client::diagnostics::command_channel().has_subscribers() {
         let (client_id, address) = {
-            let inner = inner_arc.lock().unwrap();
+            let inner = inner_arc.lock();
             (inner.clid, inner.addr.clone())
         };
         let trace = crate::client::diagnostics::CommandTrace {
@@ -2276,8 +2354,9 @@ pub(super) async fn exec_command_parts(
             client_id,
             address,
         };
-        crate::client::diagnostics::command_channel()
-            .publish(&crate::client::diagnostics::CommandTraceEvent::Start(trace.clone()));
+        crate::client::diagnostics::command_channel().publish(
+            &crate::client::diagnostics::CommandTraceEvent::Start(trace.clone()),
+        );
         Some((trace, std::time::Instant::now()))
     } else {
         None
@@ -2301,7 +2380,7 @@ pub(super) async fn exec_command_parts(
                     None => throttle.wait(signal).await?,
                 }
                 let (rc, rx) = {
-                    let mut inner = inner_arc.lock().unwrap();
+                    let mut inner = inner_arc.lock();
                     if !inner.can_send(handler_arc, false) {
                         return Err(Error::NotConnected);
                     }
@@ -2317,12 +2396,9 @@ pub(super) async fn exec_command_parts(
                     &format!("command {cmd_name} awaiting response rc={rc}"),
                     &[],
                 );
-                let handler = final_cmd_handler_arc.lock().unwrap().clone();
+                let handler = final_cmd_handler_arc.lock().clone();
                 handler(commands::append_return_code(cmd, rc)).await?;
                 reg_guard.mark_sent();
-                if let Some(flag) = sent_flag {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
-                }
                 // Fire `on_sent` once on handoff to transport (before waiting for reply;
                 // never repeated on flood retry).
                 if let Some(cb) = on_sent.take() {
@@ -2360,7 +2436,7 @@ pub(super) async fn exec_command_parts(
                     .as_ref()
                     .and_then(|p| p.params.get("client_nickname"))
             {
-                inner_arc.lock().unwrap().requested_nickname = renamed.clone();
+                inner_arc.lock().requested_nickname = renamed.clone();
             }
             return Ok(result.data);
         }

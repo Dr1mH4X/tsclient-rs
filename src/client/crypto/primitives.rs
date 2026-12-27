@@ -62,14 +62,12 @@ pub fn get_shared_secret2(
     public_key_bytes: &[u8],
     private_key_bytes: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    if public_key_bytes.len() != CURVE25519_KEY_SIZE
-        || private_key_bytes.len() != CURVE25519_KEY_SIZE
-    {
-        return Err(Error::Teamspeak("invalid key length".into()));
-    }
-
-    let mut priv_copy = [0u8; 32];
-    priv_copy.copy_from_slice(private_key_bytes);
+    let pub_bytes: [u8; CURVE25519_KEY_SIZE] = public_key_bytes
+        .try_into()
+        .map_err(|_| Error::Teamspeak("invalid key length".into()))?;
+    let mut priv_copy: [u8; CURVE25519_KEY_SIZE] = private_key_bytes
+        .try_into()
+        .map_err(|_| Error::Teamspeak("invalid key length".into()))?;
     priv_copy[CURVE25519_KEY_SIZE - 1] &= PRIVATE_KEY_TOP_MASK;
 
     let raw_scalar = num_bigint::BigUint::from_bytes_le(&priv_copy);
@@ -77,12 +75,9 @@ pub fn get_shared_secret2(
     let n = curve25519_dalek::constants::BASEPOINT_ORDER;
     let n_biguint = num_bigint::BigUint::from_bytes_le(&n.to_bytes());
 
-    let pub_point = {
-        let bytes: [u8; 32] = public_key_bytes.try_into().unwrap();
-        curve25519_dalek::edwards::CompressedEdwardsY(bytes)
-            .decompress()
-            .ok_or_else(|| Error::Teamspeak("invalid edwards point".into()))?
-    };
+    let pub_point = curve25519_dalek::edwards::CompressedEdwardsY(pub_bytes)
+        .decompress()
+        .ok_or_else(|| Error::Teamspeak("invalid edwards point".into()))?;
     let neg_pub = -pub_point;
 
     let shared_point = scalar_mult_full(&neg_pub, &raw_scalar, &n_biguint);

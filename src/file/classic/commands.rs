@@ -12,7 +12,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::Client;
 use crate::Error;
 use crate::ErrorCode;
-use crate::core::command::{CommandExecutor, CommandOptions, build_command_ordered, build_command_rows};
+use crate::core::command::{
+    CommandExecutor, CommandOptions, build_command_ordered, build_command_rows,
+};
 use crate::core::errors::NoDataError;
 use crate::core::helpers::{hash_password, parse_f64, parse_i10, parse_u16, parse_u64};
 use crate::file::classic::transfer::{
@@ -1292,7 +1294,10 @@ mod tests {
         );
         let dest_hash = hash_password("destpw");
         assert!(cross_ch.contains("tcid=9"));
-        assert!(cross_ch.contains(&format!("tcpw={}", crate::core::command::escape(&dest_hash).0)));
+        assert!(cross_ch.contains(&format!(
+            "tcpw={}",
+            crate::core::command::escape(&dest_hash).0
+        )));
 
         assert_eq!(build_ft_stop(12, false), "ftstop serverftfid=12 delete=0");
         assert_eq!(build_ft_stop(12, true), "ftstop serverftfid=12 delete=1");

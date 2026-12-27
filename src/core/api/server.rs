@@ -262,8 +262,8 @@ pub async fn get_server_id_by_port<C: CommandExecutor + ?Sized>(
     port: u16,
     options: Option<CommandOptions>,
 ) -> Result<ServerID, Error> {
-    let req = CommandRequest::named(CommandName::ServerIDGetByPort)
-        .param("virtualserver_port", port);
+    let req =
+        CommandRequest::named(CommandName::ServerIDGetByPort).param("virtualserver_port", port);
     let rows = client.send(req, options).await?;
     let row = rows
         .first()
@@ -551,9 +551,9 @@ pub async fn get_server_connection_info(client: &Client) -> Result<ServerConnect
     let data = client
         .exec_command_with_response("serverrequestconnectioninfo", QUERY_TIMEOUT_MS)
         .await?;
-    let row = data.first().ok_or_else(|| {
-        Error::NoData(NoDataError::new("serverrequestconnectioninfo"))
-    })?;
+    let row = data
+        .first()
+        .ok_or_else(|| Error::NoData(NoDataError::new("serverrequestconnectioninfo")))?;
     Ok(parse_server_connection_info(row))
 }
 

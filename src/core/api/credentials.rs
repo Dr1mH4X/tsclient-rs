@@ -495,7 +495,11 @@ pub async fn set_query_login(client: &Client, name: &str) -> Result<String, Erro
         .and_then(|row| row.get("client_login_password"))
         .filter(|v| !v.is_empty())
         .cloned()
-        .ok_or_else(|| Error::NoData(crate::core::errors::NoDataError::new("clientsetserverquerylogin")))
+        .ok_or_else(|| {
+            Error::NoData(crate::core::errors::NoDataError::new(
+                "clientsetserverquerylogin",
+            ))
+        })
 }
 
 #[cfg(test)]

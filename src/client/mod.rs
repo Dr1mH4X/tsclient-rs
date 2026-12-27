@@ -21,9 +21,10 @@ pub mod transport;
 pub mod view;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -51,8 +52,8 @@ use crate::file::classic::transfer::FileTransferTracker;
 
 use crate::client::handshake::ClientInitOptions;
 
-pub use self::events::{EventIterator, Unsubscribe};
 use self::events::{EventHandlers, OrderedEventDispatcher, VoiceDropTracker};
+pub use self::events::{EventIterator, Unsubscribe};
 use self::handle::ClientHandle as InnerClientHandle;
 #[cfg(feature = "stream")]
 pub(crate) use self::handle::ClientHandle;
@@ -231,7 +232,7 @@ impl ClientInner {
         if self.mock_transport {
             return true;
         }
-        let is_open = handler.lock().unwrap().is_open();
+        let is_open = handler.lock().is_open();
         is_open && (internal || self.status == ClientStatus::Connected)
     }
 
@@ -244,7 +245,7 @@ impl ClientInner {
     pub(crate) fn flush_trace_hooks_and_wakers(inner: &Arc<Mutex<ClientInner>>) {
         loop {
             let (hooks, wakers) = {
-                let mut guard = inner.lock().unwrap();
+                let mut guard = inner.lock();
                 let hooks = std::mem::take(&mut guard.pending_trace_hooks);
                 let wakers = std::mem::take(&mut guard.pending_connected_wakers);
                 if hooks.is_empty() && wakers.is_empty() {
@@ -401,7 +402,7 @@ impl ClientInner {
         let channels = trace.channels;
         let duration_ms = trace.connect_elapsed_ms();
         let (channel_id, clients) = {
-            let view = self.view.read().unwrap();
+            let view = self.view.read();
             let cid = view.self_client().map(|c| c.channel_id).unwrap_or(0);
             let count = view.clients().len();
             (cid, count)
@@ -493,7 +494,7 @@ impl ClientInner {
     }
 
     pub(crate) fn seed_server_info(&mut self, params: &HashMap<String, String>) {
-        self.view.write().unwrap().seed_server(params);
+        self.view.write().seed_server(params);
         let props = crate::client::capabilities::extract_server_properties(params, true);
         let info = crate::client::capabilities::build_server_info(&props);
         self.server_properties = Some(props);
@@ -506,9 +507,9 @@ impl ClientInner {
         include_counters: bool,
     ) -> Option<ServerInfo> {
         if include_counters {
-            self.view.write().unwrap().patch_server(params);
+            self.view.write().patch_server(params);
         } else {
-            self.view.write().unwrap().merge_server(params);
+            self.view.write().merge_server(params);
         }
         if self.server_properties.is_none() && self.status == ClientStatus::Disconnected {
             return None;
@@ -557,7 +558,8 @@ impl Drop for ConnectAttemptGuard {
         if !self.armed {
             return;
         }
-        let need_flush = if let Ok(mut inner) = self.inner.lock() {
+        let need_flush = {
+            let mut inner = self.inner.lock();
             inner
                 .connected_wakers
                 .retain(|(id, _)| *id != self.waker_id);
@@ -568,8 +570,6 @@ impl Drop for ConnectAttemptGuard {
             } else {
                 false
             }
-        } else {
-            false
         };
         if need_flush {
             Client::flush_deferred_events(&self.inner, &self.final_event_handler);
@@ -586,7 +586,6 @@ impl Drop for ConnectedWakerGuard {
     fn drop(&mut self) {
         self.inner
             .lock()
-            .unwrap()
             .connected_wakers
             .retain(|(waker_id, _)| *waker_id != self.id);
     }
@@ -599,14 +598,14 @@ struct ViewWaiterGuard {
 
 impl Drop for ViewWaiterGuard {
     fn drop(&mut self) {
-        self.view.write().unwrap().remove_waiter(self.id);
+        self.view.write().remove_waiter(self.id);
     }
 }
 
 // ---- Client --------------------------------------------------------------------
 
 pub struct Client {
-    pub handler: Arc<Mutex<PacketHandler>>,
+    pub(crate) handler: Arc<Mutex<PacketHandler>>,
     pub logger: Arc<dyn Logger>,
     pub nickname: String,
     addr: String,
@@ -671,7 +670,7 @@ impl Client {
             crypt.clone(),
             Arc::clone(&logger),
         )));
-        let packet_sender = handler.lock().unwrap().create_packet_sender();
+        let packet_sender = handler.lock().create_packet_sender();
 
         let final_cmd_handler = Arc::new(Mutex::new(Self::build_cmd_handler_simple(
             &cmd_middlewares,
@@ -705,18 +704,12 @@ impl Client {
         });
 
         let final_event_handler = Arc::new(Mutex::new(Self::build_event_handler_simple(
-            &inner.lock().unwrap().event_middlewares,
+            &inner.lock().event_middlewares,
             Arc::downgrade(&inner),
         )));
 
-        let handle = InnerClientHandle::new(
-            Arc::clone(&inner),
-            Arc::clone(&handler),
-            Arc::clone(&view),
-            Arc::clone(&throttle),
-            Arc::clone(&final_cmd_handler),
-            Arc::clone(&logger),
-        );
+        let handle =
+            InnerClientHandle::new(Arc::clone(&inner), Arc::clone(&handler), Arc::clone(&view));
 
         let final_line_sender = Self::build_line_sender_chain(
             &line_middlewares,
@@ -741,7 +734,7 @@ impl Client {
             bg_task: Arc::clone(&bg_task),
         };
         {
-            let mut guard = inner.lock().unwrap();
+            let mut guard = inner.lock();
             guard.connect_ctx = Some(WeakConnectContext::from_context(&ctx));
             guard.final_line_sender = Some(Arc::clone(&final_line_sender));
         }
@@ -778,19 +771,19 @@ impl Client {
     /// Monotonic count of completed connection sessions (starts at 0 before first connect).
     /// Matches `VoiceData.session` so jitter buffers can isolate streams across reconnects.
     pub fn session(&self) -> u64 {
-        self.inner.lock().unwrap().session_count
+        self.inner.lock().session_count
     }
 
     /// Structured server capabilities learned from `initserver`.
     /// Before connecting, `family` is `ServerFamily::Unknown` and `uid_algorithm` is `UidAlgorithm::Sha1`.
     pub fn server_capabilities(&self) -> ServerCapabilities {
-        self.inner.lock().unwrap().capabilities.clone()
+        self.inner.lock().capabilities.clone()
     }
 
     /// This client's own `client_unique_identifier` computed with the connected server's UID hash
     /// (SHA-1 on TS3, SHA-256 on TS6).
     pub fn uid(&self) -> String {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         inner.identity.uid(inner.capabilities.uid_algorithm)
     }
 
@@ -802,7 +795,7 @@ impl Client {
     /// Resolved server host of the active connection (without port or IPv6 brackets),
     /// or `None` when not connected.
     pub fn remote_host(&self) -> Option<String> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         if inner.status == ClientStatus::Connected {
             inner.connected_host.clone()
         } else {
@@ -812,7 +805,7 @@ impl Client {
 
     /// Current effective nickname, including server-side renames.
     pub fn current_nickname(&self) -> String {
-        self.inner.lock().unwrap().nickname.clone()
+        self.inner.lock().nickname.clone()
     }
 
     pub fn channel_id(&self) -> u64 {
@@ -831,27 +824,27 @@ impl Client {
 
     /// Monotonic view revision (never resets across reconnects).
     pub fn view_revision(&self) -> u64 {
-        self.view.read().unwrap().revision()
+        self.view.read().revision()
     }
 
     /// Channels in server preorder.
     pub fn channels(&self) -> Vec<ChannelInfo> {
-        self.view.read().unwrap().channels()
+        self.view.read().channels()
     }
 
     /// Look up one channel by id.
     pub fn channel(&self, id: u64) -> Option<ChannelInfo> {
-        self.view.read().unwrap().channel(id)
+        self.view.read().channel(id)
     }
 
     /// Direct children of `parent_id` (`0` for top-level), in server sibling order.
     pub fn children(&self, parent_id: u64) -> Vec<ChannelInfo> {
-        self.view.read().unwrap().children(parent_id)
+        self.view.read().children(parent_id)
     }
 
     /// Path from the root to `id` (root first, target last); empty for an unknown channel.
     pub fn channel_path(&self, id: u64) -> Vec<ChannelInfo> {
-        self.view.read().unwrap().path(id)
+        self.view.read().path(id)
     }
 
     /// All known online clients in the view roster, sorted by `id`.
@@ -866,12 +859,12 @@ impl Client {
 
     /// All known online clients in a channel, sorted by `id`.
     pub fn clients_in(&self, channel_id: u64) -> Vec<ClientInfo> {
-        self.view.read().unwrap().clients_in(channel_id)
+        self.view.read().clients_in(channel_id)
     }
 
     /// This client's roster entry.
     pub fn self_client(&self) -> Option<ClientInfo> {
-        self.view.read().unwrap().self_client()
+        self.view.read().self_client()
     }
 
     /// Server group definitions pushed by the server, in server row order.
@@ -908,7 +901,6 @@ impl Client {
     pub fn permission_value(&self, permission_id: u32) -> Option<i32> {
         self.inner
             .lock()
-            .unwrap()
             .own_permissions
             .get(&permission_id)
             .copied()
@@ -916,21 +908,21 @@ impl Client {
 
     /// What this connection has carried so far, per direction and class.
     pub fn traffic_snapshot(&self) -> TrafficSnapshot {
-        self.handler.lock().unwrap().traffic_snapshot()
+        self.handler.lock().traffic_snapshot()
     }
 
     /// The keepalive round-trip time, or `None` when not connected or before the first pong.
     pub fn round_trip(&self) -> Option<RoundTrip> {
-        if self.inner.lock().unwrap().status != ClientStatus::Connected {
+        if self.inner.lock().status != ClientStatus::Connected {
             return None;
         }
-        self.handler.lock().unwrap().round_trip()
+        self.handler.lock().round_trip()
     }
 
     /// Estimated server-to-client packet loss fractions (`0.0..=1.0`) over the
     /// trailing 60-second window, or `None` until S2C sequence samples arrive.
     pub fn packet_loss(&self) -> Option<PacketLoss> {
-        self.handler.lock().unwrap().packet_loss()
+        self.handler.lock().packet_loss()
     }
 
     // ---- Connection -----------------------------------------------------------
@@ -972,7 +964,7 @@ impl Client {
             trace,
             deferred_connect_wakers,
         ) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             inner.stopped = true;
             inner.disconnect_seq = inner.disconnect_seq.wrapping_add(1);
             if let Some(ref attempt_abort) = inner.attempt_abort {
@@ -1007,17 +999,13 @@ impl Client {
                     inner.current_attempt_is_reconnect = false;
                     inner.connection_epoch = inner.connection_epoch.wrapping_add(1);
                     if was_connecting {
-                        let client_ek_pending =
-                            self.handler.lock().unwrap().client_ek_pending();
+                        let client_ek_pending = self.handler.lock().client_ek_pending();
                         inner.emit_attempt_failed(&Error::NotConnected, client_ek_pending);
                     }
                     // Defer waking `connect()` until goodbye, socket close, and `Disconnected`
                     // listeners finish, so `connect_once()` never closes the socket mid-goodbye.
-                    let deferred_connect_wakers: Vec<oneshot::Sender<Result<(), Error>>> = inner
-                        .connected_wakers
-                        .drain(..)
-                        .map(|(_, w)| w)
-                        .collect();
+                    let deferred_connect_wakers: Vec<oneshot::Sender<Result<(), Error>>> =
+                        inner.connected_wakers.drain(..).map(|(_, w)| w).collect();
                     let (leaving_tx, leaving_rx) = watch::channel(false);
                     inner.leaving = Some(leaving_rx);
                     let goodbye_rx = if holds_session {
@@ -1092,7 +1080,8 @@ impl Client {
                 if let Some(tx) = self.tx.take() {
                     let _ = tx.send(true);
                 }
-                if let Ok(mut inner) = self.inner.lock() {
+                {
+                    let mut inner = self.inner.lock();
                     inner.leaving = None;
                     inner.goodbye_answered = None;
                 }
@@ -1112,10 +1101,7 @@ impl Client {
         self.logger.info("disconnecting from server", &[]);
 
         if holds_session {
-            let reason_msg = options
-                .reason_message
-                .as_deref()
-                .unwrap_or("Shutdown");
+            let reason_msg = options.reason_message.as_deref().unwrap_or("Shutdown");
             let reason_id = (Reason::Disconnect as i32).to_string();
             let line = crate::core::command::build_command_ordered(
                 "clientdisconnect",
@@ -1129,18 +1115,16 @@ impl Client {
             let goodbye_started = Instant::now();
 
             let can_send_goodbye = !options.signal.as_ref().is_some_and(AbortSignal::is_aborted)
-                && self.inner.lock().unwrap().can_send(&self.handler, true);
+                && self.inner.lock().can_send(&self.handler, true);
             let acknowledged = if !can_send_goodbye {
                 false
             } else {
-                let (rc, mut cmd_rx) = self.inner.lock().unwrap().cmd_track.register_command(&line);
+                let (rc, mut cmd_rx) = self.inner.lock().cmd_track.register_command(&line);
                 let line_with_rc = crate::client::command_tracker::append_return_code(&line, rc);
                 // Bypass throttle and line/command middleware so the goodbye goes out immediately.
-                self.handler.lock().unwrap().send_packet(
-                    PacketType::Command,
-                    line_with_rc.into_bytes(),
-                    0,
-                );
+                self.handler
+                    .lock()
+                    .send_packet(PacketType::Command, line_with_rc.into_bytes(), 0);
 
                 let sleep = tokio::time::sleep(Duration::from_millis(DISCONNECT_TIMEOUT_MS));
                 let ack = match (goodbye_rx, options.signal.as_ref()) {
@@ -1176,11 +1160,11 @@ impl Client {
                         }
                     }
                 };
-                self.inner.lock().unwrap().cmd_track.unregister(rc);
+                self.inner.lock().cmd_track.unregister(rc);
                 ack
             };
 
-            self.inner.lock().unwrap().goodbye_answered = None;
+            self.inner.lock().goodbye_answered = None;
             let duration_ms = goodbye_started.elapsed().as_secs_f64() * 1000.0;
             call_hook(
                 trace.as_ref().and_then(|t| t.disconnect_done.as_ref()),
@@ -1191,17 +1175,17 @@ impl Client {
             );
         }
 
-        self.handler.lock().unwrap().close();
+        self.handler.lock().close();
         {
             let (dummy_close_tx, _) = mpsc::unbounded_channel();
-            self.inner.lock().unwrap().close_tx = dummy_close_tx;
+            self.inner.lock().close_tx = dummy_close_tx;
         }
-        let handler_handle = self.handler.lock().unwrap().take_handle();
+        let handler_handle = self.handler.lock().take_handle();
         if let Some(h) = handler_handle {
             let _ = h.await;
         }
 
-        let bg_handle = self._bg_task.lock().unwrap().take();
+        let bg_handle = self._bg_task.lock().take();
         if let Some(handle) = bg_handle {
             let _ = handle.await;
         }
@@ -1213,9 +1197,9 @@ impl Client {
         // Transition view to Stale and emit session_end / Disconnected AFTER the socket and
         // inbound loop have stopped so no late `notifyclientleftview` mutates the Stale view.
         let done_rx = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             inner.defer_events = true;
-            inner.view.write().unwrap().end(None);
+            inner.view.write().end(None);
             inner.announce_view_changed();
             inner.reset_session_metadata();
             inner.cmd_track.reset(Error::NotConnected);
@@ -1240,7 +1224,7 @@ impl Client {
 
     pub async fn wait_connected(&self, signal: Option<&AbortSignal>) -> Result<(), Error> {
         let (mut rx, _guard) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             if inner.status == ClientStatus::Connected {
                 return Ok(());
             }
@@ -1277,7 +1261,7 @@ impl Client {
             ));
         }
         let (mut rx, _guard) = {
-            let mut view = self.view.write().unwrap();
+            let mut view = self.view.write();
             match view.status() {
                 ViewStatus::Live => return Ok(()),
                 ViewStatus::Stale => return Err(view.ended_error()),
@@ -1309,7 +1293,7 @@ impl Client {
 
     /// Called by handshake when the server acknowledges our connection.
     pub fn mark_connected(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         inner.mark_connected();
     }
 
@@ -1335,17 +1319,14 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if let Ok(handler) = self.handler.lock() {
-            handler.close();
+        self.handler.lock().close();
+        let mut inner = self.inner.lock();
+        inner.stopped = true;
+        if let Some(cancel_tx) = inner.reconnect_cancel_tx.take() {
+            let _ = cancel_tx.send(true);
         }
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.stopped = true;
-            if let Some(cancel_tx) = inner.reconnect_cancel_tx.take() {
-                let _ = cancel_tx.send(true);
-            }
-            let (dummy_close_tx, _) = mpsc::unbounded_channel();
-            inner.close_tx = dummy_close_tx;
-        }
+        let (dummy_close_tx, _) = mpsc::unbounded_channel();
+        inner.close_tx = dummy_close_tx;
     }
 }
 

@@ -573,7 +573,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            crate::client::command_tracker::append_return_code(&trimmed_wire, i32::MAX).len() < MAX_PAYLOAD_BYTES
+            crate::client::command_tracker::append_return_code(&trimmed_wire, i32::MAX).len()
+                < MAX_PAYLOAD_BYTES
         );
         let Some(InboundMessage::CommandsListAck(trimmed_decoded)) =
             parse_inbound_message(COMMANDS_PLUGIN, &trimmed_json)
@@ -601,7 +602,10 @@ mod tests {
             Some(65535),
         )
         .unwrap();
-        assert!(crate::client::command_tracker::append_return_code(&wire, i32::MAX).len() < MAX_PAYLOAD_BYTES);
+        assert!(
+            crate::client::command_tracker::append_return_code(&wire, i32::MAX).len()
+                < MAX_PAYLOAD_BYTES
+        );
         let Some(InboundMessage::IdentityAnnounceAck(decoded)) =
             parse_inbound_message(IDENTITY_PLUGIN, &ack)
         else {

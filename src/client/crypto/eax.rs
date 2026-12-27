@@ -35,7 +35,7 @@ fn shift_left_1(b: &[u8; BLOCK_SIZE]) -> [u8; BLOCK_SIZE] {
 
 #[allow(non_snake_case)]
 fn generate_subkeys(key: &[u8; BLOCK_SIZE]) -> ([u8; BLOCK_SIZE], [u8; BLOCK_SIZE]) {
-    let cipher = Aes128::new_from_slice(key).unwrap();
+    let cipher = Aes128::new(key.into());
     let zero = [0u8; BLOCK_SIZE];
     let mut L = zero;
     cipher.encrypt_block((&mut L).into());
@@ -59,19 +59,17 @@ fn generate_subkeys(key: &[u8; BLOCK_SIZE]) -> ([u8; BLOCK_SIZE], [u8; BLOCK_SIZ
     (K1, K2)
 }
 
-fn aes_ctr(key: &[u8; BLOCK_SIZE], iv: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut cipher = Ctr128BE::<Aes128>::new_from_slices(key, iv).unwrap();
+fn aes_ctr(key: &[u8; BLOCK_SIZE], iv: &[u8; BLOCK_SIZE], data: &[u8]) -> Vec<u8> {
+    let mut cipher = Ctr128BE::<Aes128>::new(key.into(), iv.into());
     let mut result = data.to_vec();
     cipher.apply_keystream(&mut result);
     result
 }
 
-pub fn aes_cmac(key: &[u8], message: &[u8]) -> Vec<u8> {
-    assert_eq!(key.len(), BLOCK_SIZE);
-    let key_arr: [u8; BLOCK_SIZE] = key.try_into().unwrap();
+fn aes_cmac_block(key: &[u8; BLOCK_SIZE], message: &[u8]) -> [u8; BLOCK_SIZE] {
     #[allow(non_snake_case)]
-    let (K1, K2) = generate_subkeys(&key_arr);
-    let cipher = Aes128::new_from_slice(key).unwrap();
+    let (K1, K2) = generate_subkeys(key);
+    let cipher = Aes128::new(key.into());
 
     let n = std::cmp::max(1, (message.len() + BLOCK_SIZE - 1) / BLOCK_SIZE);
     let last_block_complete = !message.is_empty() && message.len() % BLOCK_SIZE == 0;
@@ -79,10 +77,13 @@ pub fn aes_cmac(key: &[u8], message: &[u8]) -> Vec<u8> {
     #[allow(non_snake_case)]
     let mut X = [0u8; BLOCK_SIZE];
 
-    for i in 0..n.saturating_sub(1) {
-        let block = &message[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
-        let block_arr: [u8; BLOCK_SIZE] = block.try_into().unwrap();
-        X = xor_block(&X, &block_arr);
+    for block in message
+        .as_chunks::<BLOCK_SIZE>()
+        .0
+        .iter()
+        .take(n.saturating_sub(1))
+    {
+        X = xor_block(&X, block);
         cipher.encrypt_block((&mut X).into());
     }
 
@@ -103,15 +104,21 @@ pub fn aes_cmac(key: &[u8], message: &[u8]) -> Vec<u8> {
     X = xor_block(&X, &mn);
     cipher.encrypt_block((&mut X).into());
 
-    X.to_vec()
+    X
+}
+
+pub fn aes_cmac(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let key_arr: [u8; BLOCK_SIZE] = key
+        .try_into()
+        .expect("aes_cmac requires a 16-byte AES-128 key");
+    aes_cmac_block(&key_arr, message).to_vec()
 }
 
 fn cmac_with_tag(key: &[u8; BLOCK_SIZE], tag_byte: u8, data: &[u8]) -> [u8; BLOCK_SIZE] {
     let mut input = vec![0u8; BLOCK_SIZE + data.len()];
     input[BLOCK_SIZE - 1] = tag_byte;
     input[BLOCK_SIZE..].copy_from_slice(data);
-    let result = aes_cmac(key, &input);
-    result.try_into().unwrap()
+    aes_cmac_block(key, &input)
 }
 
 /// AES-EAX AEAD (64-bit tag, AES-128).

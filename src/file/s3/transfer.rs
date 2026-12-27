@@ -8,12 +8,13 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use base64::Engine as _;
 use bytes::Bytes;
 use futures_core::Stream;
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::Client;
@@ -21,11 +22,11 @@ use crate::Error;
 use crate::core::command::{build_command_ordered, build_command_rows};
 use crate::core::errors::{S3TransferError, S3TransferStage, S3UnsupportedError};
 use crate::core::helpers::hash_password;
-use crate::file::classic::transfer::{DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES, TransferProgressCallback};
 use crate::core::types::{
     AbortSignal, CompleteS3UploadOptions, FileTransferProgress, S3FileDownloadInfo, S3FileEntry,
     S3FileOptions, S3FileRename, S3FileUploadInfo, S3UploadResult,
 };
+use crate::file::classic::transfer::{DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES, TransferProgressCallback};
 
 use super::avatars::{
     S3AvatarOptions, download_channel_zero_s3, remove_s3_avatar, remove_s3_icon, s3_avatar_path,
@@ -356,7 +357,8 @@ fn is_valid_iso_timestamp(s: &str) -> bool {
         return false;
     }
     let digits = |slice: &[u8]| !slice.is_empty() && slice.iter().all(|c| c.is_ascii_digit());
-    if !(digits(&b[0..4]) && b[4] == b'-' && digits(&b[5..7]) && b[7] == b'-' && digits(&b[8..10])) {
+    if !(digits(&b[0..4]) && b[4] == b'-' && digits(&b[5..7]) && b[7] == b'-' && digits(&b[8..10]))
+    {
         return false;
     }
     let month: u32 = s[5..7].parse().unwrap_or(0);
@@ -370,7 +372,12 @@ fn is_valid_iso_timestamp(s: &str) -> bool {
     if b.len() < 19 || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') {
         return false;
     }
-    if !(digits(&b[11..13]) && b[13] == b':' && digits(&b[14..16]) && b[16] == b':' && digits(&b[17..19])) {
+    if !(digits(&b[11..13])
+        && b[13] == b':'
+        && digits(&b[14..16])
+        && b[16] == b':'
+        && digits(&b[17..19]))
+    {
         return false;
     }
     let hour: u32 = s[11..13].parse().unwrap_or(99);
@@ -396,8 +403,14 @@ fn is_valid_iso_timestamp(s: &str) -> bool {
         && rest[3] == b':'
         && digits(&rest[4..6])
     {
-        let tz_h: u32 = std::str::from_utf8(&rest[1..3]).unwrap_or("99").parse().unwrap_or(99);
-        let tz_m: u32 = std::str::from_utf8(&rest[4..6]).unwrap_or("99").parse().unwrap_or(99);
+        let tz_h: u32 = std::str::from_utf8(&rest[1..3])
+            .unwrap_or("99")
+            .parse()
+            .unwrap_or(99);
+        let tz_m: u32 = std::str::from_utf8(&rest[4..6])
+            .unwrap_or("99")
+            .parse()
+            .unwrap_or(99);
         return tz_h <= 23 && tz_m <= 59;
     }
     false
@@ -890,11 +903,7 @@ async fn send_http_request(
             None => format!("{what} refused a redirect from the storage"),
         };
         return Err(Error::S3Transfer(S3TransferError::new(
-            stage,
-            msg,
-            status,
-            None,
-            None,
+            stage, msg, status, None, None,
         )));
     }
     Ok(response)
@@ -920,7 +929,7 @@ impl<R: AsyncRead + Unpin> ExactSizeReaderStream<R> {
     fn record_err(&mut self, msg: String) {
         self.done = true;
         self.pending_final = None;
-        let mut slot = self.body_error.lock().unwrap();
+        let mut slot = self.body_error.lock();
         if slot.is_none() {
             *slot = Some(Error::S3Transfer(S3TransferError::new(
                 S3TransferStage::Upload,
@@ -956,7 +965,10 @@ impl<R: AsyncRead + Unpin> Stream for ExactSizeReaderStream<R> {
                     Poll::Ready(Ok(())) => {
                         if probe_buf.filled().is_empty() {
                             this.done = true;
-                            let final_chunk = this.pending_final.take().unwrap();
+                            let final_chunk = this
+                                .pending_final
+                                .take()
+                                .expect("pending_final was verified Some before EOF probe");
                             this.sent = this.expected;
                             if let Some(ref cb) = this.on_progress {
                                 cb(FileTransferProgress {
@@ -1158,13 +1170,13 @@ pub async fn upload_s3_file_data_stream<R: AsyncRead + Unpin + Send + 'static>(
             if options.signal.as_ref().is_some_and(AbortSignal::is_aborted) {
                 return Err(err);
             }
-            if let Some(stream_err) = body_error.lock().unwrap().take() {
+            if let Some(stream_err) = body_error.lock().take() {
                 return Err(stream_err);
             }
             return Err(err);
         }
     };
-    if let Some(stream_err) = body_error.lock().unwrap().take() {
+    if let Some(stream_err) = body_error.lock().take() {
         return Err(stream_err);
     }
     if !response.status().is_success() {
@@ -2134,13 +2146,10 @@ mod tests {
             path: "/b.bin".into(),
             url: "http://127.0.0.1:9/bucket/b.bin?X-Amz-Signature=SECRET_B".into(),
         };
-        let dl_err = download_s3_file_data(
-            &dl_http,
-            &mut Vec::new(),
-            &S3DownloadDataOptions::default(),
-        )
-        .await
-        .expect_err("download over http must be refused by default");
+        let dl_err =
+            download_s3_file_data(&dl_http, &mut Vec::new(), &S3DownloadDataOptions::default())
+                .await
+                .expect_err("download over http must be refused by default");
         match dl_err {
             Error::S3Transfer(e) => {
                 assert_eq!(e.stage, S3TransferStage::Download);
@@ -2284,19 +2293,20 @@ mod tests {
         let opts = S3TransferOptions {
             allow_insecure_http: Some(true),
             on_progress: Some(Arc::new(move |p| {
-                progress_cb.lock().unwrap().push(p);
+                progress_cb.lock().push(p);
             })),
             ..Default::default()
         };
-        let res = upload_s3_file_data_stream(&info, std::io::Cursor::new(b"hello world".to_vec()), &opts)
-            .await
-            .unwrap();
+        let res =
+            upload_s3_file_data_stream(&info, std::io::Cursor::new(b"hello world".to_vec()), &opts)
+                .await
+                .unwrap();
         assert_eq!(res.etag.as_deref(), Some("\"stream-etag\""));
         let captured = req_task.await.unwrap();
         assert!(captured.to_ascii_lowercase().contains("content-length: 11"));
         assert!(captured.ends_with("hello world"));
         assert_eq!(
-            progress.lock().unwrap().last().copied(),
+            progress.lock().last().copied(),
             Some(FileTransferProgress {
                 transferred_bytes: 11,
                 total_bytes: 11,
@@ -2304,10 +2314,8 @@ mod tests {
         );
 
         // 2. Too-short stream fails with S3TransferError.
-        let (url_short, task_short) = spawn_http_mock(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
-        )
-        .await;
+        let (url_short, task_short) =
+            spawn_http_mock(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()).await;
         let short_info = S3FileUploadInfo {
             channel_id: 2,
             path: "/short.bin".into(),
@@ -2331,10 +2339,8 @@ mod tests {
         ));
 
         // 3. Too-long stream fails with S3TransferError.
-        let (url_long, task_long) = spawn_http_mock(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
-        )
-        .await;
+        let (url_long, task_long) =
+            spawn_http_mock(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()).await;
         let long_info = S3FileUploadInfo {
             channel_id: 2,
             path: "/long.bin".into(),
@@ -2378,10 +2384,8 @@ mod tests {
         assert_eq!(zero_res.etag.as_deref(), Some("\"zero-etag\""));
         let _ = task_zero_ok.await;
 
-        let (url_zero_over, task_zero_over) = spawn_http_mock(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
-        )
-        .await;
+        let (url_zero_over, task_zero_over) =
+            spawn_http_mock(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()).await;
         let zero_over_info = S3FileUploadInfo {
             channel_id: 2,
             path: "/empty-over.bin".into(),
@@ -2405,10 +2409,8 @@ mod tests {
         ));
 
         // 5. Exact chunk-boundary oversized stream (64 KiB + 1 byte) must fail instead of silently truncating.
-        let (url_boundary, task_boundary) = spawn_http_mock(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
-        )
-        .await;
+        let (url_boundary, task_boundary) =
+            spawn_http_mock(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()).await;
         let boundary_info = S3FileUploadInfo {
             channel_id: 2,
             path: "/boundary.bin".into(),
@@ -2469,9 +2471,8 @@ mod tests {
     async fn custom_reqwest_client_that_follows_redirects_still_fails_redirect_check() {
         let (target_url, target_task) =
             spawn_http_mock(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()).await;
-        let redirect_resp = format!(
-            "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\n\r\n"
-        );
+        let redirect_resp =
+            format!("HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\n\r\n");
         let (redir_url, redir_task) = spawn_http_mock(redirect_resp.into_bytes()).await;
         let info = S3FileDownloadInfo {
             channel_id: 1,

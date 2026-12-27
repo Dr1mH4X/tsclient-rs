@@ -91,9 +91,9 @@ pub fn response_spec(command: &str) -> Option<ResponseSpec> {
             None,
             false,
         )),
-        "clientsetserverquerylogin" => {
-            Some(ResponseSpec::inline(&["notifyclientserverqueryloginpassword"]))
-        }
+        "clientsetserverquerylogin" => Some(ResponseSpec::inline(&[
+            "notifyclientserverqueryloginpassword",
+        ])),
         "clientpermlist" => Some(ResponseSpec::inline(&["notifyclientpermlist"])),
         "complainlist" => Some(ResponseSpec::inline(&["notifycomplainlist"])),
         "getconnectioninfo" => Some(ResponseSpec::correlated(

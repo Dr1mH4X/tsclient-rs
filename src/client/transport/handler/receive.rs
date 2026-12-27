@@ -1,7 +1,9 @@
 //! Inbound UDP datagram decryption, replay/generation windows, fragmentation reassembly, and ACK/Ping handling.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
+
+use parking_lot::Mutex;
 
 use crate::core::types::Logger;
 
@@ -40,14 +42,11 @@ pub(super) fn handle_raw_packet(
     deliver_packets(on_packet, packets);
 }
 
-pub(super) fn deliver_packets(
-    on_packet: &Arc<Mutex<Option<OnPacket>>>,
-    packets: Vec<Packet>,
-) {
+pub(super) fn deliver_packets(on_packet: &Arc<Mutex<Option<OnPacket>>>, packets: Vec<Packet>) {
     if packets.is_empty() {
         return;
     }
-    let mut cb = on_packet.lock().unwrap();
+    let mut cb = on_packet.lock();
     if let Some(ref mut f) = *cb {
         for pkt in packets {
             f(pkt);
@@ -318,12 +317,7 @@ fn send_pong(c: &mut HandlerCore, p_id: u16, dummy_used: bool) {
     }
 }
 
-fn handle_packet_queue(
-    c: &mut HandlerCore,
-    p: Packet,
-    p_type: PacketType,
-    out: &mut Vec<Packet>,
-) {
+fn handle_packet_queue(c: &mut HandlerCore, p: Packet, p_type: PacketType, out: &mut Vec<Packet>) {
     if p_type != PacketType::Command && p_type != PacketType::CommandLow {
         out.push(p);
         return;

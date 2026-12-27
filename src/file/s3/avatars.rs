@@ -7,11 +7,11 @@ use crate::core::command::{CommandOptions, build_command_ordered};
 use crate::core::errors::S3TransferError;
 use crate::core::types::S3FileOptions;
 
-use crate::core::api::{avatar_file_name, icon_file_name, icon_id_of, md5_hex};
 use super::transfer::{
     DownloadS3FileOptions, S3TransferOptions, UploadS3FileOptions, assert_s3, delete_s3_file,
     download_s3_file, upload_s3_file,
 };
+use crate::core::api::{avatar_file_name, icon_file_name, icon_id_of, md5_hex};
 
 /// Options for TeamSpeak 6 S3 avatar and icon transfers.
 #[derive(Debug, Clone, Default)]

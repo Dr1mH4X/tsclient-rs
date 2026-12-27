@@ -1178,21 +1178,37 @@ impl PropertyName {
             Self::VirtualServerDefaultServerGroup => "virtualserver_default_server_group",
             Self::VirtualServerDefaultChannelGroup => "virtualserver_default_channel_group",
             Self::VirtualServerFlagPassword => "virtualserver_flag_password",
-            Self::VirtualServerDefaultChannelAdminGroup => "virtualserver_default_channel_admin_group",
-            Self::VirtualServerMaxDownloadTotalBandwidth => "virtualserver_max_download_total_bandwidth",
-            Self::VirtualServerMaxUploadTotalBandwidth => "virtualserver_max_upload_total_bandwidth",
+            Self::VirtualServerDefaultChannelAdminGroup => {
+                "virtualserver_default_channel_admin_group"
+            }
+            Self::VirtualServerMaxDownloadTotalBandwidth => {
+                "virtualserver_max_download_total_bandwidth"
+            }
+            Self::VirtualServerMaxUploadTotalBandwidth => {
+                "virtualserver_max_upload_total_bandwidth"
+            }
             Self::VirtualServerHostBannerURL => "virtualserver_hostbanner_url",
             Self::VirtualServerHostBannerGFXURL => "virtualserver_hostbanner_gfx_url",
             Self::VirtualServerHostBannerGFXInterval => "virtualserver_hostbanner_gfx_interval",
             Self::VirtualServerComplainAutoBanCount => "virtualserver_complain_autoban_count",
             Self::VirtualServerComplainAutoBanTime => "virtualserver_complain_autoban_time",
             Self::VirtualServerComplainRemoveTime => "virtualserver_complain_remove_time",
-            Self::VirtualServerMinClientsInChannelBeforeForcedSilence => "virtualserver_min_clients_in_channel_before_forced_silence",
-            Self::VirtualServerPrioritySpeakerDimmModificator => "virtualserver_priority_speaker_dimm_modificator",
+            Self::VirtualServerMinClientsInChannelBeforeForcedSilence => {
+                "virtualserver_min_clients_in_channel_before_forced_silence"
+            }
+            Self::VirtualServerPrioritySpeakerDimmModificator => {
+                "virtualserver_priority_speaker_dimm_modificator"
+            }
             Self::VirtualServerID => "virtualserver_id",
-            Self::VirtualServerAntiFloodPointsTickReduce => "virtualserver_antiflood_points_tick_reduce",
-            Self::VirtualServerAntiFloodPointsNeededCommandBlock => "virtualserver_antiflood_points_needed_command_block",
-            Self::VirtualServerAntiFloodPointsNeededIPBlock => "virtualserver_antiflood_points_needed_ip_block",
+            Self::VirtualServerAntiFloodPointsTickReduce => {
+                "virtualserver_antiflood_points_tick_reduce"
+            }
+            Self::VirtualServerAntiFloodPointsNeededCommandBlock => {
+                "virtualserver_antiflood_points_needed_command_block"
+            }
+            Self::VirtualServerAntiFloodPointsNeededIPBlock => {
+                "virtualserver_antiflood_points_needed_ip_block"
+            }
             Self::VirtualServerClientConnections => "virtualserver_client_connections",
             Self::VirtualServerQueryClientConnections => "virtualserver_query_client_connections",
             Self::VirtualServerHostButtonTooltip => "virtualserver_hostbutton_tooltip",
@@ -1208,7 +1224,9 @@ impl PropertyName {
             Self::VirtualServerPort => "virtualserver_port",
             Self::VirtualServerAutoStart => "virtualserver_autostart",
             Self::VirtualServerMachineID => "virtualserver_machine_id",
-            Self::VirtualServerNeededIdentitySecurityLevel => "virtualserver_needed_identity_security_level",
+            Self::VirtualServerNeededIdentitySecurityLevel => {
+                "virtualserver_needed_identity_security_level"
+            }
             Self::VirtualServerLogClient => "virtualserver_log_client",
             Self::VirtualServerLogQuery => "virtualserver_log_query",
             Self::VirtualServerLogChannel => "virtualserver_log_channel",
@@ -1220,7 +1238,9 @@ impl PropertyName {
             Self::VirtualServerIconID => "virtualserver_icon_id",
             Self::VirtualServerReservedSlots => "virtualserver_reserved_slots",
             Self::VirtualServerTotalPacketLossSpeech => "virtualserver_total_packetloss_speech",
-            Self::VirtualServerTotalPacketLossKeepAlive => "virtualserver_total_packetloss_keepalive",
+            Self::VirtualServerTotalPacketLossKeepAlive => {
+                "virtualserver_total_packetloss_keepalive"
+            }
             Self::VirtualServerTotalPacketLossControl => "virtualserver_total_packetloss_control",
             Self::VirtualServerTotalPacketLossTotal => "virtualserver_total_packetloss_total",
             Self::VirtualServerTotalPing => "virtualserver_total_ping",
@@ -1228,18 +1248,28 @@ impl PropertyName {
             Self::VirtualServerWebListEnabled => "virtualserver_weblist_enabled",
             Self::VirtualServerAskForPrivilegeKey => "virtualserver_ask_for_privilegekey",
             Self::VirtualServerHostBannerMode => "virtualserver_hostbanner_mode",
-            Self::VirtualServerChannelTempDeleteDelayDefault => "virtualserver_channel_temp_delete_delay_default",
+            Self::VirtualServerChannelTempDeleteDelayDefault => {
+                "virtualserver_channel_temp_delete_delay_default"
+            }
             Self::VirtualServerMinAndroidVersion => "virtualserver_min_android_version",
             Self::VirtualServerMinIOSVersion => "virtualserver_min_ios_version",
             Self::VirtualServerNickname => "virtualserver_nickname",
-            Self::VirtualServerAntiFloodPointsNeededPluginBlock => "virtualserver_antiflood_points_needed_plugin_block",
+            Self::VirtualServerAntiFloodPointsNeededPluginBlock => {
+                "virtualserver_antiflood_points_needed_plugin_block"
+            }
             Self::VirtualServerCapabilityExtensions => "virtualserver_capability_extensions",
             Self::VirtualServerFileStorageClass => "virtualserver_file_storage_class",
             Self::VirtualServerStatus => "virtualserver_status",
             Self::ConnectionFileTransferBandwidthSent => "connection_filetransfer_bandwidth_sent",
-            Self::ConnectionFileTransferBandwidthReceived => "connection_filetransfer_bandwidth_received",
-            Self::ConnectionFileTransferBytesSentTotal => "connection_filetransfer_bytes_sent_total",
-            Self::ConnectionFileTransferBytesReceivedTotal => "connection_filetransfer_bytes_received_total",
+            Self::ConnectionFileTransferBandwidthReceived => {
+                "connection_filetransfer_bandwidth_received"
+            }
+            Self::ConnectionFileTransferBytesSentTotal => {
+                "connection_filetransfer_bytes_sent_total"
+            }
+            Self::ConnectionFileTransferBytesReceivedTotal => {
+                "connection_filetransfer_bytes_received_total"
+            }
             Self::ConnectionPacketsSentSpeech => "connection_packets_sent_speech",
             Self::ConnectionBytesSentSpeech => "connection_bytes_sent_speech",
             Self::ConnectionPacketsReceivedSpeech => "connection_packets_received_speech",
@@ -1256,10 +1286,18 @@ impl PropertyName {
             Self::ConnectionBytesSentTotal => "connection_bytes_sent_total",
             Self::ConnectionPacketsReceivedTotal => "connection_packets_received_total",
             Self::ConnectionBytesReceivedTotal => "connection_bytes_received_total",
-            Self::ConnectionBandwidthSentLastSecondTotal => "connection_bandwidth_sent_last_second_total",
-            Self::ConnectionBandwidthSentLastMinuteTotal => "connection_bandwidth_sent_last_minute_total",
-            Self::ConnectionBandwidthReceivedLastSecondTotal => "connection_bandwidth_received_last_second_total",
-            Self::ConnectionBandwidthReceivedLastMinuteTotal => "connection_bandwidth_received_last_minute_total",
+            Self::ConnectionBandwidthSentLastSecondTotal => {
+                "connection_bandwidth_sent_last_second_total"
+            }
+            Self::ConnectionBandwidthSentLastMinuteTotal => {
+                "connection_bandwidth_sent_last_minute_total"
+            }
+            Self::ConnectionBandwidthReceivedLastSecondTotal => {
+                "connection_bandwidth_received_last_second_total"
+            }
+            Self::ConnectionBandwidthReceivedLastMinuteTotal => {
+                "connection_bandwidth_received_last_minute_total"
+            }
             Self::VirtualServerAddress => "virtualserver_address",
             Self::VirtualServerAdministrativeDomain => "virtualserver_administrative_domain",
             Self::VirtualServerCanonicalName => "virtualserver_canonical_name",
@@ -1272,19 +1310,37 @@ impl PropertyName {
             Self::VirtualServerVersionSign => "virtualserver_version_sign",
             Self::ServerInstanceDatabaseVersion => "serverinstance_database_version",
             Self::ServerInstanceFileTransferPort => "serverinstance_filetransfer_port",
-            Self::ServerInstanceMaxDownloadTotalBandwidth => "serverinstance_max_download_total_bandwidth",
-            Self::ServerInstanceMaxUploadTotalBandwidth => "serverinstance_max_upload_total_bandwidth",
+            Self::ServerInstanceMaxDownloadTotalBandwidth => {
+                "serverinstance_max_download_total_bandwidth"
+            }
+            Self::ServerInstanceMaxUploadTotalBandwidth => {
+                "serverinstance_max_upload_total_bandwidth"
+            }
             Self::ServerInstanceGuestServerQueryGroup => "serverinstance_guest_serverquery_group",
-            Self::ServerInstanceServerQueryFloodCommands => "serverinstance_serverquery_flood_commands",
+            Self::ServerInstanceServerQueryFloodCommands => {
+                "serverinstance_serverquery_flood_commands"
+            }
             Self::ServerInstanceServerQueryFloodTime => "serverinstance_serverquery_flood_time",
             Self::ServerInstanceServerQueryBanTime => "serverinstance_serverquery_ban_time",
-            Self::ServerInstanceTemplateServerAdminGroup => "serverinstance_template_serveradmin_group",
-            Self::ServerInstanceTemplateServerDefaultGroup => "serverinstance_template_serverdefault_group",
-            Self::ServerInstanceTemplateChannelAdminGroup => "serverinstance_template_channeladmin_group",
-            Self::ServerInstanceTemplateChannelDefaultGroup => "serverinstance_template_channeldefault_group",
+            Self::ServerInstanceTemplateServerAdminGroup => {
+                "serverinstance_template_serveradmin_group"
+            }
+            Self::ServerInstanceTemplateServerDefaultGroup => {
+                "serverinstance_template_serverdefault_group"
+            }
+            Self::ServerInstanceTemplateChannelAdminGroup => {
+                "serverinstance_template_channeladmin_group"
+            }
+            Self::ServerInstanceTemplateChannelDefaultGroup => {
+                "serverinstance_template_channeldefault_group"
+            }
             Self::ServerInstancePermissionsVersion => "serverinstance_permissions_version",
-            Self::ServerInstancePendingConnectionsPerIP => "serverinstance_pending_connections_per_ip",
-            Self::ServerInstanceServerQueryMaxConnectionsPerIP => "serverinstance_serverquery_max_connections_per_ip",
+            Self::ServerInstancePendingConnectionsPerIP => {
+                "serverinstance_pending_connections_per_ip"
+            }
+            Self::ServerInstanceServerQueryMaxConnectionsPerIP => {
+                "serverinstance_serverquery_max_connections_per_ip"
+            }
             Self::ServerInstanceMaxHomeBases => "serverinstance_max_homebases",
             Self::InstanceUptime => "instance_uptime",
             Self::HostTimestampUTC => "host_timestamp_utc",
@@ -1339,7 +1395,9 @@ impl PropertyName {
             Self::ClientIconID => "client_icon_id",
             Self::ClientIsChannelCommander => "client_is_channel_commander",
             Self::ClientCountry => "client_country",
-            Self::ClientChannelGroupInheritedChannelID => "client_channel_group_inherited_channel_id",
+            Self::ClientChannelGroupInheritedChannelID => {
+                "client_channel_group_inherited_channel_id"
+            }
             Self::ClientBadges => "client_badges",
             Self::ClientMyTeamSpeakID => "client_myteamspeak_id",
             Self::ClientIntegrations => "client_integrations",
@@ -1374,23 +1432,43 @@ impl PropertyName {
             "virtualserver_default_server_group" => Some(Self::VirtualServerDefaultServerGroup),
             "virtualserver_default_channel_group" => Some(Self::VirtualServerDefaultChannelGroup),
             "virtualserver_flag_password" => Some(Self::VirtualServerFlagPassword),
-            "virtualserver_default_channel_admin_group" => Some(Self::VirtualServerDefaultChannelAdminGroup),
-            "virtualserver_max_download_total_bandwidth" => Some(Self::VirtualServerMaxDownloadTotalBandwidth),
-            "virtualserver_max_upload_total_bandwidth" => Some(Self::VirtualServerMaxUploadTotalBandwidth),
+            "virtualserver_default_channel_admin_group" => {
+                Some(Self::VirtualServerDefaultChannelAdminGroup)
+            }
+            "virtualserver_max_download_total_bandwidth" => {
+                Some(Self::VirtualServerMaxDownloadTotalBandwidth)
+            }
+            "virtualserver_max_upload_total_bandwidth" => {
+                Some(Self::VirtualServerMaxUploadTotalBandwidth)
+            }
             "virtualserver_hostbanner_url" => Some(Self::VirtualServerHostBannerURL),
             "virtualserver_hostbanner_gfx_url" => Some(Self::VirtualServerHostBannerGFXURL),
-            "virtualserver_hostbanner_gfx_interval" => Some(Self::VirtualServerHostBannerGFXInterval),
+            "virtualserver_hostbanner_gfx_interval" => {
+                Some(Self::VirtualServerHostBannerGFXInterval)
+            }
             "virtualserver_complain_autoban_count" => Some(Self::VirtualServerComplainAutoBanCount),
             "virtualserver_complain_autoban_time" => Some(Self::VirtualServerComplainAutoBanTime),
             "virtualserver_complain_remove_time" => Some(Self::VirtualServerComplainRemoveTime),
-            "virtualserver_min_clients_in_channel_before_forced_silence" => Some(Self::VirtualServerMinClientsInChannelBeforeForcedSilence),
-            "virtualserver_priority_speaker_dimm_modificator" => Some(Self::VirtualServerPrioritySpeakerDimmModificator),
+            "virtualserver_min_clients_in_channel_before_forced_silence" => {
+                Some(Self::VirtualServerMinClientsInChannelBeforeForcedSilence)
+            }
+            "virtualserver_priority_speaker_dimm_modificator" => {
+                Some(Self::VirtualServerPrioritySpeakerDimmModificator)
+            }
             "virtualserver_id" => Some(Self::VirtualServerID),
-            "virtualserver_antiflood_points_tick_reduce" => Some(Self::VirtualServerAntiFloodPointsTickReduce),
-            "virtualserver_antiflood_points_needed_command_block" => Some(Self::VirtualServerAntiFloodPointsNeededCommandBlock),
-            "virtualserver_antiflood_points_needed_ip_block" => Some(Self::VirtualServerAntiFloodPointsNeededIPBlock),
+            "virtualserver_antiflood_points_tick_reduce" => {
+                Some(Self::VirtualServerAntiFloodPointsTickReduce)
+            }
+            "virtualserver_antiflood_points_needed_command_block" => {
+                Some(Self::VirtualServerAntiFloodPointsNeededCommandBlock)
+            }
+            "virtualserver_antiflood_points_needed_ip_block" => {
+                Some(Self::VirtualServerAntiFloodPointsNeededIPBlock)
+            }
             "virtualserver_client_connections" => Some(Self::VirtualServerClientConnections),
-            "virtualserver_query_client_connections" => Some(Self::VirtualServerQueryClientConnections),
+            "virtualserver_query_client_connections" => {
+                Some(Self::VirtualServerQueryClientConnections)
+            }
             "virtualserver_hostbutton_tooltip" => Some(Self::VirtualServerHostButtonTooltip),
             "virtualserver_hostbutton_url" => Some(Self::VirtualServerHostButtonURL),
             "virtualserver_hostbutton_gfx_url" => Some(Self::VirtualServerHostButtonGFXURL),
@@ -1404,7 +1482,9 @@ impl PropertyName {
             "virtualserver_port" => Some(Self::VirtualServerPort),
             "virtualserver_autostart" => Some(Self::VirtualServerAutoStart),
             "virtualserver_machine_id" => Some(Self::VirtualServerMachineID),
-            "virtualserver_needed_identity_security_level" => Some(Self::VirtualServerNeededIdentitySecurityLevel),
+            "virtualserver_needed_identity_security_level" => {
+                Some(Self::VirtualServerNeededIdentitySecurityLevel)
+            }
             "virtualserver_log_client" => Some(Self::VirtualServerLogClient),
             "virtualserver_log_query" => Some(Self::VirtualServerLogQuery),
             "virtualserver_log_channel" => Some(Self::VirtualServerLogChannel),
@@ -1415,34 +1495,54 @@ impl PropertyName {
             "virtualserver_name_phonetic" => Some(Self::VirtualServerNamePhonetic),
             "virtualserver_icon_id" => Some(Self::VirtualServerIconID),
             "virtualserver_reserved_slots" => Some(Self::VirtualServerReservedSlots),
-            "virtualserver_total_packetloss_speech" => Some(Self::VirtualServerTotalPacketLossSpeech),
-            "virtualserver_total_packetloss_keepalive" => Some(Self::VirtualServerTotalPacketLossKeepAlive),
-            "virtualserver_total_packetloss_control" => Some(Self::VirtualServerTotalPacketLossControl),
+            "virtualserver_total_packetloss_speech" => {
+                Some(Self::VirtualServerTotalPacketLossSpeech)
+            }
+            "virtualserver_total_packetloss_keepalive" => {
+                Some(Self::VirtualServerTotalPacketLossKeepAlive)
+            }
+            "virtualserver_total_packetloss_control" => {
+                Some(Self::VirtualServerTotalPacketLossControl)
+            }
             "virtualserver_total_packetloss_total" => Some(Self::VirtualServerTotalPacketLossTotal),
             "virtualserver_total_ping" => Some(Self::VirtualServerTotalPing),
             "virtualserver_ip" => Some(Self::VirtualServerIP),
             "virtualserver_weblist_enabled" => Some(Self::VirtualServerWebListEnabled),
             "virtualserver_ask_for_privilegekey" => Some(Self::VirtualServerAskForPrivilegeKey),
             "virtualserver_hostbanner_mode" => Some(Self::VirtualServerHostBannerMode),
-            "virtualserver_channel_temp_delete_delay_default" => Some(Self::VirtualServerChannelTempDeleteDelayDefault),
+            "virtualserver_channel_temp_delete_delay_default" => {
+                Some(Self::VirtualServerChannelTempDeleteDelayDefault)
+            }
             "virtualserver_min_android_version" => Some(Self::VirtualServerMinAndroidVersion),
             "virtualserver_min_ios_version" => Some(Self::VirtualServerMinIOSVersion),
             "virtualserver_nickname" => Some(Self::VirtualServerNickname),
-            "virtualserver_antiflood_points_needed_plugin_block" => Some(Self::VirtualServerAntiFloodPointsNeededPluginBlock),
+            "virtualserver_antiflood_points_needed_plugin_block" => {
+                Some(Self::VirtualServerAntiFloodPointsNeededPluginBlock)
+            }
             "virtualserver_capability_extensions" => Some(Self::VirtualServerCapabilityExtensions),
             "virtualserver_file_storage_class" => Some(Self::VirtualServerFileStorageClass),
             "virtualserver_status" => Some(Self::VirtualServerStatus),
-            "connection_filetransfer_bandwidth_sent" => Some(Self::ConnectionFileTransferBandwidthSent),
-            "connection_filetransfer_bandwidth_received" => Some(Self::ConnectionFileTransferBandwidthReceived),
-            "connection_filetransfer_bytes_sent_total" => Some(Self::ConnectionFileTransferBytesSentTotal),
-            "connection_filetransfer_bytes_received_total" => Some(Self::ConnectionFileTransferBytesReceivedTotal),
+            "connection_filetransfer_bandwidth_sent" => {
+                Some(Self::ConnectionFileTransferBandwidthSent)
+            }
+            "connection_filetransfer_bandwidth_received" => {
+                Some(Self::ConnectionFileTransferBandwidthReceived)
+            }
+            "connection_filetransfer_bytes_sent_total" => {
+                Some(Self::ConnectionFileTransferBytesSentTotal)
+            }
+            "connection_filetransfer_bytes_received_total" => {
+                Some(Self::ConnectionFileTransferBytesReceivedTotal)
+            }
             "connection_packets_sent_speech" => Some(Self::ConnectionPacketsSentSpeech),
             "connection_bytes_sent_speech" => Some(Self::ConnectionBytesSentSpeech),
             "connection_packets_received_speech" => Some(Self::ConnectionPacketsReceivedSpeech),
             "connection_bytes_received_speech" => Some(Self::ConnectionBytesReceivedSpeech),
             "connection_packets_sent_keepalive" => Some(Self::ConnectionPacketsSentKeepAlive),
             "connection_bytes_sent_keepalive" => Some(Self::ConnectionBytesSentKeepAlive),
-            "connection_packets_received_keepalive" => Some(Self::ConnectionPacketsReceivedKeepAlive),
+            "connection_packets_received_keepalive" => {
+                Some(Self::ConnectionPacketsReceivedKeepAlive)
+            }
             "connection_bytes_received_keepalive" => Some(Self::ConnectionBytesReceivedKeepAlive),
             "connection_packets_sent_control" => Some(Self::ConnectionPacketsSentControl),
             "connection_bytes_sent_control" => Some(Self::ConnectionBytesSentControl),
@@ -1452,10 +1552,18 @@ impl PropertyName {
             "connection_bytes_sent_total" => Some(Self::ConnectionBytesSentTotal),
             "connection_packets_received_total" => Some(Self::ConnectionPacketsReceivedTotal),
             "connection_bytes_received_total" => Some(Self::ConnectionBytesReceivedTotal),
-            "connection_bandwidth_sent_last_second_total" => Some(Self::ConnectionBandwidthSentLastSecondTotal),
-            "connection_bandwidth_sent_last_minute_total" => Some(Self::ConnectionBandwidthSentLastMinuteTotal),
-            "connection_bandwidth_received_last_second_total" => Some(Self::ConnectionBandwidthReceivedLastSecondTotal),
-            "connection_bandwidth_received_last_minute_total" => Some(Self::ConnectionBandwidthReceivedLastMinuteTotal),
+            "connection_bandwidth_sent_last_second_total" => {
+                Some(Self::ConnectionBandwidthSentLastSecondTotal)
+            }
+            "connection_bandwidth_sent_last_minute_total" => {
+                Some(Self::ConnectionBandwidthSentLastMinuteTotal)
+            }
+            "connection_bandwidth_received_last_second_total" => {
+                Some(Self::ConnectionBandwidthReceivedLastSecondTotal)
+            }
+            "connection_bandwidth_received_last_minute_total" => {
+                Some(Self::ConnectionBandwidthReceivedLastMinuteTotal)
+            }
             "virtualserver_address" => Some(Self::VirtualServerAddress),
             "virtualserver_administrative_domain" => Some(Self::VirtualServerAdministrativeDomain),
             "virtualserver_canonical_name" => Some(Self::VirtualServerCanonicalName),
@@ -1468,19 +1576,41 @@ impl PropertyName {
             "virtualserver_version_sign" => Some(Self::VirtualServerVersionSign),
             "serverinstance_database_version" => Some(Self::ServerInstanceDatabaseVersion),
             "serverinstance_filetransfer_port" => Some(Self::ServerInstanceFileTransferPort),
-            "serverinstance_max_download_total_bandwidth" => Some(Self::ServerInstanceMaxDownloadTotalBandwidth),
-            "serverinstance_max_upload_total_bandwidth" => Some(Self::ServerInstanceMaxUploadTotalBandwidth),
-            "serverinstance_guest_serverquery_group" => Some(Self::ServerInstanceGuestServerQueryGroup),
-            "serverinstance_serverquery_flood_commands" => Some(Self::ServerInstanceServerQueryFloodCommands),
-            "serverinstance_serverquery_flood_time" => Some(Self::ServerInstanceServerQueryFloodTime),
+            "serverinstance_max_download_total_bandwidth" => {
+                Some(Self::ServerInstanceMaxDownloadTotalBandwidth)
+            }
+            "serverinstance_max_upload_total_bandwidth" => {
+                Some(Self::ServerInstanceMaxUploadTotalBandwidth)
+            }
+            "serverinstance_guest_serverquery_group" => {
+                Some(Self::ServerInstanceGuestServerQueryGroup)
+            }
+            "serverinstance_serverquery_flood_commands" => {
+                Some(Self::ServerInstanceServerQueryFloodCommands)
+            }
+            "serverinstance_serverquery_flood_time" => {
+                Some(Self::ServerInstanceServerQueryFloodTime)
+            }
             "serverinstance_serverquery_ban_time" => Some(Self::ServerInstanceServerQueryBanTime),
-            "serverinstance_template_serveradmin_group" => Some(Self::ServerInstanceTemplateServerAdminGroup),
-            "serverinstance_template_serverdefault_group" => Some(Self::ServerInstanceTemplateServerDefaultGroup),
-            "serverinstance_template_channeladmin_group" => Some(Self::ServerInstanceTemplateChannelAdminGroup),
-            "serverinstance_template_channeldefault_group" => Some(Self::ServerInstanceTemplateChannelDefaultGroup),
+            "serverinstance_template_serveradmin_group" => {
+                Some(Self::ServerInstanceTemplateServerAdminGroup)
+            }
+            "serverinstance_template_serverdefault_group" => {
+                Some(Self::ServerInstanceTemplateServerDefaultGroup)
+            }
+            "serverinstance_template_channeladmin_group" => {
+                Some(Self::ServerInstanceTemplateChannelAdminGroup)
+            }
+            "serverinstance_template_channeldefault_group" => {
+                Some(Self::ServerInstanceTemplateChannelDefaultGroup)
+            }
             "serverinstance_permissions_version" => Some(Self::ServerInstancePermissionsVersion),
-            "serverinstance_pending_connections_per_ip" => Some(Self::ServerInstancePendingConnectionsPerIP),
-            "serverinstance_serverquery_max_connections_per_ip" => Some(Self::ServerInstanceServerQueryMaxConnectionsPerIP),
+            "serverinstance_pending_connections_per_ip" => {
+                Some(Self::ServerInstancePendingConnectionsPerIP)
+            }
+            "serverinstance_serverquery_max_connections_per_ip" => {
+                Some(Self::ServerInstanceServerQueryMaxConnectionsPerIP)
+            }
             "serverinstance_max_homebases" => Some(Self::ServerInstanceMaxHomeBases),
             "instance_uptime" => Some(Self::InstanceUptime),
             "host_timestamp_utc" => Some(Self::HostTimestampUTC),
@@ -1535,7 +1665,9 @@ impl PropertyName {
             "client_icon_id" => Some(Self::ClientIconID),
             "client_is_channel_commander" => Some(Self::ClientIsChannelCommander),
             "client_country" => Some(Self::ClientCountry),
-            "client_channel_group_inherited_channel_id" => Some(Self::ClientChannelGroupInheritedChannelID),
+            "client_channel_group_inherited_channel_id" => {
+                Some(Self::ClientChannelGroupInheritedChannelID)
+            }
             "client_badges" => Some(Self::ClientBadges),
             "client_myteamspeak_id" => Some(Self::ClientMyTeamSpeakID),
             "client_integrations" => Some(Self::ClientIntegrations),

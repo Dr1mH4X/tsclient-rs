@@ -682,10 +682,9 @@ pub(crate) async fn upload_file_data_internal_with_skip<R: AsyncRead + Unpin>(
         loop {
             let len = run_with_timeout_and_abort(
                 async {
-                    stream
-                        .read(&mut sink)
-                        .await
-                        .map_err(|e| crate::Error::FileTransfer(format!("upload close failed: {e}")))
+                    stream.read(&mut sink).await.map_err(|e| {
+                        crate::Error::FileTransfer(format!("upload close failed: {e}"))
+                    })
                 },
                 io_timeout_ms,
                 options.signal.as_ref(),
@@ -709,13 +708,12 @@ pub(crate) async fn upload_file_data_internal_with_skip<R: AsyncRead + Unpin>(
                     total: expected,
                 },
             );
-            call_hook(
-                options.trace.as_ref().and_then(|t| t.done.as_ref()),
-                || FileTransferDoneInfo {
+            call_hook(options.trace.as_ref().and_then(|t| t.done.as_ref()), || {
+                FileTransferDoneInfo {
                     bytes: transferred,
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                },
-            );
+                }
+            });
             Ok(())
         }
         Err(err) => {
@@ -883,13 +881,12 @@ pub(crate) async fn download_file_data_internal<W: AsyncWrite + Unpin>(
                     total: expected,
                 },
             );
-            call_hook(
-                options.trace.as_ref().and_then(|t| t.done.as_ref()),
-                || FileTransferDoneInfo {
+            call_hook(options.trace.as_ref().and_then(|t| t.done.as_ref()), || {
+                FileTransferDoneInfo {
                     bytes: transferred,
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                },
-            );
+                }
+            });
             Ok(())
         }
         Err(err) => {
@@ -979,7 +976,10 @@ pub fn build_ft_delete_file_with_password(
     }
     let common = vec![
         ("cid".to_string(), channel_id.to_string()),
-        ("cpw".to_string(), crate::core::helpers::hash_password(password)),
+        (
+            "cpw".to_string(),
+            crate::core::helpers::hash_password(password),
+        ),
     ];
     let rows: Vec<Vec<(String, String)>> = paths
         .iter()
@@ -1420,7 +1420,9 @@ mod tests {
             dial_start: Some({
                 let log = Arc::clone(log);
                 Arc::new(move |info: &FileTransferDialStartInfo| {
-                    log.lock().unwrap().push(format!("dial_start:{}", info.addr));
+                    log.lock()
+                        .unwrap()
+                        .push(format!("dial_start:{}", info.addr));
                 })
             }),
             dial_done: Some({

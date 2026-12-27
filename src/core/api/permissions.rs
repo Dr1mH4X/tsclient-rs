@@ -601,14 +601,16 @@ pub async fn get_own_permissions(
             .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
             .await?;
         if rows.len() != indexes.len() {
-            return Err(Error::NoData(crate::core::errors::NoDataError::with_message(
-                "permget",
-                format!(
-                    "permget answered {} of {} permissions",
-                    rows.len(),
-                    indexes.len()
+            return Err(Error::NoData(
+                crate::core::errors::NoDataError::with_message(
+                    "permget",
+                    format!(
+                        "permget answered {} of {} permissions",
+                        rows.len(),
+                        indexes.len()
+                    ),
                 ),
-            )));
+            ));
         }
         for (idx, row) in indexes.into_iter().zip(rows.iter()) {
             slots[idx] = Some(parse_own_permission(row)?);

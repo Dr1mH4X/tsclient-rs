@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use crate::core::command::request::{CommandLine, CommandOptions, CommandRequest, LineOptions};
 use crate::core::errors::Error;
@@ -26,7 +28,8 @@ pub type TypedCommandHandler = Arc<
     dyn Fn(
             CommandRequest,
             Option<CommandOptions>,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<HashMap<String, String>>, Error>> + Send>>
+        )
+            -> Pin<Box<dyn Future<Output = Result<Vec<HashMap<String, String>>, Error>> + Send>>
         + Send
         + Sync,
 >;
@@ -41,7 +44,8 @@ pub type LineSender = Arc<
     dyn Fn(
             CommandLine,
             LineOptions,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<HashMap<String, String>>, Error>> + Send>>
+        )
+            -> Pin<Box<dyn Future<Output = Result<Vec<HashMap<String, String>>, Error>> + Send>>
         + Send
         + Sync,
 >;
@@ -244,7 +248,7 @@ impl AbortSignal {
 
     /// Return the abort reason if aborted with an explicit reason.
     pub fn reason(&self) -> Option<String> {
-        self.reason.lock().ok().and_then(|r| r.clone())
+        self.reason.lock().clone()
     }
 
     pub async fn wait_for_abort(&self) {
@@ -261,11 +265,11 @@ impl AbortSignal {
 
     /// Abort the signal and attach an explicit reason string.
     pub fn abort_with_reason(&self, reason: impl Into<String>) {
-        if let Ok(mut guard) = self.reason.lock() {
-            if guard.is_none() {
-                *guard = Some(reason.into());
-            }
+        let mut guard = self.reason.lock();
+        if guard.is_none() {
+            *guard = Some(reason.into());
         }
+        drop(guard);
         let _ = self.tx.send(true);
     }
 }

@@ -130,7 +130,10 @@ fn build_init1_step1_packet(data: &[u8]) -> Result<Option<Vec<u8>>, Error> {
     }
 
     let ts_rand_offset = INIT_VERSION_LEN + INIT_TYPE_LEN + 4;
-    let ts_rand = u32::from_le_bytes(data[ts_rand_offset..ts_rand_offset + 4].try_into().unwrap());
+    let ts_rand_bytes: [u8; 4] = data[ts_rand_offset..ts_rand_offset + 4]
+        .try_into()
+        .map_err(|_| Error::Teamspeak("invalid init1 step 1 packet length".into()))?;
+    let ts_rand = u32::from_le_bytes(ts_rand_bytes);
 
     let mut buf = vec![0u8; INIT_TYPE_LEN + 16 + 4];
     buf[0] = 0x01;
@@ -182,7 +185,10 @@ fn build_init1_step4_packet(crypt: &mut Crypt, data: &[u8]) -> Result<Option<Vec
         return Ok(None);
     }
 
-    let level = u32::from_be_bytes(data[1 + 128..1 + 128 + 4].try_into().unwrap());
+    let level_bytes: [u8; 4] = data[1 + 128..1 + 128 + 4]
+        .try_into()
+        .map_err(|_| Error::Teamspeak("invalid init1 step 3 packet length".into()))?;
+    let level = u32::from_be_bytes(level_bytes);
     if level > MAX_RSA_CHALLENGE_LEVEL {
         return Err(Error::PuzzleTooHard(PuzzleTooHardError::new(
             level,
@@ -223,7 +229,10 @@ async fn build_init1_step4_packet_async(
         return Ok(None);
     }
 
-    let level = u32::from_be_bytes(data[1 + 128..1 + 128 + 4].try_into().unwrap());
+    let level_bytes: [u8; 4] = data[1 + 128..1 + 128 + 4]
+        .try_into()
+        .map_err(|_| Error::Teamspeak("invalid init1 step 3 packet length".into()))?;
+    let level = u32::from_be_bytes(level_bytes);
     if level > MAX_RSA_CHALLENGE_LEVEL {
         return Err(Error::PuzzleTooHard(PuzzleTooHardError::new(
             level,
@@ -318,7 +327,10 @@ pub(crate) fn prepare_step3_challenge(
         return Ok(Step3Preparation::Ignore);
     }
 
-    let level = u32::from_be_bytes(data[1 + 128..1 + 128 + 4].try_into().unwrap());
+    let level_bytes: [u8; 4] = data[1 + 128..1 + 128 + 4]
+        .try_into()
+        .map_err(|_| Error::Teamspeak("invalid init1 step 3 packet length".into()))?;
+    let level = u32::from_be_bytes(level_bytes);
     if level > MAX_RSA_CHALLENGE_LEVEL {
         return Err(Error::PuzzleTooHard(PuzzleTooHardError::new(
             level,

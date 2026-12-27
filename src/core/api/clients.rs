@@ -5,15 +5,15 @@ use std::collections::HashMap;
 use crate::Client;
 use crate::Error;
 use crate::ErrorCode;
+use crate::client::transport::PacketLoss;
+use crate::client::view::parse_client;
 use crate::core::command::{build_command_ordered, build_command_owned, build_command_rows};
 use crate::core::helpers;
-use crate::client::transport::PacketLoss;
 use crate::core::types::{
     ClientConnectionInfo, ClientDatabaseName, ClientEditProperties, ClientFindOptions, ClientInfo,
     ClientListOptions, ClientMatch, ClientTraffic, ClientTrafficByClass, ClientUidInfo,
     ClientUpdateProperties, ClientsKickOptions, ClientsMoveOptions, KickReason, TextMessageTarget,
 };
-use crate::client::view::parse_client;
 
 use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS};
 
@@ -203,7 +203,9 @@ pub async fn get_client_uid_info_by_id(client: &Client, clid: i32) -> Result<Cli
         .into_iter()
         .find(|row| row.get("cluid").is_some_and(|uid| !uid.is_empty()))
         .ok_or_else(|| {
-            Error::NoData(crate::core::errors::NoDataError::new("clientgetuidfromclid"))
+            Error::NoData(crate::core::errors::NoDataError::new(
+                "clientgetuidfromclid",
+            ))
         })?;
     Ok(ClientUidInfo {
         client_id: helpers::parse_u16(row.get("clid").map(String::as_str).unwrap_or("")),
@@ -227,7 +229,11 @@ pub(crate) fn parse_client_dbid_row(
     rows.iter()
         .find_map(|row| row.get("cldbid").filter(|v| !v.is_empty()))
         .map(|raw| helpers::parse_u64(raw))
-        .ok_or_else(|| Error::NoData(crate::core::errors::NoDataError::new("clientgetdbidfromuid")))
+        .ok_or_else(|| {
+            Error::NoData(crate::core::errors::NoDataError::new(
+                "clientgetdbidfromuid",
+            ))
+        })
 }
 
 /// Look up a persistent database id by `uid` (`clientgetdbidfromuid`).
@@ -564,9 +570,9 @@ pub async fn get_client_connection_info(
     let data = client
         .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
         .await?;
-    let row = data.first().ok_or_else(|| {
-        Error::NoData(crate::core::errors::NoDataError::new("getconnectioninfo"))
-    })?;
+    let row = data
+        .first()
+        .ok_or_else(|| Error::NoData(crate::core::errors::NoDataError::new("getconnectioninfo")))?;
     Ok(parse_client_connection_info(row))
 }
 

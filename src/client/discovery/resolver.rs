@@ -4,13 +4,14 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{GOOGLE, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::RData;
+use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::Error;
@@ -44,7 +45,10 @@ pub struct SrvRecord {
 
 /// Custom SRV lookup function signature for [`ResolverOptions`].
 pub type SrvLookupFn = Arc<
-    dyn Fn(String, Option<AbortSignal>) -> Pin<Box<dyn Future<Output = Result<Vec<SrvRecord>, Error>> + Send>>
+    dyn Fn(
+            String,
+            Option<AbortSignal>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SrvRecord>, Error>> + Send>>
         + Send
         + Sync,
 >;
@@ -68,7 +72,10 @@ impl std::fmt::Debug for ResolverOptions {
             .field("nickname_lookup", &self.nickname_lookup)
             .field("nickname_service", &self.nickname_service)
             .field("resolve_srv", &self.resolve_srv.as_ref().map(|_| "<fn>"))
-            .field("http_client", &self.http_client.as_ref().map(|_| "<client>"))
+            .field(
+                "http_client",
+                &self.http_client.as_ref().map(|_| "<client>"),
+            )
             .finish()
     }
 }
@@ -290,7 +297,7 @@ impl Resolver {
     }
 
     fn get_valid_cache(&self, key: &str) -> Option<Vec<ResolvedAddr>> {
-        let guard = self.cache.lock().ok()?;
+        let guard = self.cache.lock();
         let entry = guard.get(key)?;
         if Instant::now() > entry.expires_at {
             return None;
@@ -308,15 +315,13 @@ impl Resolver {
                 expiry: expires_at,
             })
             .collect();
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.insert(
-                key,
-                CachedResult {
-                    addrs: result.clone(),
-                    expires_at,
-                },
-            );
-        }
+        self.cache.lock().insert(
+            key,
+            CachedResult {
+                addrs: result.clone(),
+                expires_at,
+            },
+        );
         result
     }
 
@@ -471,10 +476,7 @@ impl Resolver {
                 }]);
             }
 
-            if allow_nicknames
-                && self.nickname_lookup
-                && !host.contains('.')
-                && host != "localhost"
+            if allow_nicknames && self.nickname_lookup && !host.contains('.') && host != "localhost"
             {
                 let nick =
                     resolve_nickname(host, &self.nickname_service, &self.http_client, signal).await;
@@ -510,8 +512,7 @@ impl Resolver {
                 ));
             }
 
-            let tsdns_direct =
-                Self::resolve_tsdns_direct(&domain_list, host, port, signal).await;
+            let tsdns_direct = Self::resolve_tsdns_direct(&domain_list, host, port, signal).await;
             check_aborted(signal)?;
             if !tsdns_direct.is_empty() {
                 let now = Instant::now();

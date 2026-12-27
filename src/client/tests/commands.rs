@@ -18,18 +18,18 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
     let sent = Arc::new(Mutex::new(Vec::<String>::new()));
     let sent_rec = Arc::clone(&sent);
     let inner = Arc::clone(&client.inner);
-    let sender_for_mock = client.handler.lock().unwrap().create_packet_sender();
+    let sender_for_mock = client.handler.lock().create_packet_sender();
 
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
-        sent_rec.lock().unwrap().push(line.clone());
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+        sent_rec.lock().push(line.clone());
         let rc: i32 = line
             .split_whitespace()
             .find_map(|p| p.strip_prefix("return_code="))
             .unwrap()
             .parse()
             .unwrap();
-        let mut inner = inner.lock().unwrap();
+        let mut inner = inner.lock();
         if line.starts_with("channelsubscribe cid=99") {
             inner.cmd_track.resolve(
                 rc,
@@ -113,9 +113,9 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
     });
 
     // 1. Finishing the welcome stream sends no subscribe command automatically.
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_lines(
@@ -124,13 +124,12 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
         );
     }
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(sent.lock().unwrap().is_empty());
+    assert!(sent.lock().is_empty());
 
     // 2. Channel subscribe/unsubscribe commands and their errors pass through unchanged.
     client.subscribe_channel(5).await.unwrap();
     assert!(
         sent.lock()
-            .unwrap()
             .last()
             .unwrap()
             .starts_with("channelsubscribe cid=5 ")
@@ -138,7 +137,6 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
     client.unsubscribe_channel(5).await.unwrap();
     assert!(
         sent.lock()
-            .unwrap()
             .last()
             .unwrap()
             .starts_with("channelunsubscribe cid=5 ")
@@ -146,7 +144,6 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
     client.subscribe_all_channels().await.unwrap();
     assert!(
         sent.lock()
-            .unwrap()
             .last()
             .unwrap()
             .starts_with("channelsubscribeall ")
@@ -154,7 +151,6 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
     client.unsubscribe_all_channels().await.unwrap();
     assert!(
         sent.lock()
-            .unwrap()
             .last()
             .unwrap()
             .starts_with("channelunsubscribeall ")
@@ -173,7 +169,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
         })
         .await
         .unwrap();
-    let list_cmd = sent.lock().unwrap().last().unwrap().clone();
+    let list_cmd = sent.lock().last().unwrap().clone();
     assert!(list_cmd.starts_with("clientlist -uid -away -groups -icon "));
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, 7);
@@ -196,7 +192,6 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
         .unwrap();
     assert!(
         sent.lock()
-            .unwrap()
             .last()
             .unwrap()
             .starts_with("clientfind pattern=Alice -cid -chuid ")
@@ -267,9 +262,9 @@ fn effective_permissions_update_and_revoke_without_polluting_commands() {
         "test".into(),
         ClientOptions::default(),
     );
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.cmd_track.signal_welcome_complete();
@@ -288,7 +283,6 @@ fn effective_permissions_update_and_revoke_without_polluting_commands() {
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_str("notifyclientneededpermissions permid=42", &sender);
     assert_eq!(client.permission_value(42), None);
 }
@@ -310,15 +304,15 @@ async fn explicit_flood_refusal_retries_with_a_new_return_code() {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&sent);
         let inner = Arc::clone(&client.inner);
-        inner.lock().unwrap().mock_transport = true;
-        *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+        inner.lock().mock_transport = true;
+        *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
             let rc = line
                 .split("return_code=")
                 .last()
                 .unwrap()
                 .parse::<i32>()
                 .unwrap();
-            let mut sent = recorded.lock().unwrap();
+            let mut sent = recorded.lock();
             sent.push(rc);
             let error = (sent.len() == 1).then(|| Error::ServerError {
                 id: id.into(),
@@ -327,16 +321,16 @@ async fn explicit_flood_refusal_retries_with_a_new_return_code() {
                 failed_permission_id: None,
                 failed_permission: None,
             });
-            inner.lock().unwrap().cmd_track.resolve(rc, error);
+            inner.lock().cmd_track.resolve(rc, error);
             Box::pin(async { Ok(()) })
         });
         let result = client
             .exec_command("setclientchannelgroup cgid=1 cid=2 cldbid=3", 1000)
             .await;
-        assert_eq!(sent.lock().unwrap().len(), expected);
+        assert_eq!(sent.lock().len(), expected);
         assert_eq!(result.is_ok(), expected == 2);
         if expected == 2 {
-            let sent = sent.lock().unwrap();
+            let sent = sent.lock();
             assert_ne!(sent[0], sent[1]);
         }
     }
@@ -351,9 +345,8 @@ async fn command_deadline_includes_waiting_for_the_throttle() {
         ClientOptions::default(),
     );
     client.throttle.lock().await.hold(Duration::from_secs(1));
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() =
-        Arc::new(|_| panic!("timed out command must not be sent"));
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(|_| panic!("timed out command must not be sent"));
     assert!(matches!(
         client.exec_command("clientinfo clid=1", 10).await,
         Err(Error::CommandTimeout { .. })
@@ -368,26 +361,21 @@ async fn failed_send_does_not_block_the_next_notification_query() {
         "test".into(),
         ClientOptions::default(),
     );
-    client
-        .inner
-        .lock()
-        .unwrap()
-        .cmd_track
-        .signal_welcome_complete();
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() =
+    client.inner.lock().cmd_track.signal_welcome_complete();
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() =
         Arc::new(|_| Box::pin(async { Err(Error::Teamspeak("send failed".into())) }));
     assert!(client.exec_command("servergrouplist", 1000).await.is_err());
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(|_| Box::pin(std::future::pending()));
+    *client.final_cmd_handler.lock() = Arc::new(|_| Box::pin(std::future::pending()));
     assert!(matches!(
         client.exec_command("servergrouplist", 10).await,
         Err(Error::CommandTimeout { .. })
     ));
     let inner = Arc::clone(&client.inner);
-    inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+    inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
-        let mut inner = inner.lock().unwrap();
+        let mut inner = inner.lock();
         inner.cmd_track.buffer_notification(
             "notifyfilelist",
             [("name".into(), "fixture".into())].into_iter().collect(),
@@ -428,9 +416,9 @@ async fn disconnected_permissions_stay_empty_and_clearing_notifies_subscribers()
     client.on_own_permissions_changed(Arc::new(move |_| {
         let _ = tx.send(());
     }));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.own_permissions.insert(42, 75);
@@ -446,7 +434,7 @@ async fn disconnected_permissions_stay_empty_and_clearing_notifies_subscribers()
         .unwrap()
         .unwrap();
     assert_eq!(client.permission_value(42), None);
-    client.inner.lock().unwrap().own_permissions.insert(42, 75);
+    client.inner.lock().own_permissions.insert(42, 75);
     client.reset_for_connect();
     tokio::time::timeout(Duration::from_secs(1), rx.recv())
         .await
@@ -463,20 +451,20 @@ async fn get_channel_info_parses_nameless_row_and_fills_channel_id() {
         "test".into(),
         ClientOptions::default(),
     );
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.cmd_track.signal_welcome_complete();
     }
     let seen_cmd = Arc::new(Mutex::new(String::new()));
     let recorded = Arc::clone(&seen_cmd);
     let inner = Arc::clone(&client.inner);
-    inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
-        *recorded.lock().unwrap() = line.clone();
+    inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+        *recorded.lock() = line.clone();
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
-        let mut inner = inner.lock().unwrap();
+        let mut inner = inner.lock();
         inner.handle_command_str(
             "channel_name=Lobby\\s1 pid=2 channel_order=5 channel_topic=Topic \
              channel_description=Rules\\sand\\sinfo channel_flag_password=1 \
@@ -492,7 +480,6 @@ async fn get_channel_info_parses_nameless_row_and_fills_channel_id() {
     assert!(
         seen_cmd
             .lock()
-            .unwrap()
             .starts_with("channelinfo cid=42 return_code=")
     );
     assert_eq!(info.id, 42);
@@ -516,13 +503,13 @@ async fn get_channel_description_matches_target_channel_and_preserves_directory(
         "test".into(),
         ClientOptions::default(),
     );
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.cmd_track.signal_welcome_complete();
-        let mut view = inner.view.write().unwrap();
+        let mut view = inner.view.write();
         view.reset();
         view.collect_channel(ChannelInfo {
             id: 7,
@@ -536,12 +523,12 @@ async fn get_channel_description_matches_target_channel_and_preserves_directory(
     let seen_cmd = Arc::new(Mutex::new(String::new()));
     let recorded = Arc::clone(&seen_cmd);
     let inner = Arc::clone(&client.inner);
-    let sender_for_cmd = client.handler.lock().unwrap().create_packet_sender();
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
-        *recorded.lock().unwrap() = line.clone();
+    let sender_for_cmd = client.handler.lock().create_packet_sender();
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+        *recorded.lock() = line.clone();
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
-        let mut inner = inner.lock().unwrap();
+        let mut inner = inner.lock();
         inner.handle_command_str(
             "notifychanneledited cid=7 reasonid=10 invokerid=2 channel_topic=Updated\\sTopic",
             &sender_for_cmd,
@@ -562,7 +549,6 @@ async fn get_channel_description_matches_target_channel_and_preserves_directory(
     assert!(
         seen_cmd
             .lock()
-            .unwrap()
             .starts_with("channelgetdescription cid=7 return_code=")
     );
     assert_eq!(desc, "Channel rules\nhere");
@@ -571,10 +557,10 @@ async fn get_channel_description_matches_target_channel_and_preserves_directory(
     assert_eq!(channels[0].description, None);
 
     let inner = Arc::clone(&client.inner);
-    inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+    inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
-        let mut inner = inner.lock().unwrap();
+        let mut inner = inner.lock();
         inner.handle_command_str(
             "notifychanneledited cid=7 reasonid=10 invokerid=2 channel_topic=Only\\sTopic",
             &sender,
@@ -596,11 +582,11 @@ async fn send_plugin_command_executes_correct_command() {
     let seen_cmd = Arc::new(Mutex::new(String::new()));
     let recorded = Arc::clone(&seen_cmd);
     let inner = Arc::clone(&client.inner);
-    inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
-        *recorded.lock().unwrap() = line.clone();
+    inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+        *recorded.lock() = line.clone();
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
-        let mut inner = inner.lock().unwrap();
+        let mut inner = inner.lock();
         inner.cmd_track.resolve(rc, None);
         Box::pin(async { Ok(()) })
     });
@@ -615,7 +601,7 @@ async fn send_plugin_command_executes_correct_command() {
     )
     .await
     .expect("send_plugin_command succeeded");
-    let executed = seen_cmd.lock().unwrap().clone();
+    let executed = seen_cmd.lock().clone();
     assert!(executed.starts_with("plugincmd name=test_cmd data=val\\s1 targetmode=2 target=15"));
 
     // 2. Channel target (targetmode=0)
@@ -628,7 +614,7 @@ async fn send_plugin_command_executes_correct_command() {
     )
     .await
     .expect("send_plugin_command succeeded");
-    let executed = seen_cmd.lock().unwrap().clone();
+    let executed = seen_cmd.lock().clone();
     assert!(executed.starts_with("plugincmd name=test_cmd data=hello targetmode=0"));
 
     // 3. Server target (targetmode=1)
@@ -641,7 +627,7 @@ async fn send_plugin_command_executes_correct_command() {
     )
     .await
     .expect("send_plugin_command succeeded");
-    let executed = seen_cmd.lock().unwrap().clone();
+    let executed = seen_cmd.lock().clone();
     assert!(executed.starts_with("plugincmd name=test_cmd data=hello targetmode=1"));
 
     // 4. Escaping and empty payload
@@ -654,7 +640,7 @@ async fn send_plugin_command_executes_correct_command() {
     )
     .await
     .expect("send_plugin_command succeeded");
-    let executed = seen_cmd.lock().unwrap().clone();
+    let executed = seen_cmd.lock().clone();
     assert!(executed.starts_with("plugincmd name=b2\\splug data=a\\sb\\pc\\/d targetmode=0"));
 
     crate::core::api::send_plugin_command(
@@ -666,7 +652,7 @@ async fn send_plugin_command_executes_correct_command() {
     )
     .await
     .expect("send_plugin_command succeeded");
-    let executed = seen_cmd.lock().unwrap().clone();
+    let executed = seen_cmd.lock().clone();
     assert!(executed.starts_with("plugincmd name=plug data= targetmode=0"));
 
     // 5. Client target missing id -> error
@@ -713,11 +699,11 @@ async fn send_raw_command_escapes_parameters_and_executes() {
     let seen_cmd = Arc::new(Mutex::new(String::new()));
     let recorded = Arc::clone(&seen_cmd);
     let inner = Arc::clone(&client.inner);
-    inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
-        *recorded.lock().unwrap() = line.clone();
+    inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+        *recorded.lock() = line.clone();
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
-        let mut inner = inner.lock().unwrap();
+        let mut inner = inner.lock();
         inner.cmd_track.resolve(rc, None);
         Box::pin(async { Ok(()) })
     });
@@ -731,7 +717,7 @@ async fn send_raw_command_escapes_parameters_and_executes() {
         .await
         .expect("send_raw_command succeeded");
 
-    let executed = seen_cmd.lock().unwrap().clone();
+    let executed = seen_cmd.lock().clone();
     assert!(executed.starts_with(
         "streamsignaling id=stream-1 clid=7 json={\"cmd\":\"answer\",\"args\":{\"answer\":\"v=0\\r\\na=mid:0\\p1\\r\\n\"}} return_code="
     ));
@@ -856,11 +842,11 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
         }
     }));
 
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
 
     // 1. initserver writes the initial snapshot (without unique_identifier) and it is readable before on_connected.
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_str(
@@ -907,7 +893,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     assert_eq!(first_evt, connected_info);
 
     // 2. notifyserveredited partial update plus empty change (TS6 welcome-message edit).
-    client.inner.lock().unwrap().handle_command_str(
+    client.inner.lock().handle_command_str(
         "notifyserveredited invokerid=5 invokername=Admin\\sOne invokeruid=uid5= \
          virtualserver_name=Beta\\sServer virtualserver_icon_id=18446744072424443899",
         &sender,
@@ -933,7 +919,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     assert_eq!(updated.welcome_message, "Hello\nWorld");
 
     // Repeated identical content no longer fires ServerInfoUpdated; empty changes still fire ServerEdited.
-    client.inner.lock().unwrap().handle_command_str(
+    client.inner.lock().handle_command_str(
         "notifyserveredited invokerid=5 invokername=Admin\\sOne invokeruid=uid5=",
         &sender,
     );
@@ -946,7 +932,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     assert!(info_rx.try_recv().is_err());
 
     // 3. notifyserverupdated merges non-counter fields and filters counters.
-    client.inner.lock().unwrap().handle_command_str(
+    client.inner.lock().handle_command_str(
         "notifyserverupdated virtualserver_welcomemessage=New\\sWelcome \
          virtualserver_maxclients=64 virtualserver_clientsonline=9 virtualserver_uptime=420",
         &sender,
@@ -962,7 +948,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     assert_eq!(after_vars.get_raw("virtualserver_uptime"), None);
 
     // Counter-only changes do not dispatch ServerInfoUpdated.
-    client.inner.lock().unwrap().handle_command_str(
+    client.inner.lock().handle_command_str(
         "notifyserverupdated virtualserver_clientsonline=10 virtualserver_uptime=425",
         &sender,
     );
@@ -970,21 +956,16 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     assert!(info_rx.try_recv().is_err());
 
     // 4. get_server_info (serverinfo) fills in unique_identifier; the return value keeps counters, the cache filters them.
-    client
-        .inner
-        .lock()
-        .unwrap()
-        .cmd_track
-        .signal_welcome_complete();
+    client.inner.lock().cmd_track.signal_welcome_complete();
     let seen_cmd = Arc::new(Mutex::new(String::new()));
     let recorded = Arc::clone(&seen_cmd);
     let inner = Arc::clone(&client.inner);
-    let sender_for_cmd = client.handler.lock().unwrap().create_packet_sender();
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
-        *recorded.lock().unwrap() = line.clone();
+    let sender_for_cmd = client.handler.lock().create_packet_sender();
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+        *recorded.lock() = line.clone();
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
-        let mut inner = inner.lock().unwrap();
+        let mut inner = inner.lock();
         if line.starts_with("serverinfo ") {
             inner.handle_command_str(
                 "virtualserver_unique_identifier=srvUID123= virtualserver_name=Beta\\sServer \
@@ -1005,12 +986,7 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     });
 
     let queried = client.get_server_info().await.unwrap();
-    assert!(
-        seen_cmd
-            .lock()
-            .unwrap()
-            .starts_with("serverinfo return_code=")
-    );
+    assert!(seen_cmd.lock().starts_with("serverinfo return_code="));
     assert_eq!(queried.unique_identifier, "srvUID123=");
     assert_eq!(queried.icon_id, None);
     assert_eq!(queried.get_raw("virtualserver_uptime"), Some("500"));
@@ -1028,7 +1004,6 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     assert!(
         seen_cmd
             .lock()
-            .unwrap()
             .starts_with("servergetvariables return_code=")
     );
     assert_eq!(vars_info.name, "Beta Server");
@@ -1044,12 +1019,11 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
     assert!(raw_rx.try_recv().is_err());
 
     // 6. Disconnect clears the cache, and a late notifyserveredited cannot revive server_info().
-    client.inner.lock().unwrap().handle_connection_closed(None);
+    client.inner.lock().handle_connection_closed(None);
     assert!(client.server_info().is_none());
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_str("notifyserveredited virtualserver_name=Late", &sender);
     assert!(client.server_info().is_none());
 }
@@ -1063,15 +1037,15 @@ async fn cancelling_exec_command_via_select_unregisters_rc_and_keeps_next_query_
         ClientOptions::default(),
     );
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.cmd_track.signal_welcome_complete();
     }
     let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let (unsent_gate_tx, unsent_gate_rx) = tokio::sync::oneshot::channel::<()>();
     let unsent_gate_rx = Arc::new(tokio::sync::Mutex::new(Some(unsent_gate_rx)));
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
         let sent_tx = sent_tx.clone();
         let unsent_gate_rx = Arc::clone(&unsent_gate_rx);
         Box::pin(async move {
@@ -1098,14 +1072,14 @@ async fn cancelling_exec_command_via_select_unregisters_rc_and_keeps_next_query_
             .unwrap(),
     };
     {
-        let inner = client.inner.lock().unwrap();
+        let inner = client.inner.lock();
         assert!(!inner.cmd_track.is_pending(rc_sent));
         assert!(inner.cmd_track.is_abandoned(rc_sent));
     }
     // Late server reply for the cancelled sent command is drained cleanly without leaking into later queries.
     {
-        let sender = client.handler.lock().unwrap().create_packet_sender();
-        let mut inner = client.inner.lock().unwrap();
+        let sender = client.handler.lock().create_packet_sender();
+        let mut inner = client.inner.lock();
         inner.handle_command_str("notifybanlist banid=99", &sender);
         inner.handle_command_str(&format!("error id=0 msg=ok return_code={rc_sent}"), &sender);
         assert!(!inner.cmd_track.is_in_order(rc_sent));
@@ -1125,7 +1099,7 @@ async fn cancelling_exec_command_via_select_unregisters_rc_and_keeps_next_query_
             .unwrap(),
     };
     {
-        let inner = client.inner.lock().unwrap();
+        let inner = client.inner.lock();
         assert!(!inner.cmd_track.is_pending(rc_unsent));
         assert!(!inner.cmd_track.is_in_order(rc_unsent));
     }
@@ -1145,9 +1119,9 @@ async fn cancelling_exec_command_via_select_unregisters_rc_and_keeps_next_query_
         .unwrap()
         .parse()
         .unwrap();
-    let sender = next_client.handler.lock().unwrap().create_packet_sender();
+    let sender = next_client.handler.lock().create_packet_sender();
     {
-        let mut inner = next_client.inner.lock().unwrap();
+        let mut inner = next_client.inner.lock();
         inner.handle_command_str("notifyservergrouplist sgid=9 name=Admin", &sender);
         inner.handle_command_str(&format!("error id=0 msg=ok return_code={rc_next}"), &sender);
     }
@@ -1164,15 +1138,10 @@ async fn cancelling_correlated_setupstream_via_select_clears_correlated_spec() {
         "bot".to_string(),
         ClientOptions::default(),
     );
-    client
-        .inner
-        .lock()
-        .unwrap()
-        .cmd_track
-        .signal_welcome_complete();
+    client.inner.lock().cmd_track.signal_welcome_complete();
     let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
         let sent_tx = sent_tx.clone();
         Box::pin(async move {
             let _ = sent_tx.send(line);
@@ -1193,7 +1162,6 @@ async fn cancelling_correlated_setupstream_via_select_clears_correlated_spec() {
         None,
         None,
         None,
-        None,
     );
     let rc: i32 = tokio::select! {
         _ = fut => panic!("setupstream unexpectedly completed"),
@@ -1206,7 +1174,7 @@ async fn cancelling_correlated_setupstream_via_select_clears_correlated_spec() {
                 .unwrap()
         }
     };
-    let inner = client.inner.lock().unwrap();
+    let inner = client.inner.lock();
     assert!(!inner.cmd_track.is_pending(rc));
     assert!(!inner.cmd_track.has_correlated_spec(rc));
 }
@@ -1220,13 +1188,13 @@ async fn send_text_message_waits_for_server_error_acknowledgement() {
         ClientOptions::default(),
     ));
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.cmd_track.signal_welcome_complete();
     }
     let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
         let sent_tx = sent_tx.clone();
         Box::pin(async move {
             let _ = sent_tx.send(line);
@@ -1236,7 +1204,9 @@ async fn send_text_message_waits_for_server_error_acknowledgement() {
 
     let c1 = Arc::clone(&client);
     let ok_task =
-        tokio::spawn(async move { crate::core::api::send_text_message(&c1, 1, 0, "hello world").await });
+        tokio::spawn(
+            async move { crate::core::api::send_text_message(&c1, 1, 0, "hello world").await },
+        );
     let line1 = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
         .await
         .unwrap()
@@ -1248,11 +1218,10 @@ async fn send_text_message_waits_for_server_error_acknowledgement() {
         .expect("send_text_message must attach return_code")
         .parse()
         .unwrap();
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_str(&format!("error id=0 msg=ok return_code={rc1}"), &sender);
     ok_task.await.unwrap().expect("ok ack resolves Ok");
 
@@ -1269,7 +1238,7 @@ async fn send_text_message_waits_for_server_error_acknowledgement() {
         .unwrap()
         .parse()
         .unwrap();
-    client.inner.lock().unwrap().handle_command_str(
+    client.inner.lock().handle_command_str(
         &format!("error id=2568 msg=insufficient\\sclient\\spermissions return_code={rc2}"),
         &sender,
     );
@@ -1288,14 +1257,14 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
         ClientOptions::default(),
     ));
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connected;
         inner.crypt.crypto_init_complete = true;
         inner.cmd_track.signal_welcome_complete();
     }
     let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
         let sent_tx = sent_tx.clone();
         Box::pin(async move {
             let _ = sent_tx.send(line);
@@ -1320,7 +1289,6 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
     client
         .inner
         .lock()
-        .unwrap()
         .handle_connection_closed(Some(Error::ConnectionStalled));
 
     let err = tokio::time::timeout(Duration::from_secs(1), pending)
@@ -1332,7 +1300,7 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
 
     // Re-open command tracker and session signal, and verify return_code remains strictly monotonic.
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.session_down = crate::AbortSignal::new();
         inner.last_disconnect_error = None;
         inner.cmd_track.signal_welcome_complete();
@@ -1356,7 +1324,7 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
         rc2 > rc1,
         "return_code must stay strictly monotonic after reset"
     );
-    client.inner.lock().unwrap().cmd_track.resolve(rc2, None);
+    client.inner.lock().cmd_track.resolve(rc2, None);
     assert!(next_task.await.unwrap().is_ok());
 }
 
@@ -1368,9 +1336,9 @@ async fn client_inbound_syncs_own_clid_and_correlates_channelcreate_description_
         "Bot".to_string(),
         ClientOptions::default(),
     ));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_lines("initserver aclid=11\nchannellistfinished", &sender);
@@ -1381,11 +1349,10 @@ async fn client_inbound_syncs_own_clid_and_correlates_channelcreate_description_
     let (rc_create, mut rx_create) = client
         .inner
         .lock()
-        .unwrap()
         .cmd_track
         .register_command("channelcreate channel_name=Mine");
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.handle_command_lines(
             &format!(
                 "notifychannelcreated cid=40 cpid=0 channel_name=Other invokerid=99 invokername=Other\n\
@@ -1403,11 +1370,10 @@ async fn client_inbound_syncs_own_clid_and_correlates_channelcreate_description_
     let (rc_desc, mut rx_desc) = client
         .inner
         .lock()
-        .unwrap()
         .cmd_track
         .register_command("channelgetdescription cid=41");
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.handle_command_lines(
             &format!(
                 "notifychanneledited cid=40 reasonid=9 channel_description=wrong\n\
@@ -1425,11 +1391,10 @@ async fn client_inbound_syncs_own_clid_and_correlates_channelcreate_description_
     let (rc_ft, mut rx_ft) = client
         .inner
         .lock()
-        .unwrap()
         .cmd_track
         .register_command("ftinitupload clientftfid=7 name=/a.bin cid=0 size=16");
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.handle_command_lines(&format!("error id=0 msg=ok return_code={rc_ft}"), &sender);
         assert!(rx_ft.try_recv().is_err());
         inner.handle_command_lines(
@@ -1451,9 +1416,7 @@ async fn client_inbound_syncs_own_clid_and_correlates_channelcreate_description_
 
 #[tokio::test]
 async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() {
-    use crate::core::command::{
-        CommandOptions, CommandRequest, ResponseSpec, with_voice_response,
-    };
+    use crate::core::command::{CommandOptions, CommandRequest, ResponseSpec, with_voice_response};
 
     let client = Arc::new(Client::new(
         crate::client::crypto::generate_identity(0),
@@ -1462,7 +1425,7 @@ async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() 
         ClientOptions::default(),
     ));
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connected;
         inner.crypt.crypto_init_complete = true;
         inner.cmd_track.signal_welcome_complete();
@@ -1470,7 +1433,7 @@ async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() 
     }
 
     let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
         let sent_tx = sent_tx.clone();
         Box::pin(async move {
             let _ = sent_tx.send(line);
@@ -1519,9 +1482,9 @@ async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() 
     }
     assert_eq!(on_sent_count.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         // Send `error id=0` FIRST, then the correlated notification AFTER.
         inner.handle_command_lines(
             &format!(
@@ -1531,7 +1494,10 @@ async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() 
             &sender,
         );
     }
-    let rows = query_task.await.unwrap().expect("custom correlated query ok");
+    let rows = query_task
+        .await
+        .unwrap()
+        .expect("custom correlated query ok");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("value").map(String::as_str), Some("42"));
     assert_eq!(on_sent_count.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1565,9 +1531,11 @@ async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() 
         .parse()
         .unwrap();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.handle_command_str(
-            &format!("error id=524 msg=flood extra_msg=please\\swait\\s0\\sseconds return_code={rc1}"),
+            &format!(
+                "error id=524 msg=flood extra_msg=please\\swait\\s0\\sseconds return_code={rc1}"
+            ),
             &sender,
         );
     }
@@ -1582,7 +1550,7 @@ async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() 
         .parse()
         .unwrap();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.handle_command_lines(
             &format!("clid=7\nerror id=0 msg=ok return_code={rc2}"),
             &sender,
@@ -1590,5 +1558,399 @@ async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() 
     }
     let rows2 = retry_task.await.unwrap().expect("flood retry succeeded");
     assert_eq!(rows2[0].get("clid").map(String::as_str), Some("7"));
-    assert_eq!(retry_sent_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        retry_sent_count.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[tokio::test]
+async fn line_middleware_intercepts_exec_command_and_core_api_helpers_in_order() {
+    use crate::core::command::{CommandLine, CommandOptions, CommandRequest, LineOptions};
+    use crate::core::types::{
+        ChannelListOptions, ClientListOptions, ClientUpdateProperties, LineMiddleware, LineSender,
+        TextMessageTarget,
+    };
+
+    struct TagMiddleware {
+        tag: &'static str,
+        order: Arc<Mutex<Vec<String>>>,
+    }
+    impl LineMiddleware for TagMiddleware {
+        fn wrap(&self, next: LineSender) -> LineSender {
+            let tag = self.tag;
+            let order = Arc::clone(&self.order);
+            Arc::new(move |line: CommandLine, opts: LineOptions| {
+                order.lock().push(format!("{tag}:{}", line.name));
+                next(line, opts)
+            })
+        }
+    }
+
+    struct StubMiddleware {
+        seen: Arc<Mutex<Vec<CommandLine>>>,
+    }
+    impl LineMiddleware for StubMiddleware {
+        fn wrap(&self, _next: LineSender) -> LineSender {
+            let seen = Arc::clone(&self.seen);
+            Arc::new(move |line: CommandLine, _opts: LineOptions| {
+                seen.lock().push(line.clone());
+                Box::pin(async move {
+                    let rows = match line.name.as_str() {
+                        "channellist" => vec![HashMap::from([
+                            ("cid".to_string(), "1".to_string()),
+                            ("pid".to_string(), "0".to_string()),
+                            ("channel_order".to_string(), "0".to_string()),
+                            ("channel_name".to_string(), "Lobby".to_string()),
+                        ])],
+                        "clientlist" => vec![HashMap::from([
+                            ("clid".to_string(), "5".to_string()),
+                            ("cid".to_string(), "1".to_string()),
+                            ("client_database_id".to_string(), "9".to_string()),
+                            ("client_nickname".to_string(), "Bot".to_string()),
+                            ("client_type".to_string(), "0".to_string()),
+                        ])],
+                        "whoami" => vec![HashMap::from([
+                            ("virtualserver_id".to_string(), "1".to_string()),
+                            ("client_id".to_string(), "5".to_string()),
+                            ("client_channel_id".to_string(), "1".to_string()),
+                            ("client_nickname".to_string(), "Bot".to_string()),
+                            ("client_database_id".to_string(), "9".to_string()),
+                            ("client_unique_identifier".to_string(), "uid=".to_string()),
+                        ])],
+                        _ => Vec::new(),
+                    };
+                    Ok(rows)
+                })
+            })
+        }
+    }
+
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let client = Client::new(
+        crate::client::crypto::generate_identity(0),
+        "127.0.0.1:9987".to_string(),
+        "Bot".to_string(),
+        ClientOptions {
+            line_middleware: vec![
+                Box::new(TagMiddleware {
+                    tag: "outer",
+                    order: Arc::clone(&order),
+                }),
+                Box::new(TagMiddleware {
+                    tag: "inner",
+                    order: Arc::clone(&order),
+                }),
+                Box::new(StubMiddleware {
+                    seen: Arc::clone(&seen),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+
+    // Typed send, raw exec, no-wait, legacy exec_command / exec_command_with_response,
+    // and core/api/* helpers must all flow through `line_middleware` outermost-first.
+    let _ = client
+        .send(CommandRequest::new("whoami"), None)
+        .await
+        .unwrap();
+    let _ = client
+        .exec_with_options("serverinfo", Some(CommandOptions::default()))
+        .await
+        .unwrap();
+    client
+        .exec_no_wait("clientupdate client_away=1", None)
+        .await
+        .unwrap();
+    let _ = client
+        .exec_command_with_response("version", 1_000)
+        .await
+        .unwrap();
+    client.exec_command("ping", 1_000).await.unwrap();
+
+    let channels = client
+        .list_channels(ChannelListOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0].name, "Lobby");
+
+    let clients = client
+        .list_clients(ClientListOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(clients.len(), 1);
+    assert_eq!(clients[0].nickname, "Bot");
+
+    let me = client.who_am_i().await.unwrap();
+    assert_eq!(me.client_id, 5);
+    assert_eq!(me.channel_id, 1);
+
+    client
+        .update_client(&ClientUpdateProperties {
+            away: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    crate::core::api::client_move(&client, 5, 1, "")
+        .await
+        .unwrap();
+    crate::core::api::send_text_message(&client, TextMessageTarget::Channel as i32, 1, "hello")
+        .await
+        .unwrap();
+
+    let names: Vec<String> = seen.lock().iter().map(|l| l.name.clone()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "whoami",
+            "serverinfo",
+            "clientupdate",
+            "version",
+            "ping",
+            "channellist",
+            "clientlist",
+            "whoami",
+            "clientupdate",
+            "clientmove",
+            "sendtextmessage",
+        ]
+    );
+    let recorded_order = order.lock().clone();
+    assert_eq!(recorded_order[0], "outer:whoami");
+    assert_eq!(recorded_order[1], "inner:whoami");
+    assert_eq!(recorded_order[10], "outer:channellist");
+    assert_eq!(recorded_order[11], "inner:channellist");
+}
+
+#[tokio::test]
+async fn line_middleware_bounds_timeout_abort_disconnect_and_supports_retry_with_single_on_sent() {
+    use crate::core::command::{
+        CommandLine, CommandOptions, CommandRequest, LineOptions, ResponseSpec, with_voice_response,
+    };
+    use crate::core::types::{LineMiddleware, LineSender};
+
+    // 1. Timeout and caller abort bound a hung middleware and abort its LineOptions.signal.
+    struct HoldMiddleware {
+        signals: Arc<Mutex<Vec<crate::AbortSignal>>>,
+    }
+    impl LineMiddleware for HoldMiddleware {
+        fn wrap(&self, _next: LineSender) -> LineSender {
+            let signals = Arc::clone(&self.signals);
+            Arc::new(move |_line: CommandLine, opts: LineOptions| {
+                if let Some(sig) = opts.signal {
+                    signals.lock().push(sig);
+                }
+                Box::pin(std::future::pending())
+            })
+        }
+    }
+
+    let signals = Arc::new(Mutex::new(Vec::new()));
+    let client = Arc::new(Client::new(
+        crate::client::crypto::generate_identity(0),
+        "127.0.0.1:9987".to_string(),
+        "Bot".to_string(),
+        ClientOptions {
+            line_middleware: vec![Box::new(HoldMiddleware {
+                signals: Arc::clone(&signals),
+            })],
+            ..Default::default()
+        },
+    ));
+    {
+        let mut inner = client.inner.lock();
+        inner.status = ClientStatus::Connected;
+        inner.crypt.crypto_init_complete = true;
+        inner.mock_transport = true;
+    }
+
+    let err_timeout = client
+        .exec_command_with_response("whoami", 25)
+        .await
+        .expect_err("hung middleware must time out");
+    assert!(matches!(err_timeout, Error::CommandTimeout { .. }));
+
+    let caller = crate::AbortSignal::new();
+    let c_abort = Arc::clone(&client);
+    let sig_clone = caller.clone();
+    let abort_task = tokio::spawn(async move {
+        c_abort
+            .exec_with_options(
+                "whoami",
+                Some(CommandOptions {
+                    signal: Some(sig_clone),
+                    timeout_ms: Some(5_000),
+                    ..Default::default()
+                }),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    caller.abort_with_reason("stop");
+    let err_abort = abort_task.await.unwrap().expect_err("caller abort");
+    assert!(err_abort.to_string().contains("stop"));
+
+    let c_disc = Arc::clone(&client);
+    let disc_task =
+        tokio::spawn(async move { c_disc.exec_command_with_response("whoami", 5_000).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    client.inner.lock().handle_connection_closed(None);
+    let err_disc = disc_task
+        .await
+        .unwrap()
+        .expect_err("disconnect must abort held middleware");
+    assert!(matches!(err_disc, Error::NotConnected));
+
+    {
+        let captured = signals.lock();
+        assert_eq!(captured.len(), 3);
+        assert!(captured.iter().all(|s| s.is_aborted()));
+    }
+
+    // 2. Retry inside line_middleware assigns distinct return_codes, keeps voice_response,
+    //    and fires on_sent once.
+    struct RetryOnceMiddleware;
+    impl LineMiddleware for RetryOnceMiddleware {
+        fn wrap(&self, next: LineSender) -> LineSender {
+            Arc::new(move |line: CommandLine, opts: LineOptions| {
+                let next = Arc::clone(&next);
+                Box::pin(async move {
+                    match next(line.clone(), opts.clone()).await {
+                        Ok(rows) => Ok(rows),
+                        Err(_) => next(line, opts).await,
+                    }
+                })
+            })
+        }
+    }
+
+    let retry_client = Arc::new(Client::new(
+        crate::client::crypto::generate_identity(0),
+        "127.0.0.1:9987".to_string(),
+        "Bot".to_string(),
+        ClientOptions {
+            line_middleware: vec![Box::new(RetryOnceMiddleware)],
+            ..Default::default()
+        },
+    ));
+    {
+        let mut inner = retry_client.inner.lock();
+        inner.status = ClientStatus::Connected;
+        inner.crypt.crypto_init_complete = true;
+        inner.cmd_track.signal_welcome_complete();
+        inner.mock_transport = true;
+    }
+    let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *retry_client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+        let sent_tx = sent_tx.clone();
+        Box::pin(async move {
+            let _ = sent_tx.send(line);
+            Ok(())
+        })
+    });
+
+    let on_sent_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let on_sent_flag = Arc::clone(&on_sent_count);
+    let req = with_voice_response(
+        CommandRequest::new("customretry").param("tag", "r1"),
+        ResponseSpec::correlated(&["notifycustomretry"], "tag", None, false),
+    );
+    let c_retry = Arc::clone(&retry_client);
+    let retry_task = tokio::spawn(async move {
+        c_retry
+            .send(
+                req,
+                Some(CommandOptions {
+                    timeout_ms: Some(2_000),
+                    on_sent: Some(Arc::new(move || {
+                        on_sent_flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    })),
+                    ..Default::default()
+                }),
+            )
+            .await
+    });
+
+    let wire1 = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let rc1: i32 = wire1
+        .split_whitespace()
+        .find_map(|p| p.strip_prefix("return_code="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let sender = retry_client.handler.lock().create_packet_sender();
+    retry_client.inner.lock().handle_command_str(
+        &format!("error id=1024 msg=fail return_code={rc1}"),
+        &sender,
+    );
+
+    let wire2 = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let rc2: i32 = wire2
+        .split_whitespace()
+        .find_map(|p| p.strip_prefix("return_code="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(rc1, rc2);
+    retry_client.inner.lock().handle_command_lines(
+        &format!(
+            "error id=0 msg=ok return_code={rc2}\n\
+             notifycustomretry tag=r1 ok=yes"
+        ),
+        &sender,
+    );
+
+    let rows = retry_task.await.unwrap().expect("retry succeeded");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("ok").map(String::as_str), Some("yes"));
+    assert_eq!(on_sent_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn line_middleware_intercepts_stream_commands() {
+    use crate::core::command::{CommandLine, LineOptions};
+    use crate::core::types::{LineMiddleware, LineSender};
+
+    struct StreamRecorder {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+    impl LineMiddleware for StreamRecorder {
+        fn wrap(&self, _next: LineSender) -> LineSender {
+            let seen = Arc::clone(&self.seen);
+            Arc::new(move |line: CommandLine, _opts: LineOptions| {
+                seen.lock().push(line.name);
+                Box::pin(async { Ok(Vec::new()) })
+            })
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let client = Client::new(
+        crate::client::crypto::generate_identity(0),
+        "127.0.0.1:9987".to_string(),
+        "Bot".to_string(),
+        ClientOptions {
+            line_middleware: vec![Box::new(StreamRecorder {
+                seen: Arc::clone(&seen),
+            })],
+            ..Default::default()
+        },
+    );
+    let _ = client
+        .handle
+        .exec_command_for_stream("streaminfo clid=5", 1_000, None, None)
+        .await
+        .unwrap();
+    assert_eq!(*seen.lock(), vec!["streaminfo".to_string()]);
 }

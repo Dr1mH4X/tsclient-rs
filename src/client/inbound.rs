@@ -1,8 +1,9 @@
 //! Inbound packet loop, command routing, pre-init whitelist, notification dispatch, and removal/ban handling.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::Error;
@@ -36,7 +37,7 @@ impl Client {
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let (mut packet_rx, mut close_rx) = {
-                let mut i = inner.lock().unwrap();
+                let mut i = inner.lock();
                 let (_, pr) = mpsc::unbounded_channel();
                 let (_, cr) = mpsc::unbounded_channel();
                 let packet_rx = std::mem::replace(&mut i.packet_rx, pr);
@@ -51,7 +52,7 @@ impl Client {
                     Some(packet) = packet_rx.recv() => {
                         let mut async_puzzle: Option<(crate::client::crypto::Crypt, Vec<u8>, u32, u64)> = None;
                         let ended = {
-                            let mut i = inner.lock().unwrap();
+                            let mut i = inner.lock();
                             i.defer_events = true;
                             if crate::client::transport::packet_type(&packet) == Some(PacketType::Init1)
                                 && !i.crypt.crypto_init_complete
@@ -103,7 +104,7 @@ impl Client {
                                 let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
                                 let mut need_flush = false;
                                 {
-                                    let mut i = inner_c.lock().unwrap();
+                                    let mut i = inner_c.lock();
                                     if i.connection_epoch == epoch
                                         && !i.crypt.crypto_init_complete
                                         && i.status == ClientStatus::Connecting
@@ -147,7 +148,7 @@ impl Client {
                     Some(err) = close_rx.recv() => {
                         puzzle_abort.abort();
                         {
-                            let mut i = inner.lock().unwrap();
+                            let mut i = inner.lock();
                             i.defer_events = true;
                             i.handle_connection_closed(err);
                         }
@@ -357,7 +358,7 @@ impl ClientInner {
 
                 // The write lock covers only the ViewStore state change and is released before the event queue, so a callback can read the view without deadlocking.
                 let result = {
-                    let mut view = self.view.write().unwrap();
+                    let mut view = self.view.write();
                     handle_notification(&cmd.name, &cmd.params, self.clid, &mut view)
                 };
 
@@ -386,9 +387,11 @@ impl ClientInner {
             match cmd.name.as_str() {
                 "clientinitiv" => {
                     if !self.crypt.crypto_init_complete {
-                        if let Err(err) =
-                            crate::client::handshake::handle_handshake_init_iv(self, sender, &cmd.params)
-                        {
+                        if let Err(err) = crate::client::handshake::handle_handshake_init_iv(
+                            self,
+                            sender,
+                            &cmd.params,
+                        ) {
                             self.fail_connection(err, Some(sender));
                             return;
                         }
@@ -396,9 +399,11 @@ impl ClientInner {
                 }
                 "initivexpand2" => {
                     if !self.crypt.crypto_init_complete {
-                        if let Err(err) =
-                            crate::client::handshake::handle_handshake_expand2(self, sender, &cmd.params)
-                        {
+                        if let Err(err) = crate::client::handshake::handle_handshake_expand2(
+                            self,
+                            sender,
+                            &cmd.params,
+                        ) {
                             self.fail_connection(err, Some(sender));
                             return;
                         }
@@ -421,13 +426,14 @@ impl ClientInner {
                         trace.channels += 1;
                     }
                     if let Some(channel) = view::parse_channel(&cmd.params) {
-                        self.view.write().unwrap().collect_channel(channel);
+                        self.view.write().collect_channel(channel);
                     }
-                    self.cmd_track.buffer_named("channellist", cmd.params.clone());
+                    self.cmd_track
+                        .buffer_named("channellist", cmd.params.clone());
                 }
                 "channellistfinished" => {
                     if self.status == ClientStatus::Connected {
-                        let ready_rev = self.view.write().unwrap().finish();
+                        let ready_rev = self.view.write().finish();
                         if let Some(revision) = ready_rev {
                             self.dispatch_event(Event::ViewReady(ViewReadyEvent { revision }));
                         }
@@ -439,10 +445,9 @@ impl ClientInner {
                     self.handle_error(&cmd.params, sender);
                 }
                 _ => {
-                    if cmd.name.contains('=') {
-                        let eq_idx = cmd.name.find('=').unwrap();
-                        let k = crate::core::command::unescape(&cmd.name[..eq_idx]);
-                        let v = crate::core::command::unescape(&cmd.name[eq_idx + 1..]);
+                    if let Some((raw_k, raw_v)) = cmd.name.split_once('=') {
+                        let k = crate::core::command::unescape(raw_k);
+                        let v = crate::core::command::unescape(raw_v);
                         let mut p = HashMap::new();
                         p.insert(k, v);
                         p.extend(cmd.params);
@@ -465,7 +470,7 @@ impl ClientInner {
     }
 
     fn apply_group_line(&self, name: &str, rows: &[HashMap<String, String>]) {
-        let mut view = self.view.write().unwrap();
+        let mut view = self.view.write();
         if name == "notifyservergrouplist" {
             let groups = rows.iter().filter_map(view::parse_server_group).collect();
             view.set_server_groups(groups);
@@ -536,11 +541,11 @@ impl ClientInner {
                 throttle.lock().await.wait(None).await?;
                 let still_connected = weak_inner
                     .upgrade()
-                    .is_some_and(|inner| inner.lock().unwrap().status == ClientStatus::Connected);
+                    .is_some_and(|inner| inner.lock().status == ClientStatus::Connected);
                 if !still_connected {
                     return Err(Error::Teamspeak("not connected".into()));
                 }
-                let handler = final_cmd_handler.lock().unwrap().clone();
+                let handler = final_cmd_handler.lock().clone();
                 handler(line).await
             }
             .await;
@@ -706,7 +711,7 @@ impl ClientInner {
         self.session_down.abort_with_reason("not connected");
         self.cmd_track.reset(reset_err);
         {
-            self.view.write().unwrap().end(err.clone());
+            self.view.write().end(err.clone());
         }
         self.announce_view_changed();
         self.reset_session_metadata();
@@ -747,7 +752,7 @@ impl ClientInner {
             sender.close();
         }
         {
-            self.view.write().unwrap().end(Some(err.clone()));
+            self.view.write().end(Some(err.clone()));
         }
         self.announce_view_changed();
         self.reset_session_metadata();

@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
+use crate::client::view::ViewStore;
 use crate::core::helpers::{parse_i10, parse_u16, parse_u64};
 use crate::core::types::*;
-use crate::client::view::ViewStore;
 
 #[derive(Debug, Clone)]
 pub enum NotificationResult {
@@ -547,10 +547,7 @@ fn handle_file_transfer_status(params: &HashMap<String, String>) -> FileTransfer
         ),
         status: parse_i10(params.get("status").map(|s| s.as_str()).unwrap_or("")),
         message: params.get("msg").cloned().unwrap_or_default(),
-        extra_message: params
-            .get("extra_msg")
-            .filter(|s| !s.is_empty())
-            .cloned(),
+        extra_message: params.get("extra_msg").filter(|s| !s.is_empty()).cloned(),
     }
 }
 

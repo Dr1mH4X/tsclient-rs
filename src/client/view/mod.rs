@@ -5,8 +5,9 @@ pub(crate) mod parse;
 pub use parse::*;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
+use parking_lot::RwLock;
 use tokio::sync::oneshot;
 
 use crate::core::errors::Error;
@@ -161,9 +162,7 @@ struct ServerViewWaiterGuard {
 
 impl Drop for ServerViewWaiterGuard {
     fn drop(&mut self) {
-        if let Ok(mut store) = self.store.write() {
-            store.remove_waiter(self.id);
-        }
+        self.store.write().remove_waiter(self.id);
     }
 }
 
@@ -173,11 +172,11 @@ impl ServerView {
     }
 
     pub fn status(&self) -> ViewStatus {
-        self.store.read().unwrap().status()
+        self.store.read().status()
     }
 
     pub fn revision(&self) -> u64 {
-        self.store.read().unwrap().revision()
+        self.store.read().revision()
     }
 
     pub async fn when_ready(&self, signal: Option<&AbortSignal>) -> Result<(), Error> {
@@ -189,7 +188,7 @@ impl ServerView {
             ));
         }
         let (mut rx, _guard) = {
-            let mut store = self.store.write().unwrap();
+            let mut store = self.store.write();
             match store.status() {
                 ViewStatus::Live => return Ok(()),
                 ViewStatus::Stale => return Err(store.ended_error()),
@@ -218,59 +217,59 @@ impl ServerView {
     }
 
     pub fn channels(&self) -> Vec<ChannelInfo> {
-        self.store.read().unwrap().channels()
+        self.store.read().channels()
     }
 
     pub fn channel(&self, id: u64) -> Option<ChannelInfo> {
-        self.store.read().unwrap().channel(id)
+        self.store.read().channel(id)
     }
 
     pub fn children(&self, parent: u64) -> Vec<ChannelInfo> {
-        self.store.read().unwrap().children(parent)
+        self.store.read().children(parent)
     }
 
     pub fn path(&self, id: u64) -> Vec<ChannelInfo> {
-        self.store.read().unwrap().path(id)
+        self.store.read().path(id)
     }
 
     pub fn clients(&self) -> Vec<ClientInfo> {
-        self.store.read().unwrap().clients()
+        self.store.read().clients()
     }
 
     pub fn client(&self, id: i32) -> Option<ClientInfo> {
-        self.store.read().unwrap().client(id)
+        self.store.read().client(id)
     }
 
     pub fn clients_in(&self, channel_id: u64) -> Vec<ClientInfo> {
-        self.store.read().unwrap().clients_in(channel_id)
+        self.store.read().clients_in(channel_id)
     }
 
     pub fn self_client(&self) -> Option<ClientInfo> {
-        self.store.read().unwrap().self_client()
+        self.store.read().self_client()
     }
 
     pub fn server_groups(&self) -> Vec<ServerGroup> {
-        self.store.read().unwrap().server_groups()
+        self.store.read().server_groups()
     }
 
     pub fn server_group(&self, id: u64) -> Option<ServerGroup> {
-        self.store.read().unwrap().server_group(id)
+        self.store.read().server_group(id)
     }
 
     pub fn channel_groups(&self) -> Vec<ChannelGroup> {
-        self.store.read().unwrap().channel_groups()
+        self.store.read().channel_groups()
     }
 
     pub fn channel_group(&self, id: u64) -> Option<ChannelGroup> {
-        self.store.read().unwrap().channel_group(id)
+        self.store.read().channel_group(id)
     }
 
     pub fn groups_loaded(&self) -> bool {
-        self.store.read().unwrap().groups_loaded()
+        self.store.read().groups_loaded()
     }
 
     pub fn server(&self) -> ViewServer {
-        self.store.read().unwrap().server()
+        self.store.read().server()
     }
 }
 

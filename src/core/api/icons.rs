@@ -6,11 +6,11 @@ use std::time::Instant;
 use crate::Client;
 use crate::Error;
 use crate::core::command::build_command_ordered;
+use crate::core::types::{FileOptions, FileUploadOptions};
 use crate::file::classic::transfer::{
     DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES, check_aborted, resolve_transfer_host,
     upload_file_data_internal,
 };
-use crate::core::types::{FileOptions, FileUploadOptions};
 
 use super::CMD_TIMEOUT_MS;
 use super::avatars::{AvatarTransferOptions, download_channel_zero_optional};

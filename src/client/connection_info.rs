@@ -1,8 +1,8 @@
 //! `setconnectioninfo` builder — mirrors
 //! `teamspeak-js/src/client/connection-info.ts`.
 
-use crate::core::command::build_command_ordered;
 use crate::client::transport::{PacketLoss, RoundTrip, TrafficClass, TrafficSnapshot};
+use crate::core::command::build_command_ordered;
 
 /// The classes in the order the server lists them.
 const CLASSES: [TrafficClass; 3] = [
@@ -100,8 +100,8 @@ pub(crate) fn build_set_connection_info(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::command::parse_command;
     use crate::client::transport::{PacketType, TrafficMeter};
+    use crate::core::command::parse_command;
 
     fn fixture_traffic() -> TrafficSnapshot {
         let mut meter = TrafficMeter::new();

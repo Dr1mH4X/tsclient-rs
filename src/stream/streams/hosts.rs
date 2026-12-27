@@ -89,7 +89,7 @@ impl PublishHost for StreamsPublishHost {
         let Some(uid) = identity.uid.as_ref() else {
             return false;
         };
-        let state = streams.state.lock().unwrap();
+        let state = streams.state.lock();
         state.remember_denied && state.denied.contains(uid)
     }
 
@@ -100,7 +100,7 @@ impl PublishHost for StreamsPublishHost {
         let Some(uid) = identity.uid.as_ref() else {
             return;
         };
-        let mut state = streams.state.lock().unwrap();
+        let mut state = streams.state.lock();
         if state.remember_denied {
             state.denied.insert(uid.clone());
         }
@@ -148,7 +148,7 @@ impl PublishHost for StreamsPublishHost {
 
     fn stream_info(&self, stream_id: &str) -> Option<StreamInfo> {
         let streams = self.streams.upgrade()?;
-        let state = streams.state.lock().unwrap();
+        let state = streams.state.lock();
         state.infos.get(stream_id).cloned()
     }
 
@@ -209,7 +209,7 @@ impl PeerHost for StreamViewHost {
 
     fn on_closed(&self, peer: &Arc<PeerInner>) {
         if let Some(streams) = self.streams.upgrade() {
-            let mut state = streams.state.lock().unwrap();
+            let mut state = streams.state.lock();
             if let Some(entry) = state.watching.get(&self.stream_id)
                 && entry
                     .view

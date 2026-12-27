@@ -49,7 +49,7 @@ fn handler_records_received_traffic_and_pong_rtt() {
 
     let sent_at = Instant::now() - Duration::from_millis(25);
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         core.pings_sent.push_back((7, sent_at));
 
         // Unencrypted S2C Pong packet acknowledging ping id 7.
@@ -77,7 +77,7 @@ fn handler_records_sent_datagrams_by_class() {
     let handler = PacketHandler::new(crypt, Arc::new(crate::core::types::NoopLogger));
 
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         let cmd = core
             .build_and_track_packet(PacketType::Command, b"ping".to_vec(), 0, true)
             .unwrap();
@@ -99,7 +99,10 @@ fn handler_records_sent_datagrams_by_class() {
 #[test]
 fn handler_isolates_sequences_and_tracks_control_retransmits() {
     let mut server_crypt = crypt_with_session_secret();
-    let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::core::types::NoopLogger));
+    let handler = PacketHandler::new(
+        server_crypt.clone(),
+        Arc::new(crate::core::types::NoopLogger),
+    );
     let on_packet: Arc<Mutex<Option<OnPacket>>> = Arc::new(Mutex::new(None));
 
     let send_unencrypted = |core: &mut HandlerCore, p_type: PacketType, id: u16, data: &[u8]| {
@@ -117,7 +120,7 @@ fn handler_isolates_sequences_and_tracks_control_retransmits() {
         };
 
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         core.started_at = Instant::now() - Duration::from_secs(5);
         // Interleave Voice & VoiceWhisper with completely unrelated ids (no loss).
         send_unencrypted(&mut core, PacketType::Voice, 10, b"v0");
@@ -150,10 +153,10 @@ fn send_voice_packet_wraps_u16_without_overflow_and_increments_generation() {
     let crypt = Crypt::new(crate::client::crypto::generate_identity(0));
     let handler = PacketHandler::new(crypt, Arc::new(crate::core::types::NoopLogger));
     let (tx, mut rx) = mpsc::unbounded_channel();
-    *handler.send_tx.lock().unwrap() = Some(tx);
+    *handler.send_tx.lock() = Some(tx);
 
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         core.client_id = 0x1234;
         core.packet_counter[PacketType::Voice as usize] = 65534;
     }
@@ -171,7 +174,7 @@ fn send_voice_packet_wraps_u16_without_overflow_and_increments_generation() {
         assert_eq!(datagram[TAG_SIZE + HEADER_SIZE + 2], 5);
     }
 
-    let core = handler.core.lock().unwrap();
+    let core = handler.core.lock();
     assert_eq!(core.packet_counter[PacketType::Voice as usize], 1);
     assert_eq!(core.generation_counter[PacketType::Voice as usize], 1);
 }
@@ -186,7 +189,7 @@ fn send_voice_packet_without_send_tx_does_not_consume_counter() {
         Err(Error::NotConnected)
     ));
 
-    let core = handler.core.lock().unwrap();
+    let core = handler.core.lock();
     assert_eq!(core.packet_counter[PacketType::Voice as usize], 0);
     assert_eq!(core.generation_counter[PacketType::Voice as usize], 0);
 }
@@ -196,7 +199,7 @@ fn send_voice_packet_enforces_484_byte_limit_without_consuming_voice_id() {
     let crypt = Crypt::new(crate::client::crypto::generate_identity(0));
     let handler = PacketHandler::new(crypt, Arc::new(crate::core::types::NoopLogger));
     let (tx, mut rx) = mpsc::unbounded_channel();
-    *handler.send_tx.lock().unwrap() = Some(tx);
+    *handler.send_tx.lock() = Some(tx);
 
     // 484-byte frame fits in a 500-byte datagram.
     handler
@@ -271,13 +274,15 @@ fn crypt_with_session_secret() -> Crypt {
 #[test]
 fn encrypted_voice_and_whisper_decrypt_across_u16_wrap() {
     let mut server_crypt = crypt_with_session_secret();
-    let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::core::types::NoopLogger));
+    let handler = PacketHandler::new(
+        server_crypt.clone(),
+        Arc::new(crate::core::types::NoopLogger),
+    );
     let delivered = Arc::new(Mutex::new(Vec::<(u8, u16, u32, Vec<u8>)>::new()));
     let delivered_cb = Arc::clone(&delivered);
     let on_packet: Arc<Mutex<Option<OnPacket>>> = Arc::new(Mutex::new(Some(Box::new(move |p| {
         delivered_cb
             .lock()
-            .unwrap()
             .push((p.type_flagged & 0x0f, p.id, p.generation_id, p.data));
     }))));
 
@@ -294,7 +299,7 @@ fn encrypted_voice_and_whisper_decrypt_across_u16_wrap() {
     ];
 
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         for (p_type, id, generation) in frames {
             let raw =
                 build_encrypted_s2c_packet(&mut server_crypt, p_type, id, generation, &payload);
@@ -304,7 +309,6 @@ fn encrypted_voice_and_whisper_decrypt_across_u16_wrap() {
 
     let got: Vec<(u8, u16, u32)> = delivered
         .lock()
-        .unwrap()
         .iter()
         .map(|(t, id, generation, _)| (*t, *id, *generation))
         .collect();
@@ -326,11 +330,14 @@ fn encrypted_voice_and_whisper_decrypt_across_u16_wrap() {
 #[test]
 fn encrypted_voice_handles_loss_late_packets_and_rejects_wrong_generation() {
     let mut server_crypt = crypt_with_session_secret();
-    let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::core::types::NoopLogger));
+    let handler = PacketHandler::new(
+        server_crypt.clone(),
+        Arc::new(crate::core::types::NoopLogger),
+    );
     let delivered = Arc::new(Mutex::new(Vec::<(u16, u32)>::new()));
     let delivered_cb = Arc::clone(&delivered);
     let on_packet: Arc<Mutex<Option<OnPacket>>> = Arc::new(Mutex::new(Some(Box::new(move |p| {
-        delivered_cb.lock().unwrap().push((p.id, p.generation_id));
+        delivered_cb.lock().push((p.id, p.generation_id));
     }))));
 
     let payload = [0u8, 1, 0, 2, 4, 0xaa];
@@ -346,7 +353,7 @@ fn encrypted_voice_handles_loss_late_packets_and_rejects_wrong_generation() {
     };
 
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         deliver(&mut core, 64000, 0);
         deliver(&mut core, 464, 1);
         // Wrong-generation packet at id=465 with gen=0 must be rejected.
@@ -357,7 +364,7 @@ fn encrypted_voice_handles_loss_late_packets_and_rejects_wrong_generation() {
     }
 
     assert_eq!(
-        *delivered.lock().unwrap(),
+        *delivered.lock(),
         vec![(64000, 0), (464, 1), (65530, 0), (465, 1)]
     );
 }
@@ -369,12 +376,12 @@ fn handle_raw_packet_preserves_received_at_on_packet() {
     let received = Arc::new(Mutex::new(Vec::new()));
     let received_cb = Arc::clone(&received);
     let on_packet: Arc<Mutex<Option<OnPacket>>> = Arc::new(Mutex::new(Some(Box::new(move |p| {
-        received_cb.lock().unwrap().push(p.received_at);
+        received_cb.lock().push(p.received_at);
     }))));
 
     let expected_at = Instant::now() - Duration::from_millis(42);
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         let mut raw = vec![0u8; TAG_SIZE + 3 + 5];
         raw[..TAG_SIZE].copy_from_slice(&core.crypt.fake_signature);
         raw[TAG_SIZE..TAG_SIZE + 2].copy_from_slice(&1u16.to_be_bytes());
@@ -383,7 +390,7 @@ fn handle_raw_packet_preserves_received_at_on_packet() {
         handle_raw_packet(&mut core, &raw, expected_at, &on_packet);
     }
 
-    assert_eq!(*received.lock().unwrap(), vec![expected_at]);
+    assert_eq!(*received.lock(), vec![expected_at]);
 }
 
 #[test]
@@ -393,7 +400,7 @@ fn init1_resend_survives_incoming_init1_until_final_ack_and_drops_after_init() {
     let delivered = Arc::new(Mutex::new(Vec::<u8>::new()));
     let delivered_cb = Arc::clone(&delivered);
     let on_packet: Arc<Mutex<Option<OnPacket>>> = Arc::new(Mutex::new(Some(Box::new(move |p| {
-        delivered_cb.lock().unwrap().push(p.type_flagged & 0x0f);
+        delivered_cb.lock().push(p.type_flagged & 0x0f);
     }))));
     let on_close: Arc<Mutex<Option<OnClose>>> = Arc::new(Mutex::new(None));
 
@@ -404,7 +411,7 @@ fn init1_resend_survives_incoming_init1_until_final_ack_and_drops_after_init() {
     raw_init1.extend_from_slice(&[0x55u8; 21]);
 
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         let first = core
             .build_and_track_packet(PacketType::Init1, vec![0xaa, 0xbb], 0, true)
             .unwrap();
@@ -413,7 +420,7 @@ fn init1_resend_survives_incoming_init1_until_final_ack_and_drops_after_init() {
         // Incoming Init1 does not clear init_packet_check.
         handle_raw_packet(&mut core, &raw_init1, Instant::now(), &on_packet);
         assert!(core.init_packet_check.is_some());
-        assert_eq!(*delivered.lock().unwrap(), vec![PacketType::Init1 as u8]);
+        assert_eq!(*delivered.lock(), vec![PacketType::Init1 as u8]);
 
         let future = Instant::now() + Duration::from_millis(RESEND_BASE_INTERVAL_MS + 50);
         check_resends_sync(&mut core, future, &on_close);
@@ -424,7 +431,7 @@ fn init1_resend_survives_incoming_init1_until_final_ack_and_drops_after_init() {
     // Only received_final_init_ack clears init_packet_check and stops resends.
     handler.received_final_init_ack();
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         assert!(core.init_packet_check.is_none());
         let future = Instant::now() + Duration::from_millis(RESEND_BASE_INTERVAL_MS * 4);
         check_resends_sync(&mut core, future, &on_close);
@@ -435,7 +442,7 @@ fn init1_resend_survives_incoming_init1_until_final_ack_and_drops_after_init() {
             .set_shared_secret(&[1u8; 10], &[2u8; 10], &[3u8; 20])
             .unwrap();
         handle_raw_packet(&mut core, &raw_init1, Instant::now(), &on_packet);
-        assert_eq!(delivered.lock().unwrap().len(), 1);
+        assert_eq!(delivered.lock().len(), 1);
     }
 }
 
@@ -447,7 +454,7 @@ fn clientek_resends_with_dummy_key_even_after_crypto_init_completes() {
     let payload = b"clientek ek=x proof=y";
 
     let first_datagram = {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         let flags = apply_protocol_flags(PacketType::Command, 0);
         core.build_and_track_packet(PacketType::Command, payload.to_vec(), flags, true)
             .unwrap()
@@ -455,7 +462,7 @@ fn clientek_resends_with_dummy_key_even_after_crypto_init_completes() {
 
     // crypto_init2 completes right after clientek is sent.
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         core.crypt
             .set_shared_secret(&[4u8; 10], &[5u8; 20], &[6u8; 30])
             .unwrap();
@@ -499,15 +506,18 @@ fn clientek_resends_with_dummy_key_even_after_crypto_init_completes() {
 #[test]
 fn drops_invalid_packet_type_bytes_oversized_datagrams_and_unencrypted_commands() {
     let mut server_crypt = crypt_with_session_secret();
-    let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::core::types::NoopLogger));
+    let handler = PacketHandler::new(
+        server_crypt.clone(),
+        Arc::new(crate::core::types::NoopLogger),
+    );
     let delivered = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let delivered_cb = Arc::clone(&delivered);
     let on_packet: Arc<Mutex<Option<OnPacket>>> = Arc::new(Mutex::new(Some(Box::new(move |p| {
-        delivered_cb.lock().unwrap().push(p.data);
+        delivered_cb.lock().push(p.data);
     }))));
 
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         let before_last_msg = core.last_message_received;
         let later = before_last_msg + Duration::from_secs(1);
 
@@ -549,17 +559,20 @@ fn drops_invalid_packet_type_bytes_oversized_datagrams_and_unencrypted_commands(
         assert!(core.pending_sends.is_empty());
     }
 
-    assert!(delivered.lock().unwrap().is_empty());
+    assert!(delivered.lock().is_empty());
 }
 
 #[test]
 fn dummy_keyed_ack_is_only_accepted_for_tracked_dummy_command_id() {
     let mut server_crypt = Crypt::new(crate::client::crypto::generate_identity(0));
-    let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::core::types::NoopLogger));
+    let handler = PacketHandler::new(
+        server_crypt.clone(),
+        Arc::new(crate::core::types::NoopLogger),
+    );
     let on_packet: Arc<Mutex<Option<OnPacket>>> = Arc::new(Mutex::new(None));
 
     let clientek_id = {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         let _ = core.build_and_track_packet(
             PacketType::Command,
             b"clientek ek=x proof=y".to_vec(),
@@ -575,7 +588,7 @@ fn dummy_keyed_ack_is_only_accepted_for_tracked_dummy_command_id() {
         .set_shared_secret(&[4u8; 10], &[5u8; 20], &[6u8; 30])
         .unwrap();
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         core.crypt
             .set_shared_secret(&[4u8; 10], &[5u8; 20], &[6u8; 30])
             .unwrap();
@@ -613,17 +626,20 @@ fn dummy_keyed_ack_is_only_accepted_for_tracked_dummy_command_id() {
 #[test]
 fn oversize_fragmented_command_is_dropped_whole_and_stream_stays_in_step() {
     let mut server_crypt = crypt_with_session_secret();
-    let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::core::types::NoopLogger));
+    let handler = PacketHandler::new(
+        server_crypt.clone(),
+        Arc::new(crate::core::types::NoopLogger),
+    );
     let delivered = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let delivered_cb = Arc::clone(&delivered);
     let on_packet: Arc<Mutex<Option<OnPacket>>> = Arc::new(Mutex::new(Some(Box::new(move |p| {
-        delivered_cb.lock().unwrap().push(p.data);
+        delivered_cb.lock().push(p.data);
     }))));
 
     let chunk = vec![0x61u8; 3_900];
     let count: u16 = 300; // 1.17 MiB > MAX_REASSEMBLED_SIZE (1 MiB)
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         for i in 0..count {
             let flags = if i == 0 || i == count - 1 {
                 PacketFlags::Fragmented
@@ -656,7 +672,7 @@ fn oversize_fragmented_command_is_dropped_whole_and_stream_stays_in_step() {
         assert_eq!(core.queued_bytes, 0);
     }
 
-    let got = delivered.lock().unwrap();
+    let got = delivered.lock();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0], b"AB");
 }
@@ -664,16 +680,19 @@ fn oversize_fragmented_command_is_dropped_whole_and_stream_stays_in_step() {
 #[test]
 fn receive_queue_caps_buffered_bytes_but_still_accepts_needed_drain_packet() {
     let mut server_crypt = crypt_with_session_secret();
-    let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::core::types::NoopLogger));
+    let handler = PacketHandler::new(
+        server_crypt.clone(),
+        Arc::new(crate::core::types::NoopLogger),
+    );
     let delivered = Arc::new(Mutex::new(Vec::<u16>::new()));
     let delivered_cb = Arc::clone(&delivered);
     let on_packet: Arc<Mutex<Option<OnPacket>>> = Arc::new(Mutex::new(Some(Box::new(move |p| {
-        delivered_cb.lock().unwrap().push(p.id);
+        delivered_cb.lock().push(p.id);
     }))));
 
     let payload = vec![0x61u8; MAX_DATAGRAM_SIZE - 64]; // 4032 bytes
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         // Hold id=0 back and flood ids 1..300 (> 1 MiB).
         for id in 1u16..=300 {
             let raw = build_encrypted_s2c_packet_with_flags(
@@ -704,7 +723,7 @@ fn receive_queue_caps_buffered_bytes_but_still_accepts_needed_drain_packet() {
         );
         handle_raw_packet(&mut core, &drain, Instant::now(), &on_packet);
         assert_eq!(core.queued_bytes, 0);
-        assert_eq!(delivered.lock().unwrap().len(), taken + 1);
+        assert_eq!(delivered.lock().len(), taken + 1);
     }
 }
 
@@ -720,12 +739,12 @@ fn send_whisper_packet_frames_clients_channels_and_rejects_limits_without_consum
         Err(Error::NotConnected)
     ));
     assert_eq!(
-        handler.core.lock().unwrap().packet_counter[PacketType::VoiceWhisper as usize],
+        handler.core.lock().packet_counter[PacketType::VoiceWhisper as usize],
         0
     );
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    *handler.send_tx.lock().unwrap() = Some(tx);
+    *handler.send_tx.lock() = Some(tx);
 
     // 1. Client-only direct whisper: VoiceWhisper | Unencrypted, 0 channels, 2 clients.
     handler
@@ -839,7 +858,7 @@ fn send_group_whisper_packet_frames_new_protocol_and_shares_whisper_counter() {
     let handler = PacketHandler::new(crypt, Arc::new(crate::core::types::NoopLogger));
     handler.set_client_id(0x1234);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    *handler.send_tx.lock().unwrap() = Some(tx);
+    *handler.send_tx.lock() = Some(tx);
 
     // Direct whisper takes id 0.
     handler.send_whisper_packet(&[1], &[7], 5, &[]).unwrap();
@@ -901,21 +920,24 @@ fn send_group_whisper_packet_frames_new_protocol_and_shares_whisper_counter() {
 #[test]
 fn stalled_command_hole_closes_connection_with_connection_stalled_error() {
     let mut server_crypt = crypt_with_session_secret();
-    let handler = PacketHandler::new(server_crypt.clone(), Arc::new(crate::core::types::NoopLogger));
+    let handler = PacketHandler::new(
+        server_crypt.clone(),
+        Arc::new(crate::core::types::NoopLogger),
+    );
     let delivered = Arc::new(Mutex::new(Vec::<u16>::new()));
     let delivered_cb = Arc::clone(&delivered);
     let on_packet: Arc<Mutex<Option<OnPacket>>> = Arc::new(Mutex::new(Some(Box::new(move |p| {
-        delivered_cb.lock().unwrap().push(p.id);
+        delivered_cb.lock().push(p.id);
     }))));
     let closed = Arc::new(Mutex::new(Vec::<Option<Error>>::new()));
     let closed_cb = Arc::clone(&closed);
     let on_close: Arc<Mutex<Option<OnClose>>> = Arc::new(Mutex::new(Some(Box::new(move |err| {
-        closed_cb.lock().unwrap().push(err);
+        closed_cb.lock().push(err);
     }))));
 
     let t0 = Instant::now();
     {
-        let mut core = handler.core.lock().unwrap();
+        let mut core = handler.core.lock();
         // Deliver id=1 while id=0 is missing.
         let raw = build_encrypted_s2c_packet_with_flags(
             &mut server_crypt,
@@ -931,15 +953,15 @@ fn stalled_command_hole_closes_connection_with_connection_stalled_error() {
         // At 4s: still waiting, not closed, and id=1 is NOT fast-forwarded past id=0.
         check_resends_sync(&mut core, t0 + Duration::from_millis(4_000), &on_close);
         assert!(!core.closed);
-        assert!(delivered.lock().unwrap().is_empty());
+        assert!(delivered.lock().is_empty());
 
         // Past 5s: connection closes with ConnectionStalled.
         check_resends_sync(&mut core, t0 + Duration::from_millis(5_001), &on_close);
         assert!(core.closed);
     }
 
-    assert!(delivered.lock().unwrap().is_empty());
-    let closed_errors = closed.lock().unwrap();
+    assert!(delivered.lock().is_empty());
+    let closed_errors = closed.lock();
     assert_eq!(closed_errors.len(), 1);
     assert!(matches!(closed_errors[0], Some(Error::ConnectionStalled)));
 }

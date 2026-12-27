@@ -2,8 +2,8 @@
 
 # tsclient-rs
 
-**A clean-room TeamSpeak 3 / 5 / 6 client protocol library in safe Rust.**
-Ported from [teamspeak-js](https://github.com/honeybbq/teamspeak-js).
+**A 1:1 clean-room Rust port of [teamspeak-js](https://github.com/honeybbq/teamspeak-js) for the TeamSpeak 3 / 5 / 6 client protocol.**
+Excludes ServerQuery; adds optional extras such as OpenProtocol and network telemetry.
 
 [![CI](https://github.com/Dr1mH4X/tsclient-rs/actions/workflows/publish.yml/badge.svg)](https://github.com/Dr1mH4X/tsclient-rs/actions/workflows/publish.yml)
 [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](https://crates.io/crates/tsclient-rs)

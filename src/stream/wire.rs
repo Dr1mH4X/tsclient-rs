@@ -766,9 +766,8 @@ mod tests {
         assert_eq!(updated.client_id, 5);
         assert_eq!(updated.transport, Some(StreamTransport::P2p));
 
-        let mode_zero =
-            stream_info_from(&params(&[("id", "u-1"), ("mode", "0")]), Some(&started))
-                .expect("mode=0 becomes Unknown(0)");
+        let mode_zero = stream_info_from(&params(&[("id", "u-1"), ("mode", "0")]), Some(&started))
+            .expect("mode=0 becomes Unknown(0)");
         assert_eq!(mode_zero.transport, Some(StreamTransport::Unknown(0)));
         assert_eq!(mode_zero.name, "Demo");
 

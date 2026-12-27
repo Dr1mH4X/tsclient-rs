@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use crate::client::crypto::{UidAlgorithm, uid_algorithm_for_version};
+use crate::client::view::parse_icon_id;
 use crate::core::helpers::{parse_major_version, parse_u64};
 use crate::core::types::ServerInfo;
-use crate::client::view::parse_icon_id;
 
 /// Server generation inferred from `virtualserver_version`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

@@ -22,17 +22,17 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
     let inner_ref = Arc::clone(&client.inner);
     let handler_ref = Arc::clone(&client.handler);
 
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
-        sent_ref.lock().unwrap().push(cmd.clone());
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
+        sent_ref.lock().push(cmd.clone());
         let rc = crate::core::command::parse_command(&cmd)
             .and_then(|c| c.params.get("return_code").cloned())
             .unwrap_or_default();
         let inner_ref = Arc::clone(&inner_ref);
         let handler_ref = Arc::clone(&handler_ref);
         tokio::spawn(async move {
-            let sender = handler_ref.lock().unwrap().create_packet_sender();
-            let mut inner = inner_ref.lock().unwrap();
+            let sender = handler_ref.lock().create_packet_sender();
+            let mut inner = inner_ref.lock();
             if cmd.starts_with("verifyserverpassword ") {
                 if cmd.contains("5en6G6MezRroT3XKqkdPOmY") {
                     inner.handle_command_lines(
@@ -229,10 +229,10 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
     });
 
     // Complete handshake + welcome so cmd_track buffers inline responses and view is Live.
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
-        inner.view.write().unwrap().reset();
+        let mut inner = client.inner.lock();
+        inner.view.write().reset();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_lines(
@@ -324,7 +324,7 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
     assert_eq!(recovered_sg, 19);
 
     // copy_server_group onto existing target != 0 returns target directly without list fallback.
-    let sent_before_copy = sent.lock().unwrap().len();
+    let sent_before_copy = sent.lock().len();
     assert_eq!(
         client
             .copy_server_group(6, 7, "Existing", GroupType::Regular)
@@ -332,7 +332,7 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
             .unwrap(),
         7
     );
-    assert_eq!(sent.lock().unwrap().len(), sent_before_copy + 1);
+    assert_eq!(sent.lock().len(), sent_before_copy + 1);
 
     let created_cg = client
         .create_channel_group("Mods", GroupType::Regular)
@@ -418,7 +418,7 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
     );
 
     // 8. Empty batch slices send zero commands.
-    let count_before_empty = sent.lock().unwrap().len();
+    let count_before_empty = sent.lock().len();
     client
         .move_clients(&[], 1, &ClientsMoveOptions::default())
         .await
@@ -444,7 +444,7 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
             .unwrap()
             .is_empty()
     );
-    assert_eq!(sent.lock().unwrap().len(), count_before_empty);
+    assert_eq!(sent.lock().len(), count_before_empty);
 }
 
 #[tokio::test]
@@ -456,7 +456,7 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
         ClientOptions::default(),
     );
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.cmd_track.signal_welcome_complete();
@@ -467,10 +467,10 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
     let sent_ref = Arc::clone(&sent);
     let db_mode_ref = Arc::clone(&db_mode);
     let inner_ref = Arc::clone(&client.inner);
-    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+    let sender = Arc::new(client.handler.lock().create_packet_sender());
 
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let db_mode_ref = Arc::clone(&db_mode_ref);
         let inner_ref = Arc::clone(&inner_ref);
@@ -483,11 +483,11 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
             let rc = crate::core::command::parse_command(&cmd)
                 .and_then(|c| c.params.get("return_code").cloned())
                 .unwrap_or_default();
-            sent_ref.lock().unwrap().push(clean.clone());
-            let mut inner = inner_ref.lock().unwrap();
+            sent_ref.lock().push(clean.clone());
+            let mut inner = inner_ref.lock();
 
             if clean.starts_with("clientdblist") {
-                let mode = db_mode_ref.lock().unwrap().clone();
+                let mode = db_mode_ref.lock().clone();
                 match mode.as_str() {
                     "1281_end" => match clean.as_str() {
                         "clientdblist start=0 duration=2" => {
@@ -660,7 +660,7 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
             .iterate_client_database(crate::PagingOptions { page_size: 0 })
             .is_err()
     );
-    assert!(sent.lock().unwrap().is_empty());
+    assert!(sent.lock().is_empty());
 
     // 1. Paging walks until 1281.
     let mut pager = client
@@ -673,7 +673,7 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
     assert_eq!(ids, vec![1, 2, 3, 4]);
 
     // 2. Short first page (server capped to 2 despite page_size=100) keeps going and stops on page of len 1.
-    *db_mode.lock().unwrap() = "short_cap".into();
+    *db_mode.lock() = "short_cap".into();
     let all = client
         .list_all_client_database(crate::PagingOptions::default())
         .await
@@ -684,8 +684,8 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
     );
 
     // 3. Stagnant server ignoring `start` stops after 2 requests instead of infinite looping.
-    *db_mode.lock().unwrap() = "stagnant".into();
-    let before = sent.lock().unwrap().len();
+    *db_mode.lock() = "stagnant".into();
+    let before = sent.lock().len();
     let stagnant = client
         .list_all_client_database(crate::PagingOptions { page_size: 2 })
         .await
@@ -694,10 +694,10 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
         stagnant.iter().map(|e| e.database_id).collect::<Vec<_>>(),
         vec![1, 2]
     );
-    assert_eq!(sent.lock().unwrap().len() - before, 2);
+    assert_eq!(sent.lock().len() - before, 2);
 
     // 4. Non-1281 error propagates mid-walk.
-    *db_mode.lock().unwrap() = "err_page2".into();
+    *db_mode.lock() = "err_page2".into();
     let mut err_pager = client
         .iterate_client_database(crate::PagingOptions { page_size: 2 })
         .unwrap();
@@ -711,7 +711,7 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
     );
 
     // 5. list_client_database with -count + find / info / edit / delete.
-    *db_mode.lock().unwrap() = "count".into();
+    *db_mode.lock() = "count".into();
     let counted = client
         .list_client_database(crate::ClientDatabasePageOptions {
             start: Some(0),
@@ -805,7 +805,7 @@ async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_en
         ClientOptions::default(),
     );
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.cmd_track.signal_welcome_complete();
@@ -816,10 +816,10 @@ async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_en
     let empty_ref = Arc::clone(&empty_mode);
     let sent_ref = Arc::clone(&sent);
     let inner_ref = Arc::clone(&client.inner);
-    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+    let sender = Arc::new(client.handler.lock().create_packet_sender());
 
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
         let empty_ref = Arc::clone(&empty_ref);
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
@@ -832,8 +832,8 @@ async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_en
             let rc = crate::core::command::parse_command(&cmd)
                 .and_then(|c| c.params.get("return_code").cloned())
                 .unwrap_or_default();
-            sent_ref.lock().unwrap().push(clean.clone());
-            let mut inner = inner_ref.lock().unwrap();
+            sent_ref.lock().push(clean.clone());
+            let mut inner = inner_ref.lock();
 
             if empty_ref.load(std::sync::atomic::Ordering::Acquire)
                 && (clean == "privilegekeylist"
@@ -976,7 +976,7 @@ async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_en
         .await
         .unwrap();
     assert!(
-        sent.lock().unwrap().last().unwrap().contains(
+        sent.lock().last().unwrap().contains(
             "pw=temp123 desc=guest duration=1 tcid=2 tcpw=5en6G6MezRroT3XKqkdPOmY\\/BfQ="
         )
     );

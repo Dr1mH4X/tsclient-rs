@@ -1,10 +1,10 @@
 # AGENTS.md
 
-Clean-room Rust port of [teamspeak-js](https://github.com/honeybbq/teamspeak-js) (primary) and [teamspeak-go](https://github.com/honeybbq/teamspeak-go).
+1:1 clean-room Rust port of [teamspeak-js](https://github.com/honeybbq/teamspeak-js) (primary, excluding ServerQuery; plus Rust-side extras such as OpenProtocol and network telemetry) and [teamspeak-go](https://github.com/honeybbq/teamspeak-go).
 
 ## Reference and compatibility
 
-- `src/` mirrors `teamspeak-js/src/`. Before changing behavior or naming, read the matching JS file (clone to a temp dir, delete afterwards); JS wins on disagreement.
+- `src/` mirrors `teamspeak-js/src/` 1:1 for all non-ServerQuery modules (ServerQuery is out of scope; optional extras like OpenProtocol and network telemetry are maintained here). Before changing behavior or naming, read the matching JS file (clone to a temp dir, delete afterwards); JS wins on disagreement.
 - Public camelCase exports in `src/lib.rs` are compatibility surface, not style drift.
 
 ## Judgment calls

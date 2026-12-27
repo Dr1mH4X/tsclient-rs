@@ -1,8 +1,10 @@
 //! Reliable command resend timers, idle/stalled-hole timeout detection, and close dispatch.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
+
+use parking_lot::Mutex;
 
 use crate::Error;
 use crate::client::crypto::Crypt;
@@ -132,7 +134,7 @@ pub(super) fn mark_closed(c: &mut HandlerCore, err: Option<Error>) -> Option<Opt
 }
 
 pub(super) fn deliver_close(on_close: &Arc<Mutex<Option<OnClose>>>, err: Option<Error>) {
-    let mut cb = on_close.lock().unwrap();
+    let mut cb = on_close.lock();
     if let Some(ref mut f) = *cb {
         f(err);
     }

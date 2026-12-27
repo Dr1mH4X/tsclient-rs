@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use crate::Client;
 use crate::Error;
 use crate::ErrorCode;
+use crate::client::view::{parse_channel_group, parse_server_group};
 use crate::core::command::{build_command_ordered, build_command_owned, build_command_rows};
 use crate::core::helpers;
 use crate::core::types::{
     BatchOptions, ChannelGroup, ChannelGroupClientListOptions, ChannelGroupMembership, GroupType,
     ServerGroup, ServerGroupMember, ServerGroupRef,
 };
-use crate::client::view::{parse_channel_group, parse_server_group};
 
 use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS};
 
@@ -55,10 +55,12 @@ pub(crate) fn created_group_id(
     }
     let id = if best_typed > 0 { best_typed } else { best_any };
     if id == 0 {
-        return Err(Error::NoData(crate::core::errors::NoDataError::with_message(
-            command,
-            format!("the server did not report the new group \"{name}\" for {command}"),
-        )));
+        return Err(Error::NoData(
+            crate::core::errors::NoDataError::with_message(
+                command,
+                format!("the server did not report the new group \"{name}\" for {command}"),
+            ),
+        ));
     }
     Ok(id)
 }

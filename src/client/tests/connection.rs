@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::core::command::parse_command;
 use crate::client::transport::PacketType;
+use crate::core::command::parse_command;
 
 use super::super::*;
 use super::harness::{
@@ -26,9 +26,9 @@ async fn banned_error_is_kept_as_disconnect_cause() {
             let _ = tx.send(d);
         }
     }));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connected;
         inner.handle_error(
             &HashMap::from([
@@ -66,10 +66,10 @@ async fn pre_init_commands_drop_forged_notifications_and_initserver_before_crypt
             let _ = tx.send(m.message);
         }
     }));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
 
     let (waker_id, connect_rx) = {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connecting;
         assert!(!inner.crypt.crypto_init_complete);
         inner.handle_command_str(
@@ -89,7 +89,7 @@ async fn pre_init_commands_drop_forged_notifications_and_initserver_before_crypt
 
     // `error` IS allowed pre-init and fails the connecting attempt immediately.
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.handle_command_str(
             "error id=3329 msg=connection\\sfailed,\\syou\\sare\\sbanned",
             &sender,
@@ -149,7 +149,8 @@ async fn connect_rejects_on_puzzle_too_hard_handshake_error_and_server_error_ove
         let server_task = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             let (_, peer) = server.recv_from(&mut buf).await.unwrap();
-            let step3 = build_s2c_init1_step3_datagram(crate::client::crypto::MAX_RSA_CHALLENGE_LEVEL + 1);
+            let step3 =
+                build_s2c_init1_step3_datagram(crate::client::crypto::MAX_RSA_CHALLENGE_LEVEL + 1);
             let _ = server.send_to(&step3, peer).await;
         });
 
@@ -494,7 +495,10 @@ async fn connect_completes_ts6_handshake_parses_capabilities_sha256_uid_and_send
     let caps = client.server_capabilities();
     assert_eq!(caps.family, crate::client::capabilities::ServerFamily::Ts6);
     assert_eq!(caps.major, 6);
-    assert_eq!(caps.uid_algorithm, crate::client::crypto::UidAlgorithm::Sha256);
+    assert_eq!(
+        caps.uid_algorithm,
+        crate::client::crypto::UidAlgorithm::Sha256
+    );
     assert_eq!(caps.server_id, 1);
     assert_eq!(caps.server_uid, "serverUidTs6=");
     assert_eq!(caps.welcome_message, "Welcome TS6");
@@ -548,11 +552,11 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
             ..ClientOptions::default()
         },
     );
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
 
     // The first clientinit carries the full connection parameters and the one-shot privilege key, and does not clear privilege_key before initserver.
     let first_cmd = {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         let cmd = crate::client::handshake::build_client_init_command(&inner);
         crate::client::handshake::send_client_init(&mut inner, &sender);
         assert_eq!(inner.client_init_options.privilege_key, "abc DEF+/=");
@@ -598,7 +602,7 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
 
     // After initserver succeeds the privilege key is consumed and cleared; later reconnects carry no privilege key but keep meta_data / version / platform.
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_lines("initserver aclid=7", &sender);
@@ -606,7 +610,7 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
         assert!(inner.client_init_options.privilege_key.is_empty());
     }
     let second_cmd = {
-        let inner = client.inner.lock().unwrap();
+        let inner = client.inner.lock();
         assert!(inner.client_init_options.privilege_key.is_empty());
         crate::client::handshake::build_client_init_command(&inner)
     };
@@ -648,7 +652,7 @@ async fn client_options_custom_version_platform_meta_data_and_one_time_privilege
         ClientOptions::default(),
     );
     let default_cmd =
-        crate::client::handshake::build_client_init_command(&default_client.inner.lock().unwrap());
+        crate::client::handshake::build_client_init_command(&default_client.inner.lock());
     let parsed_default = parse_command(&default_cmd).expect("valid default clientinit");
     assert_eq!(
         parsed_default
@@ -857,7 +861,7 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
                 factor: 1.0,
                 jitter: 0.0,
                 max_attempts: 2,
-            backoff: None,
+                backoff: None,
                 should_retry: None,
             }),
             ..ClientOptions::default()
@@ -871,33 +875,27 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
         .expect_err("attempt 1 must fail with ServerError 1028");
     assert!(matches!(err1, Error::ServerError { ref id, .. } if id == "1028"));
     assert_eq!(
-        client
-            .inner
-            .lock()
-            .unwrap()
-            .client_init_options
-            .privilege_key,
+        client.inner.lock().client_init_options.privilege_key,
         "tok-123+/="
     );
 
     // 2. Second connect attempt times out before initserver -> privilege_key still retained.
     let err2 = tokio::time::timeout(
         Duration::from_secs(3),
-        client
-            .connect_context()
-            .connect_once(false, 1, Some(Duration::from_millis(120)), None, None),
+        client.connect_context().connect_once(
+            false,
+            1,
+            Some(Duration::from_millis(120)),
+            None,
+            None,
+        ),
     )
     .await
     .expect("attempt 2 outer timeout")
     .expect_err("attempt 2 must fail with ConnectionTimeout");
     assert!(matches!(err2, Error::ConnectionTimeout));
     assert_eq!(
-        client
-            .inner
-            .lock()
-            .unwrap()
-            .client_init_options
-            .privilege_key,
+        client.inner.lock().client_init_options.privilege_key,
         "tok-123+/="
     );
 
@@ -911,7 +909,6 @@ async fn privilege_key_survives_pre_initserver_failure_and_timeout_until_initser
         client
             .inner
             .lock()
-            .unwrap()
             .client_init_options
             .privilege_key
             .is_empty()
@@ -975,11 +972,11 @@ async fn inbound_loop_prioritizes_terminal_packet_over_close_signal() {
             "Bot".to_string(),
             ClientOptions::default(),
         );
-        let sender = client.handler.lock().unwrap().create_packet_sender();
+        let sender = client.handler.lock().create_packet_sender();
         let (packet_tx, packet_rx) = mpsc::unbounded_channel();
         let (close_tx, close_rx) = mpsc::unbounded_channel();
         let connect_rx = {
-            let mut inner = client.inner.lock().unwrap();
+            let mut inner = client.inner.lock();
             inner.status = ClientStatus::Connecting;
             inner.crypt.crypto_init_complete = true;
             inner.packet_rx = packet_rx;
@@ -1037,11 +1034,11 @@ async fn inbound_loop_prioritizes_terminal_packet_over_close_signal() {
             }
         }));
 
-        let sender = client.handler.lock().unwrap().create_packet_sender();
+        let sender = client.handler.lock().create_packet_sender();
         let (packet_tx, packet_rx) = mpsc::unbounded_channel();
         let (close_tx, close_rx) = mpsc::unbounded_channel();
         {
-            let mut inner = client.inner.lock().unwrap();
+            let mut inner = client.inner.lock();
             inner.status = ClientStatus::Connected;
             inner.crypt.crypto_init_complete = true;
             inner.clid = 7;
@@ -1098,45 +1095,43 @@ async fn disconnect_sends_reasonid_8_bypasses_throttle_and_exits_early_on_leftvi
     let mut trace = crate::client::trace::ClientTrace::default();
     {
         let m = Arc::clone(&milestones);
-        trace.resolve_start = Some(Arc::new(move |_| m.lock().unwrap().push("resolve_start")));
+        trace.resolve_start = Some(Arc::new(move |_| m.lock().push("resolve_start")));
     }
     {
         let m = Arc::clone(&milestones);
-        trace.resolve_done = Some(Arc::new(move |_| m.lock().unwrap().push("resolve_done")));
+        trace.resolve_done = Some(Arc::new(move |_| m.lock().push("resolve_done")));
     }
     {
         let m = Arc::clone(&milestones);
-        trace.connect_start = Some(Arc::new(move |_| m.lock().unwrap().push("connect_start")));
+        trace.connect_start = Some(Arc::new(move |_| m.lock().push("connect_start")));
     }
     {
         let m = Arc::clone(&milestones);
-        trace.connect_done = Some(Arc::new(move |_| m.lock().unwrap().push("connect_done")));
+        trace.connect_done = Some(Arc::new(move |_| m.lock().push("connect_done")));
     }
     {
         let m = Arc::clone(&milestones);
-        trace.session_start = Some(Arc::new(move |_| m.lock().unwrap().push("session_start")));
+        trace.session_start = Some(Arc::new(move |_| m.lock().push("session_start")));
     }
     {
         let m = Arc::clone(&milestones);
-        trace.welcome_done = Some(Arc::new(move |_| m.lock().unwrap().push("welcome_done")));
+        trace.welcome_done = Some(Arc::new(move |_| m.lock().push("welcome_done")));
     }
     {
         let m = Arc::clone(&milestones);
-        trace.disconnect_start = Some(Arc::new(move |_| {
-            m.lock().unwrap().push("disconnect_start")
-        }));
+        trace.disconnect_start = Some(Arc::new(move |_| m.lock().push("disconnect_start")));
     }
     {
         let m = Arc::clone(&milestones);
         let ack = Arc::clone(&disc_ack);
         trace.disconnect_done = Some(Arc::new(move |info| {
-            m.lock().unwrap().push("disconnect_done");
-            *ack.lock().unwrap() = Some(info.acknowledged);
+            m.lock().push("disconnect_done");
+            *ack.lock() = Some(info.acknowledged);
         }));
     }
     {
         let m = Arc::clone(&milestones);
-        trace.session_end = Some(Arc::new(move |_| m.lock().unwrap().push("session_end")));
+        trace.session_end = Some(Arc::new(move |_| m.lock().push("session_end")));
     }
 
     let mut client = Client::new(
@@ -1233,9 +1228,9 @@ async fn disconnect_sends_reasonid_8_bypasses_throttle_and_exits_early_on_leftvi
     // View is now Stale and still preserves view.server()!
     assert_eq!(view.status(), ViewStatus::Stale);
     assert_eq!(view.server().name, "TraceSrv");
-    assert_eq!(*disc_ack.lock().unwrap(), Some(true));
+    assert_eq!(*disc_ack.lock(), Some(true));
     assert_eq!(
-        *milestones.lock().unwrap(),
+        *milestones.lock(),
         vec![
             "resolve_start",
             "resolve_done",
@@ -1252,7 +1247,7 @@ async fn disconnect_sends_reasonid_8_bypasses_throttle_and_exits_early_on_leftvi
 
 #[tokio::test]
 async fn trace_hooks_read_client_getters_without_deadlock_and_session_start_precedes_connect_return()
-{
+ {
     let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = server.local_addr().unwrap();
 
@@ -1264,39 +1259,28 @@ async fn trace_hooks_read_client_getters_without_deadlock_and_session_start_prec
         let obs = Arc::clone(&observed);
         let slot = Arc::clone(&inner_slot);
         trace.connect_done = Some(Arc::new(move |_| {
-            let status = slot
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|inner| inner.lock().unwrap().status);
-            obs.lock().unwrap().push(format!("connect_done:{status:?}"));
+            let status = slot.lock().as_ref().map(|inner| inner.lock().status);
+            obs.lock().push(format!("connect_done:{status:?}"));
         }));
     }
     {
         let obs = Arc::clone(&observed);
         let slot = Arc::clone(&inner_slot);
         trace.handshake_done = Some(Arc::new(move |_| {
-            let status = slot
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|inner| inner.lock().unwrap().status);
-            obs.lock()
-                .unwrap()
-                .push(format!("handshake_done:{status:?}"));
+            let status = slot.lock().as_ref().map(|inner| inner.lock().status);
+            obs.lock().push(format!("handshake_done:{status:?}"));
         }));
     }
     {
         let obs = Arc::clone(&observed);
         let slot = Arc::clone(&inner_slot);
         trace.session_start = Some(Arc::new(move |info| {
-            let guard = slot.lock().unwrap();
-            let inner = guard.as_ref().expect("client inner set").lock().unwrap();
+            let guard = slot.lock();
+            let inner = guard.as_ref().expect("client inner set").lock();
             assert_eq!(inner.status, ClientStatus::Connected);
             assert_eq!(inner.clid, info.client_id);
             let _caps = &inner.capabilities;
             obs.lock()
-                .unwrap()
                 .push(format!("session_start:clid={}", inner.clid));
         }));
     }
@@ -1310,7 +1294,7 @@ async fn trace_hooks_read_client_getters_without_deadlock_and_session_start_prec
             ..ClientOptions::default()
         },
     );
-    *inner_slot.lock().unwrap() = Some(Arc::clone(&client.inner));
+    *inner_slot.lock() = Some(Arc::clone(&client.inner));
 
     let inner = Arc::clone(&client.inner);
     let handler = Arc::clone(&client.handler);
@@ -1331,7 +1315,7 @@ async fn trace_hooks_read_client_getters_without_deadlock_and_session_start_prec
     res.expect("connect must not deadlock").expect("connect ok");
 
     // `session_start` must have already completed before `connect()` resolved.
-    let snapshot = observed.lock().unwrap().clone();
+    let snapshot = observed.lock().clone();
     assert_eq!(
         snapshot,
         vec![

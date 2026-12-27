@@ -20,12 +20,8 @@ use super::{
 };
 
 impl StreamsInner {
-    pub(super) fn on_notification(
-        self: &Arc<Self>,
-        name: &str,
-        params: &HashMap<String, String>,
-    ) {
-        if self.state.lock().unwrap().disposed {
+    pub(super) fn on_notification(self: &Arc<Self>, name: &str, params: &HashMap<String, String>) {
+        if self.state.lock().disposed {
             return;
         }
         let Ok(notif) = StreamNotificationName::from_str(name) else {
@@ -41,7 +37,7 @@ impl StreamsInner {
                 if clid == 0 {
                     return;
                 }
-                let published = self.state.lock().unwrap().published.get(id).cloned();
+                let published = self.state.lock().published.get(id).cloned();
                 if let Some(published) = published {
                     if params.get("is_remove").map(String::as_str) == Some("1") {
                         published.inner.viewer_gone(clid);
@@ -63,7 +59,7 @@ impl StreamsInner {
                 if clid == 0 {
                     return;
                 }
-                let info = self.state.lock().unwrap().infos.get(id).cloned();
+                let info = self.state.lock().infos.get(id).cloned();
                 if let Some(info) = info {
                     let _ = self.hub.emit(StreamsEvent::ViewerJoined(StreamViewerEvent {
                         info,
@@ -78,7 +74,7 @@ impl StreamsInner {
                 let id = params.get("id").map(String::as_str).unwrap_or("");
                 if !id.is_empty() {
                     self.end_stream(id, reason_of(params), StreamEndCause::Server);
-                    self.state.lock().unwrap().orphans.remove(&id.to_string());
+                    self.state.lock().orphans.remove(&id.to_string());
                 }
             }
         }
@@ -88,7 +84,7 @@ impl StreamsInner {
         let Some(id) = params.get("id").filter(|s| !s.is_empty()) else {
             return;
         };
-        let known = self.state.lock().unwrap().infos.get(id).cloned();
+        let known = self.state.lock().infos.get(id).cloned();
         if let Some(info) = stream_info_from(params, known.as_ref()) {
             self.learn(info);
         }
@@ -96,7 +92,7 @@ impl StreamsInner {
 
     pub(super) fn learn(&self, info: StreamInfo) {
         let event = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if state.orphans.contains(&info.id) {
                 return;
             }
@@ -121,7 +117,7 @@ impl StreamsInner {
         let offer = params.get("offer").cloned().unwrap_or_default();
 
         let rejected = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             let Some(entry) = state.watching.get(id) else {
                 return;
             };
@@ -185,7 +181,7 @@ impl StreamsInner {
         let clid = client_of(params, "clid");
         let json = params.get("json").map(String::as_str).unwrap_or("");
 
-        let published = self.state.lock().unwrap().published.get(id).cloned();
+        let published = self.state.lock().published.get(id).cloned();
         if let Some(published) = published
             && published.inner.signal(clid, json)
         {
@@ -200,7 +196,7 @@ impl StreamsInner {
         }
 
         let action = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if let Some(watch) = state.watching.get_mut(id) {
                 if let Some(view) = watch.view.clone() {
                     SignalResult::Delivered(view)
@@ -249,7 +245,7 @@ impl StreamsInner {
         }
         let self_clid = self.client.upgrade().map_or(0, |h| h.client_id());
         let (published, view, info) = {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock();
             let published = state.published.get(id).cloned();
             let view = state.watching.get(id).and_then(|w| w.view.clone());
             let info = state.infos.get(id).cloned();
@@ -306,7 +302,7 @@ impl StreamsInner {
 
     pub(super) fn end_stream(&self, id: &str, reason: u32, cause: StreamEndCause) {
         let (info, published, mut watch, cancel_timer) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if cause != StreamEndCause::Gone {
                 state.stopped.insert(id.to_string());
             }
@@ -355,7 +351,7 @@ impl StreamsInner {
             .is_some_and(|handle| handle.status() == ClientStatus::Connected);
 
         let (attempts, published, watching, gone_timers) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if cause == StreamEndCause::Disposed {
                 state.disposed = true;
                 state.denied.clear();
@@ -363,7 +359,7 @@ impl StreamsInner {
             let attempts: Vec<Arc<PublishAttempt>> =
                 state.publishing.drain().map(|(_, a)| a).collect();
             for attempt in &attempts {
-                attempt.state.lock().unwrap().reset = true;
+                attempt.state.lock().reset = true;
             }
             state.orphans.clear();
             state.stopped.clear();
@@ -425,6 +421,6 @@ impl StreamsInner {
             }
         }
         // Clear closed_views AFTER ending all views, since PeerInner::end invokes StreamViewHost::on_closed.
-        self.state.lock().unwrap().closed_views.clear();
+        self.state.lock().closed_views.clear();
     }
 }

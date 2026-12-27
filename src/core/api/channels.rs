@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use crate::Client;
 use crate::Error;
 use crate::ErrorCode;
+use crate::client::view::{parse_channel, parse_channel_info};
 use crate::core::command::{build_command_ordered, build_command_owned};
 use crate::core::helpers;
 use crate::core::types::{
     BannerMode, ChannelCreateProperties, ChannelEditProperties, ChannelInfo, ChannelListOptions,
     ChannelMatch, Codec,
 };
-use crate::client::view::{parse_channel, parse_channel_info};
 
 use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS};
 
@@ -204,7 +204,10 @@ pub async fn create_channel(
         .ok_or_else(|| {
             Error::NoData(crate::core::errors::NoDataError::with_message(
                 "channelcreate",
-                format!("the server did not report the new channel \"{}\"", properties.name),
+                format!(
+                    "the server did not report the new channel \"{}\"",
+                    properties.name
+                ),
             ))
         })
 }

@@ -1,9 +1,10 @@
 //! Connection attempt lifecycle and optional built-in reconnect loop — mirrors
 //! `teamspeak-js/src/client/client.ts`.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 
 use crate::Error;
@@ -77,37 +78,34 @@ impl WeakConnectContext {
 
 impl ConnectContext {
     pub(super) fn reset_for_connect(&self) {
-        self.handler.lock().unwrap().close();
+        self.handler.lock().close();
 
         let new_crypt = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock();
             Crypt::new(inner.identity.clone())
         };
 
         // Replace the PacketHandler entirely, matching JS resetForConnect.
-        *self.handler.lock().unwrap() =
-            PacketHandler::new(new_crypt.clone(), Arc::clone(&self.logger));
+        *self.handler.lock() = PacketHandler::new(new_crypt.clone(), Arc::clone(&self.logger));
 
         let (packet_tx, packet_rx) = mpsc::unbounded_channel();
         let (close_tx, close_rx) = mpsc::unbounded_channel();
 
         self.handler
             .lock()
-            .unwrap()
             .set_on_packet(Box::new(move |p: Packet| {
                 let _ = packet_tx.send(p);
             }));
         let close_tx_for_inner = close_tx.clone();
         self.handler
             .lock()
-            .unwrap()
             .set_on_close(Box::new(move |err: Option<Error>| {
                 let _ = close_tx.send(err);
             }));
 
-        let sender = self.handler.lock().unwrap().create_packet_sender();
+        let sender = self.handler.lock().create_packet_sender();
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             inner.connection_epoch = inner.connection_epoch.wrapping_add(1);
             inner.pending_disconnect_done = None;
             inner.session_down = AbortSignal::new();
@@ -118,7 +116,7 @@ impl ConnectContext {
             inner.cmd_track.reset(Error::NotConnected);
             inner.cmd_track.set_own_client_id(0);
             inner.ft_track.reset();
-            inner.view.write().unwrap().reset();
+            inner.view.write().reset();
             inner.reset_session_metadata();
             inner.nickname = inner.requested_nickname.clone();
             inner.clid = 0;
@@ -126,8 +124,8 @@ impl ConnectContext {
             inner.close_rx = close_rx;
             inner.close_tx = close_tx_for_inner;
         }
-        *self.final_cmd_handler.lock().unwrap() =
-            Client::build_cmd_handler_simple(&self.inner.lock().unwrap().cmd_middlewares, &sender);
+        *self.final_cmd_handler.lock() =
+            Client::build_cmd_handler_simple(&self.inner.lock().cmd_middlewares, &sender);
     }
 
     pub(super) async fn connect_once(
@@ -145,11 +143,11 @@ impl ConnectContext {
                 sig.reason().unwrap_or_else(|| "aborted".to_string()),
             ));
         }
-        let disconnects_before = self.inner.lock().unwrap().disconnect_seq;
+        let disconnects_before = self.inner.lock().disconnect_seq;
 
         // Wait for any in-flight `disconnect()` goodbye/teardown to complete first.
         loop {
-            let rx = self.inner.lock().unwrap().leaving.clone();
+            let rx = self.inner.lock().leaving.clone();
             let Some(mut rx) = rx else { break };
             if *rx.borrow() {
                 break;
@@ -192,7 +190,7 @@ impl ConnectContext {
 
         // Wait for any prior session's `disconnected` event to finish delivering.
         loop {
-            let rx = self.inner.lock().unwrap().pending_disconnect_done.clone();
+            let rx = self.inner.lock().pending_disconnect_done.clone();
             let Some(mut rx) = rx else { break };
             if *rx.borrow() {
                 break;
@@ -234,7 +232,7 @@ impl ConnectContext {
         }
 
         let (addr, reconnect_opts, version_validation, socket_factory, trace) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock();
             if inner.disconnect_seq != disconnects_before {
                 return Err(Error::NotConnected);
             }
@@ -261,7 +259,7 @@ impl ConnectContext {
         }
 
         if !is_reconnect {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             inner.stopped = false;
         }
 
@@ -269,7 +267,7 @@ impl ConnectContext {
 
         let attempt_abort = AbortSignal::new();
         let (waker_id, connect_rx) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             inner.status = ClientStatus::Connecting;
             inner.current_attempt_is_reconnect = is_reconnect;
             inner.attempt_abort = Some(attempt_abort.clone());
@@ -283,9 +281,7 @@ impl ConnectContext {
         impl Drop for AttemptAbortGuard {
             fn drop(&mut self) {
                 self.signal.abort_with_reason("not connected");
-                if let Ok(mut inner) = self.inner.lock() {
-                    inner.attempt_abort = None;
-                }
+                self.inner.lock().attempt_abort = None;
             }
         }
         let _attempt_abort_guard = AttemptAbortGuard {
@@ -293,7 +289,7 @@ impl ConnectContext {
             signal: attempt_abort.clone(),
         };
 
-        let guard_sender = self.handler.lock().unwrap().create_packet_sender();
+        let guard_sender = self.handler.lock().create_packet_sender();
         let mut attempt_guard = ConnectAttemptGuard {
             inner: Arc::clone(&self.inner),
             final_event_handler: Arc::clone(&self.final_event_handler),
@@ -323,7 +319,7 @@ impl ConnectContext {
             let resolve_duration_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
             let target_addr = resolved.target.clone();
             {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.inner.lock();
                 if inner.status != ClientStatus::Connecting {
                     return Err(Error::NotConnected);
                 }
@@ -331,9 +327,8 @@ impl ConnectContext {
                     at.target = target_addr.clone();
                 }
             }
-            call_hook(
-                trace.as_ref().and_then(|t| t.resolve_done.as_ref()),
-                || ResolveDoneInfo {
+            call_hook(trace.as_ref().and_then(|t| t.resolve_done.as_ref()), || {
+                ResolveDoneInfo {
                     attempt: attempt_number,
                     reconnect: is_reconnect,
                     addr: addr.clone(),
@@ -342,13 +337,13 @@ impl ConnectContext {
                     candidates: resolved.candidates.clone(),
                     error: resolved.error.clone(),
                     duration_ms: resolve_duration_ms,
-                },
-            );
+                }
+            });
 
             self.logger
                 .info(&format!("connecting to server: {target_addr}"), &[]);
             {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.inner.lock();
                 if inner.status != ClientStatus::Connecting {
                     return Err(Error::NotConnected);
                 }
@@ -386,15 +381,28 @@ impl ConnectContext {
             Ok((host, socket, local_addr))
         };
 
-        let open_result: Result<(String, Arc<dyn crate::client::transport::DatagramSocket>, String), Error> =
-            race_open_phase(open_fut, &attempt_abort, signal, cancel_rx.as_mut(), deadline).await;
+        let open_result: Result<
+            (
+                String,
+                Arc<dyn crate::client::transport::DatagramSocket>,
+                String,
+            ),
+            Error,
+        > = race_open_phase(
+            open_fut,
+            &attempt_abort,
+            signal,
+            cancel_rx.as_mut(),
+            deadline,
+        )
+        .await;
 
         let (connected_host, socket, local_addr) = match open_result {
             Ok(triple) => triple,
             Err(err) => {
                 attempt_guard.disarm();
                 let leaving_rx = {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock();
                     if inner.status == ClientStatus::Connecting {
                         inner.defer_events = true;
                         inner.fail_connection(err.clone(), None);
@@ -416,7 +424,7 @@ impl ConnectContext {
         };
 
         let cancelled_outcome = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             let cancelled = inner.status != ClientStatus::Connecting
                 || inner.stopped
                 || attempt_abort.is_aborted()
@@ -458,12 +466,9 @@ impl ConnectContext {
         }
         ClientInner::flush_trace_hooks_and_wakers(&self.inner);
 
-        self.handler
-            .lock()
-            .unwrap()
-            .start_with_datagram_socket(socket);
+        self.handler.lock().start_with_datagram_socket(socket);
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             if let Some(ref mut at) = inner.attempt_trace
                 && at.phase == ConnectPhase::Open
             {
@@ -471,56 +476,56 @@ impl ConnectContext {
             }
         }
 
-        let sender = self.handler.lock().unwrap().create_packet_sender();
+        let sender = self.handler.lock().create_packet_sender();
         let handle = Client::spawn_inbound_loop_parts(
             Arc::clone(&self.inner),
             Arc::clone(&self.final_event_handler),
             sender,
         );
-        *self.bg_task.lock().unwrap() = Some(handle);
+        *self.bg_task.lock() = Some(handle);
 
         let wait_result = wait_handshake(connect_rx, deadline, cancel_rx, signal).await;
         attempt_guard.disarm();
         match wait_result {
             HandshakeWait::Settled(Ok(())) => Ok(()),
             HandshakeWait::Settled(Err(err)) => {
-                if self.inner.lock().unwrap().leaving.is_none() {
-                    self.handler.lock().unwrap().close();
+                if self.inner.lock().leaving.is_none() {
+                    self.handler.lock().close();
                 }
                 Err(err)
             }
             HandshakeWait::TimedOut => {
                 let err = Error::ConnectionTimeout;
-                let sender = self.handler.lock().unwrap().create_packet_sender();
+                let sender = self.handler.lock().create_packet_sender();
                 {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock();
                     inner.defer_events = true;
                     inner.fail_connection(err.clone(), Some(&sender));
                 }
                 Client::flush_deferred_events(&self.inner, &self.final_event_handler);
-                self.handler.lock().unwrap().close();
+                self.handler.lock().close();
                 Err(err)
             }
             HandshakeWait::Aborted(err) => {
-                let sender = self.handler.lock().unwrap().create_packet_sender();
+                let sender = self.handler.lock().create_packet_sender();
                 {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock();
                     inner.defer_events = true;
                     inner.fail_connection(err.clone(), Some(&sender));
                 }
                 Client::flush_deferred_events(&self.inner, &self.final_event_handler);
-                self.handler.lock().unwrap().close();
+                self.handler.lock().close();
                 Err(err)
             }
             HandshakeWait::Cancelled => {
-                let sender = self.handler.lock().unwrap().create_packet_sender();
+                let sender = self.handler.lock().create_packet_sender();
                 {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock();
                     inner.defer_events = true;
                     inner.fail_connection(Error::NotConnected, Some(&sender));
                 }
                 Client::flush_deferred_events(&self.inner, &self.final_event_handler);
-                self.handler.lock().unwrap().close();
+                self.handler.lock().close();
                 Err(Error::NotConnected)
             }
         }
@@ -690,7 +695,7 @@ pub(super) async fn run_reconnect_loop(
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let (policy, trace) = {
-        let inner = ctx.inner.lock().unwrap();
+        let inner = ctx.inner.lock();
         match inner.reconnect_options.clone() {
             Some(opts) => (opts, inner.trace.clone()),
             None => {
@@ -716,7 +721,7 @@ pub(super) async fn run_reconnect_loop(
         }
 
         let (stopped, should_continue, panicked) = {
-            let mut inner = ctx.inner.lock().unwrap();
+            let mut inner = ctx.inner.lock();
             if inner.stopped {
                 (true, false, false)
             } else {
@@ -771,7 +776,7 @@ pub(super) async fn run_reconnect_loop(
         }
 
         {
-            let mut inner = ctx.inner.lock().unwrap();
+            let mut inner = ctx.inner.lock();
             if inner.stopped {
                 stopped_by = Some(None);
                 break;
@@ -802,7 +807,7 @@ pub(super) async fn run_reconnect_loop(
         match attempt_result {
             Ok(()) => {
                 let (still_connected, dropped_cause, stopped) = {
-                    let mut inner = ctx.inner.lock().unwrap();
+                    let mut inner = ctx.inner.lock();
                     (
                         inner.status == ClientStatus::Connected,
                         inner.last_drop.take(),
@@ -828,7 +833,7 @@ pub(super) async fn run_reconnect_loop(
                 break;
             }
             Err(retry_err) => {
-                if ctx.inner.lock().unwrap().stopped {
+                if ctx.inner.lock().stopped {
                     stopped_by = Some(None);
                     break;
                 }
@@ -853,7 +858,7 @@ pub(super) async fn run_reconnect_loop(
 }
 
 fn finish_reconnect_loop(ctx: &ConnectContext) {
-    let mut inner = ctx.inner.lock().unwrap();
+    let mut inner = ctx.inner.lock();
     inner.reconnecting = false;
     inner.loop_attempt = 0;
     inner.cached_retry_answer = None;

@@ -1,7 +1,9 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+
+use parking_lot::Mutex;
 
 use crate::Unsubscribe;
 use crate::core::command::CommandOptions;
@@ -112,7 +114,7 @@ impl PeerInner {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        *self.closed.lock().unwrap()
+        *self.closed.lock()
     }
 
     pub(crate) fn subscribe(&self) -> StreamSubscription<PeerEvent> {
@@ -158,7 +160,7 @@ impl PeerInner {
 
     pub(crate) fn end(self: &Arc<Self>, closed: PeerClosed) -> bool {
         {
-            let mut flag = self.closed.lock().unwrap();
+            let mut flag = self.closed.lock();
             if *flag {
                 return false;
             }
@@ -228,12 +230,10 @@ impl PeerInner {
         }) {
             return Ok(());
         }
-        let Some(fut) = self.host.send_kick_command(
-            self.stream_id.clone(),
-            self.client_id,
-            reason,
-            options,
-        ) else {
+        let Some(fut) =
+            self.host
+                .send_kick_command(self.stream_id.clone(), self.client_id, reason, options)
+        else {
             return Ok(());
         };
         match fut.await {

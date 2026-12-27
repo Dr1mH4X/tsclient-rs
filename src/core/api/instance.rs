@@ -119,7 +119,11 @@ fn parse_virtual_server(row: &HashMap<String, String>) -> VirtualServer {
     let opt_u32 = |k: &str| row.get(k).map(|v| helpers::parse_u64_num(v) as u32);
     let opt_bool = |k: &str| row.get(k).map(|v| parse_bool(v));
     VirtualServer {
-        id: helpers::parse_u64(row.get("virtualserver_id").map(String::as_str).unwrap_or("")),
+        id: helpers::parse_u64(
+            row.get("virtualserver_id")
+                .map(String::as_str)
+                .unwrap_or(""),
+        ),
         port: helpers::parse_u16(
             row.get("virtualserver_port")
                 .map(String::as_str)
@@ -481,6 +485,12 @@ mod tests {
             deploy_exec.last_line(),
             "serversnapshotdeploy password=pw -keepfiles -mapping version=3 salt=s1 data=ZGF0YQ=="
         );
-        assert_eq!(mapping, vec![ChannelMapping { old_id: 1, new_id: 5 }]);
+        assert_eq!(
+            mapping,
+            vec![ChannelMapping {
+                old_id: 1,
+                new_id: 5
+            }]
+        );
     }
 }

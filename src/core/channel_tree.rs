@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use crate::client::view::parse::{apply_channel_changes, build_created_channel};
 use crate::core::command::ids::ChannelID;
 use crate::core::types::{
-    ChannelChanges, ChannelCreatedEvent, ChannelDeletedEvent, ChannelEditedEvent,
-    ChannelInfo, ChannelMovedEvent,
+    ChannelChanges, ChannelCreatedEvent, ChannelDeletedEvent, ChannelEditedEvent, ChannelInfo,
+    ChannelMovedEvent,
 };
 
 const TOP: ChannelID = 0;

@@ -1,8 +1,9 @@
 //! Outbound packet construction, fragmentation, voice/whisper framing, and traffic recording.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::Error;
@@ -187,7 +188,7 @@ pub(super) fn send_fragmented(
     let plan = plan_fragments(p_type, data.len(), max_chunk);
 
     let packets = {
-        let mut core = core.lock().unwrap();
+        let mut core = core.lock();
         let dummy = !core.crypt.crypto_init_complete;
         plan.into_iter()
             .filter_map(|(offset, len, fragmented)| {
@@ -208,7 +209,7 @@ pub(super) fn send_fragmented(
             .collect::<Vec<Vec<u8>>>()
     };
 
-    if let Some(tx) = send_tx.lock().unwrap().as_ref() {
+    if let Some(tx) = send_tx.lock().as_ref() {
         for bytes in packets {
             let _ = tx.send(bytes);
         }
@@ -230,12 +231,12 @@ pub(super) fn send_voice(
     if !(0..=u8::MAX as i32).contains(&codec) {
         return Err(Error::Teamspeak(format!("invalid voice codec: {codec}")));
     }
-    let Some(tx) = send_tx.lock().unwrap().clone() else {
+    let Some(tx) = send_tx.lock().clone() else {
         return Err(Error::NotConnected);
     };
 
     let final_bytes = {
-        let mut core = core.lock().unwrap();
+        let mut core = core.lock();
         if core.closed {
             return Err(Error::NotConnected);
         }
@@ -273,12 +274,12 @@ pub(super) fn send_whisper_payload(
     mut payload: Vec<u8>,
     extra_flags: u8,
 ) -> Result<(), Error> {
-    let Some(tx) = send_tx.lock().unwrap().clone() else {
+    let Some(tx) = send_tx.lock().clone() else {
         return Err(Error::NotConnected);
     };
 
     let final_bytes = {
-        let mut core = core.lock().unwrap();
+        let mut core = core.lock();
         if core.closed {
             return Err(Error::NotConnected);
         }

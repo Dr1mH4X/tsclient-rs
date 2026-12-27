@@ -26,7 +26,7 @@ async fn reconnect_loop_reports_events_transitions_view_and_stops_on_disconnect(
                 factor: 1.0,
                 jitter: 0.0,
                 max_attempts: 0,
-            backoff: None,
+                backoff: None,
                 should_retry: None,
             }),
             ..Default::default()
@@ -65,7 +65,7 @@ async fn reconnect_loop_reports_events_transitions_view_and_stops_on_disconnect(
     assert_eq!(client.channels().len(), 1);
 
     // 2. Simulate unexpected transport drop -> ViewStatus::Stale, Disconnected { error: Some, will_reconnect: true }.
-    let close_tx = client.inner.lock().unwrap().close_tx.clone();
+    let close_tx = client.inner.lock().close_tx.clone();
     let _ = close_tx.send(Some(Error::ConnectionTimeout));
 
     let (had_err, will_reconnect) = tokio::time::timeout(Duration::from_secs(1), disc_rx.recv())
@@ -126,7 +126,7 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
                     factor: 1.0,
                     jitter: 0.0,
                     max_attempts: 0,
-            backoff: None,
+                    backoff: None,
                     should_retry: None,
                 }),
                 ..Default::default()
@@ -141,7 +141,7 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
 
         let _peer = connect_over_loopback(&mut client, &server, None, "").await;
 
-        let close_tx = client.inner.lock().unwrap().close_tx.clone();
+        let close_tx = client.inner.lock().close_tx.clone();
         let _ = close_tx.send(Some(Error::ConnectionStalled));
         assert!(
             tokio::time::timeout(Duration::from_secs(1), disc_rx.recv())
@@ -156,7 +156,7 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
             .expect("disconnect() must cancel 60s backoff immediately")
             .unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
-        assert!(!client.inner.lock().unwrap().reconnecting);
+        assert!(!client.inner.lock().reconnecting);
     }
 
     // Part B: Custom should_retry returning false is invoked once and reports will_reconnect=false.
@@ -176,9 +176,9 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
                     factor: 1.0,
                     jitter: 0.0,
                     max_attempts: 5,
-            backoff: None,
+                    backoff: None,
                     should_retry: Some(Arc::new(move |_err, attempt| {
-                        asked_cb.lock().unwrap().push(attempt);
+                        asked_cb.lock().push(attempt);
                         false
                     })),
                 }),
@@ -194,7 +194,7 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
 
         let _peer = connect_over_loopback(&mut client, &server, None, "").await;
 
-        let close_tx = client.inner.lock().unwrap().close_tx.clone();
+        let close_tx = client.inner.lock().close_tx.clone();
         let _ = close_tx.send(Some(Error::ConnectionTimeout));
         let will_reconnect = tokio::time::timeout(Duration::from_secs(1), disc_rx.recv())
             .await
@@ -202,8 +202,8 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
             .unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!will_reconnect);
-        assert_eq!(*asked.lock().unwrap(), vec![1]);
-        assert!(!client.inner.lock().unwrap().reconnecting);
+        assert_eq!(*asked.lock(), vec![1]);
+        assert!(!client.inner.lock().reconnecting);
     }
 }
 
@@ -224,7 +224,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
                     factor: 1.0,
                     jitter: 0.0,
                     max_attempts: 0,
-            backoff: None,
+                    backoff: None,
                     should_retry: None,
                 }),
                 ..Default::default()
@@ -233,7 +233,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
 
         let peer1 = connect_over_loopback(&mut client, &server, None, "").await;
 
-        let close_tx = client.inner.lock().unwrap().close_tx.clone();
+        let close_tx = client.inner.lock().close_tx.clone();
         let _ = close_tx.send(Some(Error::ConnectionTimeout));
 
         // Attempt 1 receives initserver + immediate server shutdown (reasonid=11) in one packet.
@@ -251,9 +251,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         let peer3 = recv_init1_from_new_peer(&server, Some(peer2)).await;
         complete_loopback_handshake(&client.inner, &client.handler, &server, peer3, "").await;
         for _ in 0..100 {
-            if client.status() == ClientStatus::Connected
-                && !client.inner.lock().unwrap().reconnecting
-            {
+            if client.status() == ClientStatus::Connected && !client.inner.lock().reconnecting {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -277,7 +275,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
                     factor: 1.0,
                     jitter: 0.0,
                     max_attempts: 0,
-            backoff: None,
+                    backoff: None,
                     should_retry: None,
                 }),
                 ..Default::default()
@@ -286,7 +284,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
 
         let peer1 = connect_over_loopback(&mut client, &server, None, "").await;
 
-        let close_tx = client.inner.lock().unwrap().close_tx.clone();
+        let close_tx = client.inner.lock().close_tx.clone();
         let _ = close_tx.send(Some(Error::ConnectionTimeout));
         for _ in 0..50 {
             if client.status() == ClientStatus::Disconnected {
@@ -302,7 +300,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         // Wait past the 120ms backoff; loop must exit without creating a 3rd connection.
         tokio::time::sleep(Duration::from_millis(180)).await;
         assert_eq!(client.status(), ClientStatus::Connected);
-        assert!(!client.inner.lock().unwrap().reconnecting);
+        assert!(!client.inner.lock().reconnecting);
         client.disconnect().await.unwrap();
     }
 
@@ -321,7 +319,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
                     factor: 1.0,
                     jitter: 0.0,
                     max_attempts: 3,
-            backoff: None,
+                    backoff: None,
                     should_retry: None,
                 }),
                 ..Default::default()
@@ -348,7 +346,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
             .unwrap();
         assert!(!will_reconnect);
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!client.inner.lock().unwrap().reconnecting);
+        assert!(!client.inner.lock().reconnecting);
         assert_eq!(client.status(), ClientStatus::Disconnected);
     }
 
@@ -367,7 +365,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
                     factor: 1.0,
                     jitter: 0.0,
                     max_attempts: 2,
-            backoff: None,
+                    backoff: None,
                     should_retry: None,
                 }),
                 ..Default::default()
@@ -381,7 +379,7 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         }));
 
         let peer1 = connect_over_loopback(&mut client, &server, None, "").await;
-        let close_tx = client.inner.lock().unwrap().close_tx.clone();
+        let close_tx = client.inner.lock().close_tx.clone();
         let _ = close_tx.send(Some(Error::ConnectionTimeout));
 
         // Initial drop -> will_reconnect = true (attempt 1 scheduled).
@@ -414,12 +412,12 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         }
 
         for _ in 0..50 {
-            if !client.inner.lock().unwrap().reconnecting {
+            if !client.inner.lock().reconnecting {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(!client.inner.lock().unwrap().reconnecting);
+        assert!(!client.inner.lock().reconnecting);
         assert_eq!(client.status(), ClientStatus::Disconnected);
     }
 }

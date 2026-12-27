@@ -1,21 +1,24 @@
 //! Strong/weak internal client handles shared by `Client` and optional `open-protocol` / `stream` features.
 
+#[cfg(feature = "stream")]
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+
+use parking_lot::{Mutex, RwLock};
 
 use crate::Error;
-use crate::client::throttle::CommandThrottle;
 use crate::client::transport::PacketHandler;
+use crate::client::view::ViewStore;
 #[cfg(feature = "open-protocol")]
 use crate::core::types::PluginCommandTarget;
 use crate::core::types::{
-    ChannelGroup, ClientInfo, ClientStatus, CommandHandler, GroupWhisperTarget, GroupWhisperType,
-    Logger, ServerGroup, ServerInfo, ViewStatus, WhisperTargets,
+    ChannelGroup, ClientInfo, ClientStatus, GroupWhisperTarget, GroupWhisperType, ServerGroup,
+    ServerInfo, ViewStatus, WhisperTargets,
 };
-use crate::client::view::ViewStore;
 
 use super::ClientInner;
-use super::commands::exec_command_parts;
+#[cfg(any(feature = "open-protocol", feature = "stream"))]
+use super::commands::send_through_line_chain;
 
 #[cfg(any(feature = "open-protocol", feature = "stream"))]
 impl super::Client {
@@ -24,9 +27,6 @@ impl super::Client {
             inner: Arc::downgrade(&self.inner),
             handler: Arc::downgrade(&self.handler),
             view: Arc::downgrade(&self.view),
-            throttle: Arc::downgrade(&self.handle.throttle),
-            final_cmd_handler: Arc::downgrade(&self.final_cmd_handler),
-            logger: Arc::downgrade(&self.logger),
         }
     }
 }
@@ -37,9 +37,6 @@ pub(crate) struct ClientWeak {
     inner: std::sync::Weak<Mutex<ClientInner>>,
     handler: std::sync::Weak<Mutex<PacketHandler>>,
     view: std::sync::Weak<RwLock<ViewStore>>,
-    throttle: std::sync::Weak<tokio::sync::Mutex<CommandThrottle>>,
-    final_cmd_handler: std::sync::Weak<Mutex<CommandHandler>>,
-    logger: std::sync::Weak<dyn Logger>,
 }
 
 #[cfg(any(feature = "open-protocol", feature = "stream"))]
@@ -49,9 +46,6 @@ impl ClientWeak {
             inner: self.inner.upgrade()?,
             handler: self.handler.upgrade()?,
             view: self.view.upgrade()?,
-            throttle: self.throttle.upgrade()?,
-            final_cmd_handler: self.final_cmd_handler.upgrade()?,
-            logger: self.logger.upgrade()?,
         })
     }
 }
@@ -60,9 +54,6 @@ pub(crate) struct ClientHandle {
     inner: Arc<Mutex<ClientInner>>,
     handler: Arc<Mutex<PacketHandler>>,
     view: Arc<RwLock<ViewStore>>,
-    throttle: Arc<tokio::sync::Mutex<CommandThrottle>>,
-    final_cmd_handler: Arc<Mutex<CommandHandler>>,
-    logger: Arc<dyn Logger>,
 }
 
 impl ClientHandle {
@@ -70,88 +61,81 @@ impl ClientHandle {
         inner: Arc<Mutex<ClientInner>>,
         handler: Arc<Mutex<PacketHandler>>,
         view: Arc<RwLock<ViewStore>>,
-        throttle: Arc<tokio::sync::Mutex<CommandThrottle>>,
-        final_cmd_handler: Arc<Mutex<CommandHandler>>,
-        logger: Arc<dyn Logger>,
     ) -> Self {
         Self {
             inner,
             handler,
             view,
-            throttle,
-            final_cmd_handler,
-            logger,
         }
     }
 
     pub(crate) fn status(&self) -> ClientStatus {
-        self.inner.lock().unwrap().status
+        self.inner.lock().status
     }
 
     #[cfg(feature = "open-protocol")]
     pub(crate) fn connection_epoch(&self) -> u64 {
-        self.inner.lock().unwrap().connection_epoch
+        self.inner.lock().connection_epoch
     }
 
     pub(crate) fn client_id(&self) -> i32 {
-        self.inner.lock().unwrap().clid
+        self.inner.lock().clid
     }
 
     pub(crate) fn channel_id(&self) -> u64 {
         self.view
             .read()
-            .unwrap()
             .self_client()
             .map(|info| info.channel_id)
             .unwrap_or(0)
     }
 
     pub(crate) fn view_status(&self) -> ViewStatus {
-        self.view.read().unwrap().status()
+        self.view.read().status()
     }
 
     pub(crate) fn clients(&self) -> Vec<ClientInfo> {
-        self.view.read().unwrap().clients()
+        self.view.read().clients()
     }
 
     pub(crate) fn client(&self, clid: i32) -> Option<ClientInfo> {
-        self.view.read().unwrap().client(clid)
+        self.view.read().client(clid)
     }
 
     pub(crate) fn server_groups(&self) -> Vec<ServerGroup> {
-        self.view.read().unwrap().server_groups()
+        self.view.read().server_groups()
     }
 
     pub(crate) fn server_group(&self, id: u64) -> Option<ServerGroup> {
-        self.view.read().unwrap().server_group(id)
+        self.view.read().server_group(id)
     }
 
     pub(crate) fn channel_groups(&self) -> Vec<ChannelGroup> {
-        self.view.read().unwrap().channel_groups()
+        self.view.read().channel_groups()
     }
 
     pub(crate) fn channel_group(&self, id: u64) -> Option<ChannelGroup> {
-        self.view.read().unwrap().channel_group(id)
+        self.view.read().channel_group(id)
     }
 
     pub(crate) fn groups_loaded(&self) -> bool {
-        self.view.read().unwrap().groups_loaded()
+        self.view.read().groups_loaded()
     }
 
     #[cfg(feature = "stream")]
     pub(crate) fn server_capabilities(&self) -> crate::client::capabilities::ServerCapabilities {
-        self.inner.lock().unwrap().capabilities.clone()
+        self.inner.lock().capabilities.clone()
     }
 
     pub(crate) fn server_info(&self) -> Option<ServerInfo> {
-        self.inner.lock().unwrap().server_info()
+        self.inner.lock().server_info()
     }
 
     pub(crate) fn send_voice(&self, data: Vec<u8>, codec: i32) -> Result<(), Error> {
-        if self.inner.lock().unwrap().status != ClientStatus::Connected {
+        if self.inner.lock().status != ClientStatus::Connected {
             return Err(Error::NotConnected);
         }
-        self.handler.lock().unwrap().send_voice_packet(data, codec)
+        self.handler.lock().send_voice_packet(data, codec)
     }
 
     pub(crate) fn send_whisper(
@@ -160,15 +144,12 @@ impl ClientHandle {
         targets: &WhisperTargets,
         codec: i32,
     ) -> Result<(), Error> {
-        if self.inner.lock().unwrap().status != ClientStatus::Connected {
+        if self.inner.lock().status != ClientStatus::Connected {
             return Err(Error::NotConnected);
         }
-        self.handler.lock().unwrap().send_whisper_packet(
-            data,
-            &targets.clients,
-            codec,
-            &targets.channels,
-        )
+        self.handler
+            .lock()
+            .send_whisper_packet(data, &targets.clients, codec, &targets.channels)
     }
 
     pub(crate) fn send_group_whisper(
@@ -177,7 +158,7 @@ impl ClientHandle {
         target: GroupWhisperTarget,
         codec: i32,
     ) -> Result<(), Error> {
-        if self.inner.lock().unwrap().status != ClientStatus::Connected {
+        if self.inner.lock().status != ClientStatus::Connected {
             return Err(Error::NotConnected);
         }
         let target_id = match target.target_type {
@@ -199,37 +180,13 @@ impl ClientHandle {
                 0
             }
         };
-        self.handler.lock().unwrap().send_group_whisper_packet(
+        self.handler.lock().send_group_whisper_packet(
             data,
             target.target_type as u8,
             target.scope as u8,
             target_id,
             codec,
         )
-    }
-
-    pub(crate) async fn exec_command_with_response(
-        &self,
-        cmd: &str,
-        timeout_ms: u64,
-    ) -> Result<Vec<HashMap<String, String>>, Error> {
-        let session_down = self.inner.lock().unwrap().session_down.clone();
-        exec_command_parts(
-            &self.inner,
-            &self.handler,
-            &self.throttle,
-            &self.final_cmd_handler,
-            &*self.logger,
-            cmd,
-            timeout_ms,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&session_down),
-        )
-        .await
     }
 
     #[cfg(feature = "open-protocol")]
@@ -242,21 +199,18 @@ impl ClientHandle {
         expected_epoch: u64,
     ) -> Result<(), Error> {
         let cmd = crate::core::api::build_plugin_command_line(name, data, target, target_id)?;
-        let session_down = self.inner.lock().unwrap().session_down.clone();
-        exec_command_parts(
-            &self.inner,
-            &self.handler,
-            &self.throttle,
-            &self.final_cmd_handler,
-            &*self.logger,
-            &cmd,
-            crate::core::api::CMD_TIMEOUT_MS,
+        let Some(line_sender) = self.inner.lock().final_line_sender.clone() else {
+            return Err(Error::NotConnected);
+        };
+        send_through_line_chain(
+            &line_sender,
+            cmd,
+            Some(crate::core::command::CommandOptions {
+                timeout_ms: Some(crate::core::api::CMD_TIMEOUT_MS),
+                ..Default::default()
+            }),
+            None,
             Some(expected_epoch),
-            None,
-            None,
-            None,
-            None,
-            Some(&session_down),
         )
         .await?;
         Ok(())
@@ -267,47 +221,40 @@ impl ClientHandle {
         &self,
         cmd: &str,
         default_timeout_ms: u64,
-        sent_flag: Option<&std::sync::atomic::AtomicBool>,
+        sent_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
         options: Option<&crate::core::command::CommandOptions>,
     ) -> Result<Vec<HashMap<String, String>>, Error> {
         let timeout_ms = options
             .and_then(|o| o.timeout_ms)
             .unwrap_or(default_timeout_ms);
-        let on_sent = options.and_then(|o| o.on_sent.clone());
-        let signal = options.and_then(|o| o.signal.as_ref());
-        let session_down = self.inner.lock().unwrap().session_down.clone();
-        if let Some(sig) = signal
-            && sig.is_aborted()
+        let user_on_sent = options.and_then(|o| o.on_sent.clone());
+        let on_sent: Option<crate::core::command::OnSentCallback> = match (sent_flag, user_on_sent)
         {
-            return Err(Error::Teamspeak(
-                sig.reason().unwrap_or_else(|| "operation aborted".into()),
-            ));
-        }
-        let fut = exec_command_parts(
-            &self.inner,
-            &self.handler,
-            &self.throttle,
-            &self.final_cmd_handler,
-            &*self.logger,
-            cmd,
-            timeout_ms,
+            (Some(flag), Some(cb)) => Some(Arc::new(move || {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+                cb();
+            })),
+            (Some(flag), None) => Some(Arc::new(move || {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            })),
+            (None, Some(cb)) => Some(cb),
+            (None, None) => None,
+        };
+        let signal = options.and_then(|o| o.signal.clone());
+        let Some(line_sender) = self.inner.lock().final_line_sender.clone() else {
+            return Err(Error::NotConnected);
+        };
+        send_through_line_chain(
+            &line_sender,
+            cmd.to_string(),
+            Some(crate::core::command::CommandOptions {
+                signal,
+                timeout_ms: Some(timeout_ms),
+                on_sent,
+            }),
             None,
-            sent_flag,
-            on_sent,
             None,
-            signal,
-            Some(&session_down),
-        );
-        if let Some(sig) = signal {
-            tokio::select! {
-                biased;
-                _ = sig.wait_for_abort() => Err(Error::Teamspeak(
-                    sig.reason().unwrap_or_else(|| "operation aborted".into()),
-                )),
-                res = fut => res,
-            }
-        } else {
-            fut.await
-        }
+        )
+        .await
     }
 }

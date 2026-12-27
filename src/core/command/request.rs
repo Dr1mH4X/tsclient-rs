@@ -203,10 +203,7 @@ pub trait CommandExecutor: Send + Sync {
 /// Whether `key` is a valid TeamSpeak parameter key (`/^-?[A-Za-z0-9_]+$/`).
 pub fn is_valid_param_key(key: &str) -> bool {
     let rest = key.strip_prefix('-').unwrap_or(key);
-    !rest.is_empty()
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Encode a [`CommandRequest`] into a TeamSpeak wire command line.
@@ -222,9 +219,7 @@ where
         let mut out = Vec::with_capacity(params.len());
         for (key, value) in params {
             if !is_valid_param_key(key) {
-                return Err(Error::Teamspeak(format!(
-                    "{key:?} is not a parameter name"
-                )));
+                return Err(Error::Teamspeak(format!("{key:?} is not a parameter name")));
             }
             if key.starts_with('-') {
                 if matches!(value, ParamValue::Bool(true)) {

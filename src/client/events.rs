@@ -4,9 +4,10 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot, watch};
 
 use crate::Error;
@@ -55,7 +56,7 @@ impl Unsubscribe {
 
     pub fn unsubscribe(&self) {
         self.removed.store(true, Ordering::Release);
-        if let Some(f) = self.cleanup.lock().unwrap().take() {
+        if let Some(f) = self.cleanup.lock().take() {
             f();
         }
     }
@@ -132,7 +133,7 @@ impl OrderedEventDispatcher {
             self.start();
         }
         {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = self.pending.lock();
             if pending.len() >= MAX_QUEUED_ORDERED_EVENTS {
                 if let Some(dropped) = pending.pop_front() {
                     if let Some(tx) = dropped.done {
@@ -168,7 +169,7 @@ impl OrderedEventDispatcher {
                     ) {
                         return;
                     }
-                    let next = pending.lock().unwrap().pop_front();
+                    let next = pending.lock().pop_front();
                     let Some(delivery) = next else {
                         break;
                     };
@@ -199,7 +200,12 @@ pub(super) struct SerialEventHandler {
 
 impl SerialEventHandler {
     pub(super) fn new(handler: EventHandler) -> Self {
-        Self::with_entry(0, Arc::new(AtomicBool::new(false)), handler, MAX_QUEUED_SERIAL_EVENTS)
+        Self::with_entry(
+            0,
+            Arc::new(AtomicBool::new(false)),
+            handler,
+            MAX_QUEUED_SERIAL_EVENTS,
+        )
     }
 
     fn with_entry(
@@ -234,7 +240,7 @@ impl SerialEventHandler {
             self.start();
         }
         let dropped = {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = self.pending.lock();
             let dropped = if pending.len() >= self.max_queued {
                 pending.pop_front();
                 true
@@ -268,7 +274,7 @@ impl SerialEventHandler {
                     ) {
                         return;
                     }
-                    let next = pending.lock().unwrap().pop_front();
+                    let next = pending.lock().pop_front();
                     let Some(event) = next else { break };
                     if removed.load(Ordering::Acquire) {
                         continue;
@@ -328,7 +334,7 @@ impl SerialRawNotificationHandler {
             self.start();
         }
         {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = self.pending.lock();
             if pending.len() >= MAX_QUEUED_RAW_NOTIFICATIONS {
                 self.logger.warn(
                     "raw notification queue full (256); resetting queue and signaling overflow",
@@ -367,7 +373,7 @@ impl SerialRawNotificationHandler {
                     {
                         return;
                     }
-                    let next = pending.lock().unwrap().pop_front();
+                    let next = pending.lock().pop_front();
                     let Some(event) = next else { break };
                     let _ = catch_unwind(AssertUnwindSafe(|| {
                         handler(event);
@@ -412,10 +418,7 @@ impl VoiceDropTracker {
         let count = self.dropped;
         self.dropped = 0;
         self.last_warned = Some(Instant::now());
-        logger.warn(
-            "voice dropped: listeners are not keeping up",
-            &[&count],
-        );
+        logger.warn("voice dropped: listeners are not keeping up", &[&count]);
     }
 }
 
@@ -449,7 +452,7 @@ impl EventIterator {
 
     fn detach_stops(stops: &Arc<Mutex<(Option<Unsubscribe>, Option<Unsubscribe>)>>) {
         let (a, b) = {
-            let mut guard = stops.lock().unwrap();
+            let mut guard = stops.lock();
             (guard.0.take(), guard.1.take())
         };
         if let Some(sub) = a {
@@ -463,7 +466,7 @@ impl EventIterator {
     /// Stop listening and discard buffered events (mirrors JS `iterator.return()`).
     pub fn close(&mut self) {
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             state.ended = true;
             state.buffer.clear();
         }
@@ -479,7 +482,7 @@ impl EventIterator {
             {
                 let reason = sig.reason().unwrap_or_else(|| "aborted".to_string());
                 {
-                    let mut state = self.state.lock().unwrap();
+                    let mut state = self.state.lock();
                     state.aborted = true;
                     state.abort_reason = Some(reason.clone());
                     state.ended = true;
@@ -495,7 +498,7 @@ impl EventIterator {
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock();
                 if state.aborted {
                     let reason = state
                         .abort_reason
@@ -660,7 +663,7 @@ impl EventHandlers {
 impl ClientInner {
     /// Dispatch one `ViewChanged` when the revision advances; silent during `Empty` / `Loading`.
     pub(super) fn announce_view_changed(&mut self) {
-        let revision = self.view.write().unwrap().announce();
+        let revision = self.view.write().announce();
         if let Some(revision) = revision {
             self.dispatch_event(Event::ViewChanged(ViewChangedEvent { revision }));
         }
@@ -721,12 +724,12 @@ impl ClientInner {
             let base: EventHandler = {
                 let d = Arc::clone(&dispatched);
                 Arc::new(move |ev: Event| {
-                    *d.lock().unwrap() = Some(ev);
+                    *d.lock() = Some(ev);
                 })
             };
             let chain = build_event_chain(&self.event_middlewares, base);
             chain(event);
-            dispatched.lock().unwrap().take()
+            dispatched.lock().take()
         } else {
             Some(event)
         };
@@ -936,7 +939,7 @@ impl Client {
         let base: EventHandler = Arc::new(move |ev: Event| {
             let sync_delivery = inner_weak
                 .upgrade()
-                .and_then(|inner| inner.lock().unwrap().deliver_event(ev));
+                .and_then(|inner| inner.lock().deliver_event(ev));
             if let Some((handlers, event, done)) = sync_delivery {
                 for entry in handlers {
                     entry.invoke(event.clone());
@@ -958,19 +961,19 @@ impl Client {
         ClientInner::flush_trace_hooks_and_wakers(inner);
         loop {
             let events = {
-                let mut i = inner.lock().unwrap();
+                let mut i = inner.lock();
                 i.defer_events = false;
                 if i.deferred_events.is_empty() {
                     break;
                 }
                 std::mem::take(&mut i.deferred_events)
             };
-            let handler = final_event_handler.lock().unwrap().clone();
+            let handler = final_event_handler.lock().clone();
             for (ev, done_tx) in events {
                 match ev {
                     Event::Connected(c) => {
                         let sync_delivery = {
-                            let mut i = inner.lock().unwrap();
+                            let mut i = inner.lock();
                             let handlers = i.event_handlers.connected.clone();
                             i.ordered_events
                                 .enqueue(handlers, Event::Connected(c), done_tx)
@@ -986,7 +989,7 @@ impl Client {
                     }
                     Event::Disconnected(d) => {
                         let sync_delivery = {
-                            let mut i = inner.lock().unwrap();
+                            let mut i = inner.lock();
                             let handlers = i.event_handlers.disconnected.clone();
                             i.ordered_events
                                 .enqueue(handlers, Event::Disconnected(d), done_tx)
@@ -1004,7 +1007,7 @@ impl Client {
                         handler(other);
                     }
                     other => {
-                        let sync_delivery = inner.lock().unwrap().deliver_event(other);
+                        let sync_delivery = inner.lock().deliver_event(other);
                         if let Some((handlers, event, done)) = sync_delivery {
                             for entry in handlers {
                                 entry.invoke(event.clone());
@@ -1024,7 +1027,7 @@ impl Client {
     /// (mirrors JS `Client.on`).
     pub fn on(&self, event: EventName, handler: EventHandler) -> Unsubscribe {
         let inner_weak = Arc::downgrade(&self.inner);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let id = inner.event_handlers.next_id;
         inner.event_handlers.next_id = id.wrapping_add(1);
         let removed = Arc::new(AtomicBool::new(false));
@@ -1040,10 +1043,12 @@ impl Client {
                     MAX_QUEUED_SERIAL_EVENTS,
                 ));
             let cleanup: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
-                if let Some(inner) = inner_weak.upgrade()
-                    && let Ok(mut guard) = inner.lock()
-                {
-                    guard.event_handlers.voice_data.retain(|h| h.id != id);
+                if let Some(inner) = inner_weak.upgrade() {
+                    inner
+                        .lock()
+                        .event_handlers
+                        .voice_data
+                        .retain(|h| h.id != id);
                 }
             });
             return Unsubscribe {
@@ -1061,11 +1066,11 @@ impl Client {
             slot.push(entry);
         }
         let cleanup: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
-            if let Some(inner) = inner_weak.upgrade()
-                && let Ok(mut guard) = inner.lock()
-                && let Some(slot) = guard.event_handlers.slot_mut(event)
-            {
-                slot.retain(|e| e.id != id);
+            if let Some(inner) = inner_weak.upgrade() {
+                let mut guard = inner.lock();
+                if let Some(slot) = guard.event_handlers.slot_mut(event) {
+                    slot.retain(|e| e.id != id);
+                }
             }
         });
         Unsubscribe {
@@ -1085,13 +1090,13 @@ impl Client {
             if fired_c.swap(true, Ordering::AcqRel) {
                 return;
             }
-            if let Some(u) = unsub_slot_c.lock().unwrap().take() {
+            if let Some(u) = unsub_slot_c.lock().take() {
                 u.unsubscribe();
             }
             handler(ev);
         });
         let unsub = self.on(event, wrapped);
-        let mut slot = unsub_slot.lock().unwrap();
+        let mut slot = unsub_slot.lock();
         if fired.load(Ordering::Acquire) {
             drop(slot);
             unsub.unsubscribe();
@@ -1103,7 +1108,7 @@ impl Client {
 
     fn on_voice_iterator(&self, handler: EventHandler) -> Unsubscribe {
         let inner_weak = Arc::downgrade(&self.inner);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let id = inner.event_handlers.next_id;
         inner.event_handlers.next_id = id.wrapping_add(1);
         let removed = Arc::new(AtomicBool::new(false));
@@ -1113,10 +1118,12 @@ impl Client {
             handler,
         });
         let cleanup: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
-            if let Some(inner) = inner_weak.upgrade()
-                && let Ok(mut guard) = inner.lock()
-            {
-                guard.event_handlers.voice_iterators.retain(|e| e.id != id);
+            if let Some(inner) = inner_weak.upgrade() {
+                inner
+                    .lock()
+                    .event_handlers
+                    .voice_iterators
+                    .retain(|e| e.id != id);
             }
         });
         Unsubscribe {
@@ -1138,7 +1145,7 @@ impl Client {
         let stops: Arc<Mutex<(Option<Unsubscribe>, Option<Unsubscribe>)>> =
             Arc::new(Mutex::new((None, None)));
 
-        if state.lock().unwrap().aborted {
+        if state.lock().aborted {
             return EventIterator {
                 state,
                 wake,
@@ -1157,7 +1164,7 @@ impl Client {
         let push_handler: EventHandler = Arc::new(move |ev| {
             let mut did_drop = false;
             {
-                let mut guard = state_c.lock().unwrap();
+                let mut guard = state_c.lock();
                 if guard.ended || guard.aborted {
                     return;
                 }
@@ -1168,10 +1175,8 @@ impl Client {
                 }
                 guard.buffer.push_back(ev);
             }
-            if did_drop
-                && let Some(inner) = inner_weak.upgrade()
-                && let Ok(mut guard) = inner.lock()
-            {
+            if did_drop && let Some(inner) = inner_weak.upgrade() {
+                let mut guard = inner.lock();
                 let logger = Arc::clone(&guard.logger);
                 guard.voice_drop_tracker.record(logger.as_ref());
             }
@@ -1193,7 +1198,7 @@ impl Client {
             Some(self.on(
                 EventName::Disconnected,
                 Arc::new(move |_| {
-                    state_d.lock().unwrap().ended = true;
+                    state_d.lock().ended = true;
                     EventIterator::detach_stops(&stops_d);
                     wake_d.notify_waiters();
                 }),
@@ -1201,8 +1206,8 @@ impl Client {
         };
 
         {
-            let mut guard = stops.lock().unwrap();
-            let already_ended = state.lock().unwrap().ended;
+            let mut guard = stops.lock();
+            let already_ended = state.lock().ended;
             if already_ended {
                 drop(guard);
                 stop_event.unsubscribe();
@@ -1225,7 +1230,7 @@ impl Client {
     }
 
     pub fn on_own_permissions_changed(&self, handler: EventHandler) -> &Self {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let entry = inner.event_handlers.alloc_entry(handler);
         inner.event_handlers.own_permissions_changed.push(entry);
         self
@@ -1287,7 +1292,6 @@ impl Client {
     pub fn on_server_info_updated(&self, handler: EventHandler) -> &Self {
         self.inner
             .lock()
-            .unwrap()
             .event_handlers
             .server_info_updated
             .push(SerialEventHandler::new(handler));
@@ -1403,7 +1407,7 @@ impl Client {
         let inner_weak = Arc::downgrade(&self.inner);
         let removed = Arc::new(AtomicBool::new(false));
         let id = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             let id = inner.event_handlers.next_id;
             inner.event_handlers.next_id = id.wrapping_add(1);
             inner
@@ -1418,10 +1422,12 @@ impl Client {
             id
         };
         let cleanup: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
-            if let Some(inner) = inner_weak.upgrade()
-                && let Ok(mut guard) = inner.lock()
-            {
-                guard.event_handlers.raw_notification.retain(|h| h.id != id);
+            if let Some(inner) = inner_weak.upgrade() {
+                inner
+                    .lock()
+                    .event_handlers
+                    .raw_notification
+                    .retain(|h| h.id != id);
             }
         });
         Unsubscribe {
@@ -1437,11 +1443,11 @@ impl Client {
 
     pub fn use_event_middleware(&self, mw: Vec<Box<dyn EventMiddleware>>) -> &Self {
         let new_handler = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             inner.event_middlewares.extend(mw);
             Self::build_event_handler_simple(&inner.event_middlewares, Arc::downgrade(&self.inner))
         };
-        *self.final_event_handler.lock().unwrap() = new_handler;
+        *self.final_event_handler.lock() = new_handler;
         self
     }
 }

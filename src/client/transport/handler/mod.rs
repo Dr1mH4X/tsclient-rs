@@ -8,9 +8,10 @@ mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::sync::watch;
@@ -62,8 +63,7 @@ impl DatagramSocket for UdpSocket {
 }
 
 /// Factory creating a [`DatagramSocket`] for IPv4 (`4`) or IPv6 (`6`) (mirrors JS `SocketFactory`).
-pub type SocketFactory =
-    Arc<dyn Fn(u8) -> std::io::Result<Arc<dyn DatagramSocket>> + Send + Sync>;
+pub type SocketFactory = Arc<dyn Fn(u8) -> std::io::Result<Arc<dyn DatagramSocket>> + Send + Sync>;
 
 use super::generation_window::GenerationWindow;
 use super::packet::{Packet, PacketFlags, PacketType};
@@ -163,7 +163,7 @@ pub struct PacketSender {
 
 impl PacketSender {
     pub fn set_crypt(&self, crypt: Crypt) {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         core.crypt = crypt;
     }
 
@@ -177,31 +177,31 @@ impl PacketSender {
 
     /// Total packets resent by this handler so far.
     pub fn resends(&self) -> u64 {
-        self.core.lock().unwrap().resends
+        self.core.lock().resends
     }
 
     /// Whether the transport socket is currently open.
     pub fn is_open(&self) -> bool {
-        !self.core.lock().unwrap().closed && self.send_tx.lock().unwrap().is_some()
+        !self.core.lock().closed && self.send_tx.lock().is_some()
     }
 
     /// Whether a dummy-keyed `clientek` ACK is still pending.
     pub fn client_ek_pending(&self) -> bool {
-        !self.core.lock().unwrap().dummy_command_ids.is_empty()
+        !self.core.lock().dummy_command_ids.is_empty()
     }
 
     pub fn set_client_id(&self, id: i32) {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         core.client_id = id as u16;
     }
 
     pub fn set_crypto_init_complete(&self) {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         core.crypt.crypto_init_complete = true;
     }
 
     pub fn received_final_init_ack(&self) {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         core.init_packet_check = None;
     }
 
@@ -215,33 +215,33 @@ impl PacketSender {
 
     /// What this connection has carried so far, per direction and class.
     pub fn traffic_snapshot(&self) -> TrafficSnapshot {
-        self.core.lock().unwrap().traffic_snapshot()
+        self.core.lock().traffic_snapshot()
     }
 
     /// The keepalive round-trip time, or `None` before the first pong.
     pub fn round_trip(&self) -> Option<RoundTrip> {
-        self.core.lock().unwrap().round_trip()
+        self.core.lock().round_trip()
     }
 
     /// Server-to-client packet loss over the trailing 60-second window.
     pub fn packet_loss(&self) -> Option<PacketLoss> {
-        self.core.lock().unwrap().packet_loss()
+        self.core.lock().packet_loss()
     }
 
     /// Close the handler — mirrors `PacketHandler::close()`.
     /// Sets closed flag, signals shutdown, and drops the send channel.
     pub fn close(&self) {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         if core.closed {
             return;
         }
         core.closed = true;
         drop(core);
 
-        if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
+        if let Some(tx) = self.shutdown_tx.lock().take() {
             let _ = tx.send(true);
         }
-        self.send_tx.lock().unwrap().take();
+        self.send_tx.lock().take();
     }
 }
 
@@ -256,11 +256,11 @@ pub struct PacketHandler {
 
 impl PacketHandler {
     pub fn set_on_packet(&self, cb: OnPacket) {
-        *self.on_packet.lock().unwrap() = Some(cb);
+        *self.on_packet.lock() = Some(cb);
     }
 
     pub fn set_on_close(&self, cb: OnClose) {
-        *self.on_close.lock().unwrap() = Some(cb);
+        *self.on_close.lock() = Some(cb);
     }
 
     pub fn new(crypt: Crypt, logger: Arc<dyn Logger>) -> Self {
@@ -315,51 +315,51 @@ impl PacketHandler {
 
     /// Total packets resent by this handler so far.
     pub fn resends(&self) -> u64 {
-        self.core.lock().unwrap().resends
+        self.core.lock().resends
     }
 
     /// Whether the transport socket is currently open.
     pub fn is_open(&self) -> bool {
-        !self.core.lock().unwrap().closed && self.send_tx.lock().unwrap().is_some()
+        !self.core.lock().closed && self.send_tx.lock().is_some()
     }
 
     /// Whether a dummy-keyed `clientek` ACK is still pending.
     pub fn client_ek_pending(&self) -> bool {
-        !self.core.lock().unwrap().dummy_command_ids.is_empty()
+        !self.core.lock().dummy_command_ids.is_empty()
     }
 
     pub fn set_client_id(&self, id: i32) {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         core.client_id = id as u16;
     }
 
     pub fn set_crypto_init_complete(&self) {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         core.crypt.crypto_init_complete = true;
     }
 
     pub fn received_final_init_ack(&self) {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         core.init_packet_check = None;
     }
 
     pub fn close(&self) {
-        let mut core = self.core.lock().unwrap();
+        let mut core = self.core.lock();
         if core.closed {
             return;
         }
         core.closed = true;
         drop(core);
 
-        if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
+        if let Some(tx) = self.shutdown_tx.lock().take() {
             let _ = tx.send(true);
         }
-        self.send_tx.lock().unwrap().take();
+        self.send_tx.lock().take();
     }
 
     /// Take the background task handle (must call `close()` first).
     pub fn take_handle(&self) -> Option<tokio::task::JoinHandle<()>> {
-        self.bg_handle.lock().unwrap().take()
+        self.bg_handle.lock().take()
     }
 
     #[cfg(test)]
@@ -459,14 +459,14 @@ impl PacketHandler {
     }
 
     pub(crate) fn start_with_datagram_socket(&self, socket: Arc<dyn DatagramSocket>) {
-        if self.core.lock().unwrap().closed {
+        if self.core.lock().closed {
             return;
         }
         let (send_tx, send_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let on_packet = Arc::new(Mutex::new(self.on_packet.lock().unwrap().take()));
-        let on_close = Arc::new(Mutex::new(self.on_close.lock().unwrap().take()));
+        let on_packet = Arc::new(Mutex::new(self.on_packet.lock().take()));
+        let on_close = Arc::new(Mutex::new(self.on_close.lock().take()));
 
         let core = Arc::clone(&self.core);
         let bg_socket = Arc::clone(&socket);
@@ -475,9 +475,9 @@ impl PacketHandler {
             bg_task(core, bg_socket, send_rx, shutdown_rx, on_packet, on_close).await;
         });
 
-        *self.bg_handle.lock().unwrap() = Some(handle);
-        *self.send_tx.lock().unwrap() = Some(send_tx);
-        *self.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
+        *self.bg_handle.lock() = Some(handle);
+        *self.send_tx.lock() = Some(send_tx);
+        *self.shutdown_tx.lock() = Some(shutdown_tx);
     }
 
     pub async fn connect(&self, addr: &str) -> Result<(), crate::Error> {
@@ -490,11 +490,11 @@ impl PacketHandler {
         factory: Option<&SocketFactory>,
         signal: Option<&AbortSignal>,
     ) -> Result<(), crate::Error> {
-        if self.core.lock().unwrap().closed {
+        if self.core.lock().closed {
             return Err(Error::NotConnected);
         }
         let (socket, _) = Self::bind_datagram_socket(addr, factory, signal).await?;
-        if self.core.lock().unwrap().closed {
+        if self.core.lock().closed {
             return Err(Error::NotConnected);
         }
         if let Some(sig) = signal
@@ -562,17 +562,17 @@ impl PacketHandler {
 
     /// What this connection has carried so far, per direction and class.
     pub fn traffic_snapshot(&self) -> TrafficSnapshot {
-        self.core.lock().unwrap().traffic_snapshot()
+        self.core.lock().traffic_snapshot()
     }
 
     /// The keepalive round-trip time, or `None` before the first pong.
     pub fn round_trip(&self) -> Option<RoundTrip> {
-        self.core.lock().unwrap().round_trip()
+        self.core.lock().round_trip()
     }
 
     /// Server-to-client packet loss over the trailing 60-second window.
     pub fn packet_loss(&self) -> Option<PacketLoss> {
-        self.core.lock().unwrap().packet_loss()
+        self.core.lock().packet_loss()
     }
 
     /// Create a lightweight [`PacketSender`] handle for use in background tasks.
@@ -598,7 +598,7 @@ async fn send_datagram(
     socket: &Arc<dyn DatagramSocket>,
     bytes: &[u8],
 ) -> std::io::Result<usize> {
-    core.lock().unwrap().record_sent_datagram(bytes);
+    core.lock().record_sent_datagram(bytes);
     socket.send(bytes).await
 }
 
@@ -611,7 +611,7 @@ async fn bg_task(
     on_close: Arc<Mutex<Option<OnClose>>>,
 ) {
     let init1_result: Result<Option<Vec<u8>>, Error> = {
-        let mut c = core.lock().unwrap();
+        let mut c = core.lock();
         let result = process_init1(&mut c.crypt, None);
         match result {
             Ok(Some(init1_data)) => c
@@ -625,10 +625,8 @@ async fn bg_task(
     match init1_result {
         Ok(Some(bytes)) => {
             if send_datagram(&core, &socket, &bytes).await.is_err() {
-                let close_err = mark_closed(
-                    &mut core.lock().unwrap(),
-                    Some(Error::from("failed to send init1")),
-                );
+                let close_err =
+                    mark_closed(&mut core.lock(), Some(Error::from("failed to send init1")));
                 if let Some(err) = close_err {
                     deliver_close(&on_close, err);
                 }
@@ -637,7 +635,7 @@ async fn bg_task(
         }
         Ok(None) => {}
         Err(e) => {
-            let close_err = mark_closed(&mut core.lock().unwrap(), Some(e));
+            let close_err = mark_closed(&mut core.lock(), Some(e));
             if let Some(err) = close_err {
                 deliver_close(&on_close, err);
             }
@@ -659,7 +657,7 @@ async fn bg_task(
                     Ok(n) => n,
                     Err(e) => {
                         let close_err = mark_closed(
-                            &mut core.lock().unwrap(),
+                            &mut core.lock(),
                             Some(Error::from(format!("socket recv error: {e}"))),
                         );
                         if let Some(err) = close_err {
@@ -671,7 +669,7 @@ async fn bg_task(
                 let received_at = Instant::now();
 
                 let (packets, pending, was_closed) = {
-                    let mut c = core.lock().unwrap();
+                    let mut c = core.lock();
                     if c.closed {
                         break;
                     }
@@ -695,7 +693,7 @@ async fn bg_task(
             }
             _ = ping_interval.tick() => {
                 let maybe_ping = {
-                    let mut c = core.lock().unwrap();
+                    let mut c = core.lock();
                     if c.crypt.crypto_init_complete && !c.closed {
                         let id = c.packet_counter[PacketType::Ping as usize];
                         let sent_at = Instant::now();
@@ -720,7 +718,7 @@ async fn bg_task(
             }
             _ = resend_interval.tick() => {
                 let (pending, close_err, was_closed) = {
-                    let mut c = core.lock().unwrap();
+                    let mut c = core.lock();
                     if c.closed { break; }
                     let now = Instant::now();
                     let ce = check_resends_collect(&mut c, now);
@@ -741,7 +739,7 @@ async fn bg_task(
         }
     }
 
-    let close_err = mark_closed(&mut core.lock().unwrap(), None);
+    let close_err = mark_closed(&mut core.lock(), None);
     if let Some(err) = close_err {
         deliver_close(&on_close, err);
     }

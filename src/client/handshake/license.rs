@@ -17,9 +17,15 @@ struct LicenseBlock {
     _issuer: String,
     _block_type: u8,
     _server_type: u8,
-    #[allow(dead_code, reason = "parsed for completeness; unread after construction")]
+    #[allow(
+        dead_code,
+        reason = "parsed for completeness; unread after construction"
+    )]
     not_valid_before: u64,
-    #[allow(dead_code, reason = "parsed for completeness; unread after construction")]
+    #[allow(
+        dead_code,
+        reason = "parsed for completeness; unread after construction"
+    )]
     not_valid_after: u64,
 }
 
@@ -227,7 +233,8 @@ fn derive_key_from_block(block: &LicenseBlock, parent: &[u8]) -> Result<Vec<u8>,
     })?;
     let neg_pub = -pub_point;
 
-    let res1 = crate::client::crypto::primitives::scalar_mult_full(&neg_pub, &raw_scalar, &n_biguint);
+    let res1 =
+        crate::client::crypto::primitives::scalar_mult_full(&neg_pub, &raw_scalar, &n_biguint);
 
     let par_bytes: [u8; 32] = parent
         .try_into()

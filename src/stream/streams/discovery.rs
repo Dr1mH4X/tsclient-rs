@@ -31,7 +31,7 @@ impl StreamsInner {
     }
 
     pub(super) fn assert_usable(&self) -> Result<(), StreamError> {
-        if self.state.lock().unwrap().disposed {
+        if self.state.lock().disposed {
             return Err(StreamError::Disposed);
         }
         let caps = self.capabilities();
@@ -52,7 +52,7 @@ impl StreamsInner {
         cmd: &str,
         stream_id: Option<&str>,
         default_timeout_ms: u64,
-        sent_flag: Option<&AtomicBool>,
+        sent_flag: Option<Arc<AtomicBool>>,
         options: Option<&CommandOptions>,
     ) -> Result<(), StreamError> {
         if options
@@ -206,7 +206,7 @@ impl StreamsInner {
         clear_asked_on_err: bool,
     ) {
         let Ok(cmd) = build_info_command(clid) else {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             Self::finish_query_in_flight(&mut state, clid);
             if clear_asked_on_err {
                 state.asked.remove(&clid);
@@ -221,7 +221,7 @@ impl StreamsInner {
             if let Some(streams) = weak.upgrade() {
                 let mut report_err = None;
                 {
-                    let mut state = streams.state.lock().unwrap();
+                    let mut state = streams.state.lock();
                     Self::finish_query_in_flight(&mut state, clid);
                     if let Err(err) = res {
                         if clear_asked_on_err {
@@ -244,7 +244,7 @@ impl StreamsInner {
             return;
         };
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if state.disposed || !state.asked.insert(clid) {
                 return;
             }
@@ -258,7 +258,7 @@ impl StreamsInner {
             return;
         };
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if state.disposed || state.discover_in_flight.contains_key(&clid) {
                 return;
             }
@@ -299,7 +299,7 @@ impl StreamsInner {
             .collect();
 
         if reset_asked {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             for clid in &streaming_ids {
                 state.asked.remove(clid);
             }
@@ -319,7 +319,7 @@ impl StreamsInner {
         if clid == 0 {
             return;
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         state.asked.remove(&clid);
         if state.disposed
             || state.gone_timers.contains_key(&clid)
@@ -348,7 +348,7 @@ impl StreamsInner {
 
     pub(super) fn expire_gone(&self, clid: i32, token: u64) {
         let stream_ids: Vec<String> = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if state
                 .gone_timers
                 .get(&clid)
@@ -373,7 +373,7 @@ impl StreamsInner {
     }
 
     pub(super) fn cancel_gone(&self, clid: i32) {
-        let timer = self.state.lock().unwrap().gone_timers.remove(&clid);
+        let timer = self.state.lock().gone_timers.remove(&clid);
         if let Some(entry) = timer {
             entry.handle.abort();
         }

@@ -1089,9 +1089,12 @@ mod tests {
             assert_eq!(ErrorCode::from_id(wire_id), Some(variant));
         }
 
-        let unsupported: Error =
-            S3UnsupportedError::new(crate::client::capabilities::ServerFamily::Ts3, "3.13.8", Vec::new())
-                .into();
+        let unsupported: Error = S3UnsupportedError::new(
+            crate::client::capabilities::ServerFamily::Ts3,
+            "3.13.8",
+            Vec::new(),
+        )
+        .into();
         assert!(matches!(unsupported, Error::S3Unsupported(_)));
         assert_eq!(
             unsupported.to_string(),

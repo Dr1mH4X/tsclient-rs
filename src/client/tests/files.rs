@@ -14,7 +14,7 @@ async fn timed_out_transfer_wait_unregisters_its_sender() {
         "bot".to_string(),
         ClientOptions::default(),
     );
-    let (cftid, mut receiver) = client.inner.lock().unwrap().ft_track.register();
+    let (cftid, mut receiver) = client.inner.lock().ft_track.register();
     assert!(matches!(
         client
             .wait_file_transfer(cftid, &mut receiver, Duration::ZERO)
@@ -26,8 +26,8 @@ async fn timed_out_transfer_wait_unregisters_its_sender() {
         oneshot::error::TryRecvError::Closed
     );
 
-    let (next_id, mut next_receiver) = client.inner.lock().unwrap().ft_track.register();
-    client.inner.lock().unwrap().ft_track.notify(
+    let (next_id, mut next_receiver) = client.inner.lock().ft_track.register();
+    client.inner.lock().ft_track.notify(
         cftid,
         FtNotification::Status(FileTransferStatusInfo {
             client_file_transfer_id: cftid,
@@ -40,7 +40,7 @@ async fn timed_out_transfer_wait_unregisters_its_sender() {
         next_receiver.try_recv().unwrap_err(),
         oneshot::error::TryRecvError::Empty
     );
-    client.inner.lock().unwrap().ft_track.notify(
+    client.inner.lock().ft_track.notify(
         next_id,
         FtNotification::Status(FileTransferStatusInfo {
             client_file_transfer_id: next_id,
@@ -66,11 +66,11 @@ async fn transfer_status_preserves_the_server_error_code() {
             ClientOptions::default(),
         );
         let inner = Arc::clone(&client.inner);
-        inner.lock().unwrap().mock_transport = true;
-        *client.final_cmd_handler.lock().unwrap() = Arc::new(move |_| {
+        inner.lock().mock_transport = true;
+        *client.final_cmd_handler.lock() = Arc::new(move |_| {
             let inner = Arc::clone(&inner);
             Box::pin(async move {
-                let mut inner = inner.lock().unwrap();
+                let mut inner = inner.lock();
                 inner.cmd_track.resolve(1, None);
                 inner.ft_track.notify(
                     1,
@@ -101,7 +101,7 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
         ClientOptions::default(),
     );
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.cmd_track.signal_welcome_complete();
@@ -110,21 +110,21 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
     let sent = Arc::new(Mutex::new(Vec::<String>::new()));
     let sent_ref = Arc::clone(&sent);
     let inner_ref = Arc::clone(&client.inner);
-    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+    let sender = Arc::new(client.handler.lock().create_packet_sender());
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
         let sender = Arc::clone(&sender);
         Box::pin(async move {
-            sent_ref.lock().unwrap().push(cmd.clone());
+            sent_ref.lock().push(cmd.clone());
             let parsed = crate::core::command::parse_command(&cmd).unwrap();
             let rc = parsed
                 .params
                 .get("return_code")
                 .cloned()
                 .unwrap_or_default();
-            let mut inner = inner_ref.lock().unwrap();
+            let mut inner = inner_ref.lock();
             if cmd.starts_with("ftgetfilelist ") {
                 let cid = parsed.params.get("cid").map(String::as_str).unwrap_or("");
                 let path = parsed.params.get("path").map(String::as_str).unwrap_or("");
@@ -189,7 +189,6 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
             } else if cmd.starts_with("ftlist ") {
                 if sent_ref
                     .lock()
-                    .unwrap()
                     .iter()
                     .filter(|c| c.starts_with("ftlist "))
                     .count()
@@ -370,7 +369,7 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
     assert_eq!(active[0].runtime_ms, 3000);
     assert!(client.list_active_transfers().await.unwrap().is_empty());
 
-    let log = sent.lock().unwrap();
+    let log = sent.lock();
     assert!(
         log.iter()
             .any(|c| c.starts_with("ftrenamefile ") && c.contains("tcid=7") && c.contains("tcpw="))
@@ -400,7 +399,7 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
         Err(Error::FileTransfer(_))
     ));
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.connected_host = Some("127.0.0.1".into());
@@ -431,21 +430,21 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
     let sent = Arc::new(Mutex::new(Vec::<String>::new()));
     let sent_ref = Arc::clone(&sent);
     let inner_ref = Arc::clone(&client.inner);
-    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+    let sender = Arc::new(client.handler.lock().create_packet_sender());
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
         let sender = Arc::clone(&sender);
         Box::pin(async move {
-            sent_ref.lock().unwrap().push(cmd.clone());
+            sent_ref.lock().push(cmd.clone());
             let parsed = crate::core::command::parse_command(&cmd).unwrap();
             let rc = parsed
                 .params
                 .get("return_code")
                 .cloned()
                 .unwrap_or_default();
-            let mut inner = inner_ref.lock().unwrap();
+            let mut inner = inner_ref.lock();
             if cmd.starts_with("ftinitupload ") {
                 let cftid = parsed
                     .params
@@ -553,7 +552,7 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
         .expect_err("closed port must fail");
     assert!(matches!(dial_err, Error::FileTransfer(_)));
 
-    let cmds = sent.lock().unwrap();
+    let cmds = sent.lock();
     assert!(
         cmds.iter()
             .any(|c| c.starts_with("ftstop serverftfid=22 delete=0"))
@@ -576,7 +575,7 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
         ClientOptions::default(),
     );
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.connected_host = Some("127.0.0.1".into());
@@ -616,25 +615,25 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
     let sent = Arc::new(Mutex::new(Vec::<String>::new()));
     let sent_ref = Arc::clone(&sent);
     let inner_ref = Arc::clone(&client.inner);
-    let sender = Arc::new(client.handler.lock().unwrap().create_packet_sender());
+    let sender = Arc::new(client.handler.lock().create_packet_sender());
     let icon_name_for_mock = expected_icon_name.clone();
     let avatar_name_for_mock = expected_avatar_stored.clone();
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |cmd: String| {
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
         let sender = Arc::clone(&sender);
         let icon_name_for_mock = icon_name_for_mock.clone();
         let avatar_name_for_mock = avatar_name_for_mock.clone();
         Box::pin(async move {
-            sent_ref.lock().unwrap().push(cmd.clone());
+            sent_ref.lock().push(cmd.clone());
             let parsed = crate::core::command::parse_command(&cmd).unwrap();
             let rc = parsed
                 .params
                 .get("return_code")
                 .cloned()
                 .unwrap_or_default();
-            let mut inner = inner_ref.lock().unwrap();
+            let mut inner = inner_ref.lock();
             if cmd.starts_with("ftinitupload ") {
                 let cftid = parsed
                     .params
@@ -766,7 +765,7 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
     assert_eq!(&uploaded_payloads[0][8..], icon_bytes);
     assert_eq!(&uploaded_payloads[1][8..], avatar_bytes);
 
-    let cmds = sent.lock().unwrap();
+    let cmds = sent.lock();
     assert!(
         cmds.iter()
             .any(|c| c.starts_with("serveredit virtualserver_icon_id=3009859579"))

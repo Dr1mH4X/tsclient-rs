@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
 use crate::client::{Client, ClientStatus, ClientWeak};
@@ -56,16 +57,16 @@ impl OpenProtocolHandle {
     }
 
     pub fn effective_identity(&self) -> PeerIdentity {
-        self.state.lock().unwrap().engine.effective_identity()
+        self.state.lock().engine.effective_identity()
     }
 
     pub fn local_commands(&self) -> Option<BotCommandList> {
-        self.state.lock().unwrap().engine.local_commands().cloned()
+        self.state.lock().engine.local_commands().cloned()
     }
 
     pub fn set_commands(self: &Arc<Self>, commands: Option<BotCommandList>) {
         let (epoch, effects) = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock();
             let epoch = guard.epoch;
             let effects = guard
                 .engine
@@ -77,7 +78,7 @@ impl OpenProtocolHandle {
 
     pub fn announce(self: &Arc<Self>) {
         let (epoch, effects) = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock();
             let epoch = guard.epoch;
             let effects = guard.engine.announce_now(Instant::now());
             (epoch, effects)
@@ -87,7 +88,7 @@ impl OpenProtocolHandle {
 
     pub fn query_peer(self: &Arc<Self>, clid: i32, peer_uid: Option<&str>) {
         let (epoch, effects) = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock();
             let epoch = guard.epoch;
             let effects = guard
                 .engine
@@ -99,7 +100,7 @@ impl OpenProtocolHandle {
 
     pub fn fetch_commands(self: &Arc<Self>, clid: i32, peer_uid: &str) {
         let (epoch, effects) = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock();
             let epoch = guard.epoch;
             let effects = guard
                 .engine
@@ -110,34 +111,19 @@ impl OpenProtocolHandle {
     }
 
     pub fn peer_identity(&self, uid: &str) -> Option<PeerIdentity> {
-        self.state
-            .lock()
-            .unwrap()
-            .engine
-            .peer_identity(uid)
-            .cloned()
+        self.state.lock().engine.peer_identity(uid).cloned()
     }
 
     pub fn peer_commands(&self, uid: &str) -> Option<BotCommandList> {
-        self.state
-            .lock()
-            .unwrap()
-            .engine
-            .peer_commands(uid)
-            .cloned()
+        self.state.lock().engine.peer_commands(uid).cloned()
     }
 
     pub fn all_peer_identities(&self) -> HashMap<String, PeerIdentity> {
-        self.state.lock().unwrap().engine.peer_identities().clone()
+        self.state.lock().engine.peer_identities().clone()
     }
 
     pub fn all_peer_commands(&self) -> HashMap<String, BotCommandList> {
-        self.state
-            .lock()
-            .unwrap()
-            .engine
-            .peer_commands_map()
-            .clone()
+        self.state.lock().engine.peer_commands_map().clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<OpenProtocolEvent> {
@@ -219,7 +205,6 @@ impl OpenProtocolHandle {
             handle
                 .state
                 .lock()
-                .unwrap()
                 .engine
                 .on_peer_left_with_reason(ev.id, Some(ev.reason_id));
         }));
@@ -261,7 +246,7 @@ impl OpenProtocolHandle {
             };
             let live_clid = client.as_ref().map(|c| c.client_id()).filter(|&id| id > 0);
             let (epoch, effects) = {
-                let mut guard = handle.state.lock().unwrap();
+                let mut guard = handle.state.lock();
                 if guard.engine.self_client_id().is_none() && live_clid.is_some() {
                     guard.engine.set_self_client_id(live_clid);
                 }
@@ -287,7 +272,7 @@ impl OpenProtocolHandle {
             {
                 return;
             }
-            let mut guard = handle.state.lock().unwrap();
+            let mut guard = handle.state.lock();
             guard.epoch = guard.epoch.wrapping_add(1);
             guard.last_synced_peers.clear();
             guard.engine.reset(Instant::now());
@@ -296,7 +281,7 @@ impl OpenProtocolHandle {
 
     fn handle_connected(self: &Arc<Self>, clid: i32, channel_id: u64) {
         let (epoch, effects) = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock();
             let epoch = guard.epoch;
             let effects = guard.engine.on_connected(clid, channel_id, Instant::now());
             (epoch, effects)
@@ -311,7 +296,7 @@ impl OpenProtocolHandle {
         projected: Vec<(i32, String, u64)>,
     ) {
         let (epoch, ready_effects, probe_effects) = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock();
             let now = Instant::now();
             let epoch = guard.epoch;
             let ready_effects = if guard.engine.self_client_id().is_none() {
@@ -340,7 +325,7 @@ impl OpenProtocolHandle {
 
     fn handle_peer_joined(self: &Arc<Self>, clid: i32, uid: &str) {
         let (epoch, effects) = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock();
             let epoch = guard.epoch;
             let effects = guard.engine.on_peer_joined(clid, uid, Instant::now());
             (epoch, effects)
@@ -350,7 +335,7 @@ impl OpenProtocolHandle {
 
     fn handle_self_moved(self: &Arc<Self>, clid: i32, channel_id: u64) {
         let (epoch, effects) = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock();
             if guard.engine.self_client_id().is_none() {
                 guard.engine.set_self_client_id(Some(clid));
             }
@@ -363,7 +348,7 @@ impl OpenProtocolHandle {
 
     fn handle_timer(self: &Arc<Self>, epoch: u64, token: TimerToken) {
         let effects = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock();
             if guard.epoch != epoch {
                 return;
             }
@@ -379,7 +364,7 @@ impl OpenProtocolHandle {
         outcome: SendOutcome,
     ) {
         let effects = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock();
             if guard.epoch != epoch {
                 return;
             }
@@ -407,9 +392,7 @@ impl OpenProtocolHandle {
                 let Some(client_epoch) = expected_client_epoch else {
                     return;
                 };
-                if handle.state.lock().unwrap().epoch != epoch
-                    || client.connection_epoch() != client_epoch
-                {
+                if handle.state.lock().epoch != epoch || client.connection_epoch() != client_epoch {
                     return;
                 }
                 let result = client
@@ -424,7 +407,7 @@ impl OpenProtocolHandle {
                 let Some(handle) = weak_handle.upgrade() else {
                     return;
                 };
-                if handle.state.lock().unwrap().epoch != epoch {
+                if handle.state.lock().epoch != epoch {
                     return;
                 }
                 let outcome = SendOutcome::from_result(&result);
@@ -454,12 +437,14 @@ impl OpenProtocolHandle {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use parking_lot::Mutex;
+
     use super::*;
-    use crate::open_protocol::types::{BotCommand, COMMANDS_PLUGIN, ClientKind, IDENTITY_PLUGIN};
     use crate::core::types::ClientOptions;
+    use crate::open_protocol::types::{BotCommand, COMMANDS_PLUGIN, ClientKind, IDENTITY_PLUGIN};
 
     #[tokio::test]
     async fn handle_attaches_before_connect_and_answers_list_req() {
@@ -493,7 +478,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                if !sent_cmds.lock().unwrap().is_empty() {
+                if !sent_cmds.lock().is_empty() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -502,7 +487,7 @@ mod tests {
         .await
         .expect("list_ack command sent");
 
-        let lines = sent_cmds.lock().unwrap().clone();
+        let lines = sent_cmds.lock().clone();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains(&format!("name={COMMANDS_PLUGIN}")));
         assert!(lines[0].contains("targetmode=2 target=42"));
@@ -598,16 +583,16 @@ mod tests {
         }
 
         // Stale outbound command queued before a disconnect/epoch change must not be sent.
-        sent_cmds.lock().unwrap().clear();
-        let stale_epoch = handle.state.lock().unwrap().epoch;
+        sent_cmds.lock().clear();
+        let stale_epoch = handle.state.lock().epoch;
         handle.query_peer(42, Some("stale-peer"));
         // Immediately invalidate epoch before the spawned outbound task sends.
-        handle.state.lock().unwrap().epoch += 1;
+        handle.state.lock().epoch += 1;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(sent_cmds.lock().unwrap().is_empty());
+        assert!(sent_cmds.lock().is_empty());
 
         // Silence unused variable warning while ensuring stale_epoch actually advanced.
-        assert_ne!(handle.state.lock().unwrap().epoch, stale_epoch);
+        assert_ne!(handle.state.lock().epoch, stale_epoch);
     }
 
     #[tokio::test]
@@ -627,26 +612,26 @@ mod tests {
         handle.handle_connected(7, 5);
 
         tokio::time::timeout(Duration::from_secs(1), async {
-            while sent_cmds.lock().unwrap().is_empty() {
+            while sent_cmds.lock().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("initial announce");
-        sent_cmds.lock().unwrap().clear();
+        sent_cmds.lock().clear();
 
         handle.set_commands(Some(BotCommandList::new(vec![BotCommand::new(
             "ping", "Ping bot",
         )])));
         // Wait past debounce or flush if immediate; set_commands schedules trailing or sends immediately.
         tokio::time::timeout(Duration::from_secs(3), async {
-            while sent_cmds.lock().unwrap().is_empty() {
+            while sent_cmds.lock().is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .expect("capability update announce");
-        assert!(sent_cmds.lock().unwrap()[0].contains("chat:slash_commands"));
+        assert!(sent_cmds.lock()[0].contains("chat:slash_commands"));
     }
 
     #[tokio::test]
@@ -676,25 +661,25 @@ mod tests {
         );
 
         tokio::time::timeout(Duration::from_secs(1), async {
-            while sent_cmds.lock().unwrap().is_empty() {
+            while sent_cmds.lock().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("initial peer sync announce");
         tokio::time::sleep(Duration::from_millis(30)).await;
-        let initial_count = sent_cmds.lock().unwrap().len();
+        let initial_count = sent_cmds.lock().len();
         assert!(initial_count >= 1);
 
         // 2. An unrelated property update fires ViewChanged, but the co-located set is unchanged, so the probe stays idempotent.
-        sent_cmds.lock().unwrap().clear();
+        sent_cmds.lock().clear();
         client.inject_open_protocol_test_line(
             7,
             "notifyclientupdated clid=20 client_away=1 client_nickname=Peer20Away",
         );
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(
-            sent_cmds.lock().unwrap().is_empty(),
+            sent_cmds.lock().is_empty(),
             "unrelated property refresh must not re-probe peers"
         );
 

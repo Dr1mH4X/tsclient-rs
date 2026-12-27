@@ -6,11 +6,11 @@ use sha1::{Digest, Sha1};
 
 use crate::Error;
 use crate::client::ClientInner;
-use crate::core::command::build_command_ordered;
-use crate::client::crypto::primitives::{generate_temporary_key, sign};
-use crate::core::errors::HandshakeError;
 use crate::client::capabilities::parse_server_capabilities;
+use crate::client::crypto::primitives::{generate_temporary_key, sign};
 use crate::client::transport::{PacketSender, PacketType};
+use crate::core::command::build_command_ordered;
+use crate::core::errors::HandshakeError;
 
 pub(crate) const DEFAULT_CLIENT_VERSION: &str = "3.?.? [Build: 5680278000]";
 pub(crate) const DEFAULT_CLIENT_PLATFORM: &str = "Windows";
@@ -71,18 +71,26 @@ pub fn validate_client_version(
 ) -> Result<(), Error> {
     use base64::Engine as _;
     if version.platform.is_empty() {
-        return Err(Error::Teamspeak("client version platform cannot be empty".into()));
+        return Err(Error::Teamspeak(
+            "client version platform cannot be empty".into(),
+        ));
     }
     if version.version.is_empty() {
-        return Err(Error::Teamspeak("client version string cannot be empty".into()));
+        return Err(Error::Teamspeak(
+            "client version string cannot be empty".into(),
+        ));
     }
     if version.sign.is_empty() {
-        return Err(Error::Teamspeak("client version sign cannot be empty".into()));
+        return Err(Error::Teamspeak(
+            "client version sign cannot be empty".into(),
+        ));
     }
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(&version.sign)
         .map_err(|_| Error::Teamspeak("client version sign is not canonical base64".into()))?;
-    if decoded.len() != 64 || base64::engine::general_purpose::STANDARD.encode(&decoded) != version.sign {
+    if decoded.len() != 64
+        || base64::engine::general_purpose::STANDARD.encode(&decoded) != version.sign
+    {
         return Err(Error::Teamspeak(
             "client version sign must be canonical base64 of 64 bytes".into(),
         ));
@@ -94,10 +102,18 @@ pub mod crypt_handshake;
 pub mod crypt_init2;
 pub mod license;
 
-#[allow(unused_imports, reason = "kept for JS parity; mod handshake is crate-private")]
-pub use crypt_handshake::{INIT_VERSION, PuzzleInfo, process_init1, process_init1_async, puzzle_of};
+#[allow(
+    unused_imports,
+    reason = "kept for JS parity; mod handshake is crate-private"
+)]
+pub use crypt_handshake::{
+    INIT_VERSION, PuzzleInfo, process_init1, process_init1_async, puzzle_of,
+};
 pub use crypt_init2::crypto_init2;
-#[allow(unused_imports, reason = "kept for JS parity; mod handshake is crate-private")]
+#[allow(
+    unused_imports,
+    reason = "kept for JS parity; mod handshake is crate-private"
+)]
 pub use license::{LicenseChain, MAX_LICENSE_BLOCKS, parse_licenses};
 
 /// Handle the `clientinitiv` message (P-256 based crypto path).
@@ -168,7 +184,7 @@ pub fn handle_init_server(
     inner.clid = clid;
     inner.cmd_track.set_own_client_id(clid);
     sender.set_client_id(clid);
-    inner.view.write().unwrap().set_self_id(clid);
+    inner.view.write().set_self_id(clid);
     inner.capabilities = parse_server_capabilities(params);
 
     inner.seed_server_info(params);

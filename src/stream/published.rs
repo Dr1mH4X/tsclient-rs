@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+
+use parking_lot::Mutex;
 
 use crate::Unsubscribe;
 use crate::core::command::CommandOptions;
@@ -108,7 +110,9 @@ impl PeerHost for ViewerPeerHost {
         options: Option<CommandOptions>,
     ) -> BoxFuture<'static, Result<(), StreamError>> {
         match build_signal_command(&stream_id, peer_id, &json) {
-            Ok(cmd) => self.publish_host.send_command(cmd, Some(stream_id), options),
+            Ok(cmd) => self
+                .publish_host
+                .send_command(cmd, Some(stream_id), options),
             Err(err) => Box::pin(async move { Err(err) }),
         }
     }
@@ -130,7 +134,10 @@ impl PeerHost for ViewerPeerHost {
         options: Option<CommandOptions>,
     ) -> Option<BoxFuture<'static, Result<(), StreamError>>> {
         match build_remove_client_command(&stream_id, peer_id, reason) {
-            Ok(cmd) => Some(self.publish_host.send_command(cmd, Some(stream_id), options)),
+            Ok(cmd) => Some(
+                self.publish_host
+                    .send_command(cmd, Some(stream_id), options),
+            ),
             Err(err) => Some(Box::pin(async move { Err(err) })),
         }
     }
@@ -172,7 +179,7 @@ impl PublishedInner {
     }
 
     fn remove_closed_viewer(&self, client_id: i32, peer: &Arc<PeerInner>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let Some(current) = state.peers.get(&client_id) else {
             return;
         };
@@ -199,7 +206,7 @@ impl PublishedInner {
         let peer = ViewerPeer {
             inner: PeerInner::new(self.id.clone(), client_id, peer_host),
         };
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         state.closed_viewers_set.remove(&client_id);
         state.closed_viewers_order.retain(|id| *id != client_id);
         state.peers.insert(client_id, peer.clone());
@@ -208,7 +215,7 @@ impl PublishedInner {
 
     pub(crate) fn request(self: &Arc<Self>, client_id: i32, message: String) {
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             // Asking again while pending, being looked up, or already accepted is no new request (JS parity).
             if state.ended
                 || state.peers.contains_key(&client_id)
@@ -235,7 +242,7 @@ impl PublishedInner {
     }
 
     fn fill_slot_identity(&self, token: u64, viewer: ViewerIdentity) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         if let Some(slot) = state.slots.iter_mut().find(|slot| slot.token == token) {
             slot.looking = false;
             slot.identity = Some(viewer);
@@ -258,7 +265,7 @@ impl PublishedInner {
 
     fn advance(self: &Arc<Self>) {
         let pending_lookups = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             let mut list = Vec::new();
             let resolving = &state.resolving;
             let mut to_mark = Vec::new();
@@ -300,7 +307,7 @@ impl PublishedInner {
         // Keep `(client_id -> token)` in `state.resolving` across `is_denied` so a concurrent
         // `request` or `drop_pending` cannot race between popping the slot and inserting into `pending`.
         let ready = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             let mut out = Vec::new();
             while let Some(head) = state.slots.front() {
                 let current =
@@ -324,7 +331,7 @@ impl PublishedInner {
             let denied = self.host.is_denied(&viewer);
             let client_id = viewer.client_id;
             let to_emit = {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock();
                 if state.ended || state.resolving.get(&client_id) != Some(&token) {
                     None
                 } else {
@@ -355,7 +362,7 @@ impl PublishedInner {
 
     pub(crate) fn drop_pending(self: &Arc<Self>, client_id: i32) {
         let (removed_req, had_resolving) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             let had_resolving = if let Some(token) = state.resolving.remove(&client_id) {
                 if let Some(pos) = state
                     .slots
@@ -381,7 +388,7 @@ impl PublishedInner {
 
     pub(crate) fn viewer_gone(self: &Arc<Self>, client_id: i32) {
         self.drop_pending(client_id);
-        let peer = self.state.lock().unwrap().peers.get(&client_id).cloned();
+        let peer = self.state.lock().peers.get(&client_id).cloned();
         if let Some(peer) = peer {
             peer.inner.end(PeerClosed {
                 cause: PeerCloseCause::Left,
@@ -392,7 +399,7 @@ impl PublishedInner {
 
     pub(crate) fn signal(&self, client_id: i32, json: &str) -> bool {
         let (peer, was_closed) = {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock();
             (
                 state.peers.get(&client_id).cloned(),
                 state.closed_viewers_set.contains(&client_id),
@@ -407,7 +414,7 @@ impl PublishedInner {
 
     pub(crate) fn finish(&self, ended: StreamEnded) {
         let (requests, peers) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if state.ended {
                 return;
             }
@@ -463,7 +470,7 @@ impl PublishedStream {
     }
 
     pub fn ended(&self) -> bool {
-        self.inner.state.lock().unwrap().ended
+        self.inner.state.lock().ended
     }
 
     pub fn subscribe(&self) -> StreamSubscription<PublishedStreamEvent> {
@@ -488,14 +495,7 @@ impl PublishedStream {
     }
 
     pub fn viewers(&self) -> Vec<ViewerPeer> {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .peers
-            .values()
-            .cloned()
-            .collect()
+        self.inner.state.lock().peers.values().cloned().collect()
     }
 
     /// Stop publishing the current stream (`stopstream`).
@@ -541,7 +541,7 @@ struct JoinRequestInner {
 
 impl JoinRequestInner {
     fn state(&self) -> JoinRequestState {
-        *self.state.lock().unwrap()
+        *self.state.lock()
     }
 
     fn close(&self, cause: JoinRequestCloseCause) {
@@ -550,7 +550,7 @@ impl JoinRequestInner {
             JoinRequestCloseCause::Ended => JoinRequestState::Ended,
         };
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if *state != JoinRequestState::Pending {
                 return;
             }
@@ -660,7 +660,7 @@ impl JoinRequest {
             true,
         )?;
         {
-            let mut state = self.inner.state.lock().unwrap();
+            let mut state = self.inner.state.lock();
             if *state != JoinRequestState::Pending {
                 return Err(StreamError::Client(crate::Error::Teamspeak(format!(
                     "the request cannot be answered: it is {}",
@@ -685,7 +685,7 @@ impl JoinRequest {
             )
             .await;
         if let Err(err) = send_res {
-            *self.inner.state.lock().unwrap() = JoinRequestState::Failed;
+            *self.inner.state.lock() = JoinRequestState::Failed;
             peer.inner.end(PeerClosed {
                 cause: PeerCloseCause::Closed,
                 reason: None,
@@ -718,7 +718,7 @@ impl JoinRequest {
             false,
         )?;
         {
-            let mut state = self.inner.state.lock().unwrap();
+            let mut state = self.inner.state.lock();
             if *state != JoinRequestState::Pending {
                 return Err(StreamError::Client(crate::Error::Teamspeak(format!(
                     "the request cannot be answered: it is {}",
@@ -736,7 +736,7 @@ impl JoinRequest {
             )
             .await;
         if let Err(err) = send_res {
-            *self.inner.state.lock().unwrap() = JoinRequestState::Failed;
+            *self.inner.state.lock() = JoinRequestState::Failed;
             return Err(err);
         }
         stream.host.remember_denied(&self.inner.viewer);

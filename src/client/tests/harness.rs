@@ -149,10 +149,9 @@ pub(super) async fn complete_loopback_handshake(
     shared
         .set_shared_secret(&[7u8; 10], &[8u8; 54], &[9u8; 64])
         .unwrap();
-    inner.lock().unwrap().crypt = shared.clone();
+    inner.lock().crypt = shared.clone();
     handler
         .lock()
-        .unwrap()
         .create_packet_sender()
         .set_crypt(shared.clone());
 

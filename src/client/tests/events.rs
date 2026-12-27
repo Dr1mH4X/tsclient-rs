@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::core::command::parse_command;
 use crate::client::transport::PacketType;
+use crate::core::command::parse_command;
 
 use super::super::events::{
     MAX_QUEUED_RAW_NOTIFICATIONS, MAX_QUEUED_SERIAL_EVENTS, SerialEventHandler,
@@ -27,9 +27,9 @@ async fn serial_event_handlers_run_in_dispatch_order() {
                 return;
             };
             std::thread::sleep(Duration::from_millis(2));
-            seen.lock().unwrap().push(ev.id);
-            if seen.lock().unwrap().len() == 3 {
-                if let Some(done) = done_tx.lock().unwrap().take() {
+            seen.lock().push(ev.id);
+            if seen.lock().len() == 3 {
+                if let Some(done) = done_tx.lock().take() {
                     let _ = done.send(());
                 }
             }
@@ -45,7 +45,7 @@ async fn serial_event_handlers_run_in_dispatch_order() {
         .await
         .expect("serial handlers did not finish")
         .ok();
-    assert_eq!(*seen.lock().unwrap(), vec![1, 2, 3]);
+    assert_eq!(*seen.lock(), vec![1, 2, 3]);
 }
 
 #[tokio::test]
@@ -62,9 +62,9 @@ async fn slow_serial_handlers_drop_the_oldest_queued_updates() {
                 return;
             };
             std::thread::sleep(Duration::from_millis(1));
-            seen.lock().unwrap().push(ev.id);
-            if seen.lock().unwrap().len() == MAX_QUEUED_SERIAL_EVENTS {
-                if let Some(done) = done_tx.lock().unwrap().take() {
+            seen.lock().push(ev.id);
+            if seen.lock().len() == MAX_QUEUED_SERIAL_EVENTS {
+                if let Some(done) = done_tx.lock().take() {
                     let _ = done.send(());
                 }
             }
@@ -80,7 +80,7 @@ async fn slow_serial_handlers_drop_the_oldest_queued_updates() {
         .await
         .expect("bounded queue did not drain")
         .ok();
-    let seen = seen.lock().unwrap();
+    let seen = seen.lock();
     assert_eq!(seen.len(), MAX_QUEUED_SERIAL_EVENTS);
     assert_eq!(seen[0], 44);
     assert_eq!(*seen.last().unwrap(), MAX_QUEUED_SERIAL_EVENTS as i32 + 43);
@@ -96,19 +96,19 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
     );
     client.reset_for_connect();
     let client = Arc::new(client);
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.clid = 1;
-        inner.view.write().unwrap().set_self_id(1);
-        inner.view.write().unwrap().collect_channel(ChannelInfo {
+        inner.view.write().set_self_id(1);
+        inner.view.write().collect_channel(ChannelInfo {
             id: 1,
             name: "Lobby".into(),
             ..ChannelInfo::default()
         });
-        inner.view.write().unwrap().finish();
+        inner.view.write().finish();
     }
 
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -125,7 +125,6 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
             if let Event::ChannelCreated(c) = ev {
                 let count = probe.channels().len();
                 log.lock()
-                    .unwrap()
                     .push(format!("ch_created:{}:{count}", c.channel_id));
                 if panic_once.fetch_add(1, Ordering::SeqCst) == 0 {
                     panic!("intentional panic inside ordered dispatcher");
@@ -139,9 +138,7 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
         client.on_client_enter(Arc::new(move |ev| {
             if let Event::ClientEnter(e) = ev {
                 let present = probe.client(e.client.id).is_some();
-                log.lock()
-                    .unwrap()
-                    .push(format!("enter:{}:{present}", e.client.id));
+                log.lock().push(format!("enter:{}:{present}", e.client.id));
             }
         }));
     }
@@ -151,7 +148,7 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
         client.on_client_moved(Arc::new(move |ev| {
             if let Event::ClientMoved(m) = ev {
                 let _ = probe.clients();
-                log.lock().unwrap().push(format!(
+                log.lock().push(format!(
                     "move:{}:{}->{}",
                     m.id,
                     m.from_channel_id.unwrap_or(0),
@@ -167,7 +164,7 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
             if let Event::ClientUpdated(u) = ev {
                 let _ = probe.self_client();
                 let _ = probe.view_status();
-                log.lock().unwrap().push(format!("update:{}", u.id));
+                log.lock().push(format!("update:{}", u.id));
             }
         }));
     }
@@ -177,9 +174,7 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
         client.on_client_leave(Arc::new(move |ev| {
             if let Event::ClientLeave(l) = ev {
                 let present = probe.client(l.id).is_some();
-                log.lock()
-                    .unwrap()
-                    .push(format!("leave:{}:{present}", l.id));
+                log.lock().push(format!("leave:{}:{present}", l.id));
             }
         }));
     }
@@ -188,10 +183,8 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
         let done_tx = Arc::clone(&done_tx);
         client.on_view_changed(Arc::new(move |ev| {
             if let Event::ViewChanged(v) = ev {
-                log.lock()
-                    .unwrap()
-                    .push(format!("view_changed:{}", v.revision));
-                if let Some(tx) = done_tx.lock().unwrap().take() {
+                log.lock().push(format!("view_changed:{}", v.revision));
+                if let Some(tx) = done_tx.lock().take() {
                     let _ = tx.send(());
                 }
             }
@@ -199,7 +192,7 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
     }
 
     // Interleave channel and client events inside one receive batch.
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifychannelcreated cid=2 cpid=0 channel_order=1 channel_name=Room\\s2 invokerid=1\n\
          notifycliententerview cfid=0 ctid=1 reasonid=0 clid=30 client_nickname=Bob\n\
          notifyclientmoved clid=30 ctid=2 reasonid=0\n\
@@ -213,7 +206,7 @@ async fn ordered_events_preserve_cross_type_fifo_survive_panic_and_avoid_deadloc
         .expect("ordered queue did not finish after panic")
         .expect("done channel");
 
-    let entries = log.lock().unwrap().clone();
+    let entries = log.lock().clone();
     assert_eq!(entries.len(), 6);
     assert_eq!(entries[0], "ch_created:2:2");
     assert!(entries[1].starts_with("enter:30:"));
@@ -231,8 +224,8 @@ async fn plugin_command_dispatches_event() {
         "bot".to_string(),
         ClientOptions::default(),
     ));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
-    client.inner.lock().unwrap().crypt.crypto_init_complete = true;
+    let sender = client.handler.lock().create_packet_sender();
+    client.inner.lock().crypt.crypto_init_complete = true;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     client.on_plugin_command(Arc::new(move |event| {
         if let Event::PluginCommand(ref ev) = event {
@@ -240,7 +233,7 @@ async fn plugin_command_dispatches_event() {
         }
     }));
 
-    client.inner.lock().unwrap().handle_command_str(
+    client.inner.lock().handle_command_str(
         "notifyplugincmd name=my_plugin data=hello\\sworld invokerid=42 invokername=Alice invokeruid=abc123=",
         &sender,
     );
@@ -265,12 +258,12 @@ async fn channel_notifications_dispatch_typed_events() {
         "bot".to_string(),
         ClientOptions::default(),
     ));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
-        let mut view = inner.view.write().unwrap();
+        let mut view = inner.view.write();
         view.reset();
         view.finish();
     }
@@ -309,11 +302,7 @@ async fn channel_notifications_dispatch_typed_events() {
     ];
     let mut events = Vec::new();
     for line in lines {
-        client
-            .inner
-            .lock()
-            .unwrap()
-            .handle_command_str(line, &sender);
+        client.inner.lock().handle_command_str(line, &sender);
         // Each kind has its own serial queue; wait per line to keep the order.
         if !line.contains("reasonid=9") {
             let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -396,8 +385,8 @@ async fn stream_signaling_and_multi_item_notifications_dispatch_raw_notification
         "bot".to_string(),
         ClientOptions::default(),
     ));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
-    client.inner.lock().unwrap().crypt.crypto_init_complete = true;
+    let sender = client.handler.lock().create_packet_sender();
+    client.inner.lock().crypt.crypto_init_complete = true;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     client.on_raw_notification(Arc::new(move |event| {
         if let Event::RawNotification { name, items } = event {
@@ -418,7 +407,6 @@ async fn stream_signaling_and_multi_item_notifications_dispatch_raw_notification
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_lines(&wire_line, &sender);
 
     let (name, items) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -436,7 +424,7 @@ async fn stream_signaling_and_multi_item_notifications_dispatch_raw_notification
     );
 
     // Multi-item notification separated by `|`
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifystreaminfo id=s1 clid=10 name=Desktop\\sOne audio=1|id=s2 clid=11 name=Desktop\\sTwo audio=0",
         &sender,
     );
@@ -476,9 +464,9 @@ async fn raw_notifications_maintain_strict_fifo_order() {
         Arc::new(move |event| {
             if let Event::RawNotification { items, .. } = event {
                 let seq = items[0].get("seq").unwrap().parse::<i32>().unwrap();
-                seen.lock().unwrap().push(seq);
-                if seen.lock().unwrap().len() == 20 {
-                    if let Some(done) = done_tx.lock().unwrap().take() {
+                seen.lock().push(seq);
+                if seen.lock().len() == 20 {
+                    if let Some(done) = done_tx.lock().take() {
                         let _ = done.send(());
                     }
                 }
@@ -505,7 +493,7 @@ async fn raw_notifications_maintain_strict_fifo_order() {
         .ok();
 
     let expected: Vec<i32> = (1..=20).collect();
-    assert_eq!(*seen.lock().unwrap(), expected);
+    assert_eq!(*seen.lock(), expected);
 }
 
 #[tokio::test]
@@ -521,9 +509,9 @@ async fn raw_notification_queue_overflow_resets_and_emits_notification_overflow(
             // Introduce slight delay to allow backlog to form
             std::thread::sleep(Duration::from_millis(1));
             let is_overflow = matches!(event, Event::NotificationOverflow { .. });
-            events.lock().unwrap().push(event);
+            events.lock().push(event);
             if is_overflow {
-                if let Some(done) = done_tx.lock().unwrap().take() {
+                if let Some(done) = done_tx.lock().take() {
                     let _ = done.send(());
                 }
             }
@@ -548,7 +536,7 @@ async fn raw_notification_queue_overflow_resets_and_emits_notification_overflow(
         .expect("overflow event received")
         .ok();
 
-    let received = events.lock().unwrap();
+    let received = events.lock();
     assert!(received.iter().any(
         |ev| matches!(ev, Event::NotificationOverflow { queue } if queue == "raw_notification")
     ));
@@ -563,7 +551,7 @@ async fn connection_info_request_sends_setconnectioninfo_and_emits_raw_notificat
         ClientOptions::default(),
     ));
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
         let _ = cmd_tx.send(line);
         Box::pin(async { Ok(()) })
     });
@@ -574,9 +562,9 @@ async fn connection_info_request_sends_setconnectioninfo_and_emits_raw_notificat
         }
     }));
 
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.mock_transport = true;
@@ -610,14 +598,14 @@ async fn connection_info_request_is_ignored_when_not_connected() {
         ClientOptions::default(),
     ));
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
         let _ = cmd_tx.send(line);
         Box::pin(async { Ok(()) })
     });
 
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_str("notifyconnectioninforequest", &sender);
     }
@@ -634,7 +622,7 @@ async fn serial_event_handler_drops_captured_resources_when_client_drops() {
         "bot".to_string(),
         ClientOptions::default(),
     );
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     let resource = Arc::new(());
     let weak_resource = Arc::downgrade(&resource);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -682,19 +670,19 @@ async fn lifecycle_handlers_persist_across_reconnects_in_causal_order() {
     let log_conn = Arc::clone(&log);
     let tx_conn = done_tx.clone();
     client.on_connected(Arc::new(move |_| {
-        log_conn.lock().unwrap().push("connected");
+        log_conn.lock().push("connected");
         let _ = tx_conn.send(());
     }));
     let log_disc = Arc::clone(&log);
     client.on_disconnected(Arc::new(move |_| {
-        log_disc.lock().unwrap().push("disconnected");
+        log_disc.lock().push("disconnected");
         let _ = done_tx.send(());
     }));
 
     client.mark_connected();
-    client.inner.lock().unwrap().handle_connection_closed(None);
+    client.inner.lock().handle_connection_closed(None);
     client.mark_connected();
-    client.inner.lock().unwrap().handle_connection_closed(None);
+    client.inner.lock().handle_connection_closed(None);
 
     for _ in 0..4 {
         tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
@@ -703,7 +691,7 @@ async fn lifecycle_handlers_persist_across_reconnects_in_causal_order() {
             .expect("channel open");
     }
     assert_eq!(
-        *log.lock().unwrap(),
+        *log.lock(),
         vec!["connected", "disconnected", "connected", "disconnected"]
     );
 }
@@ -716,8 +704,8 @@ async fn client_chat_composing_and_closed_dispatch_in_order_and_fallback_on_clid
         "bot".to_string(),
         ClientOptions::default(),
     );
-    client.inner.lock().unwrap().crypt.crypto_init_complete = true;
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    client.inner.lock().crypt.crypto_init_complete = true;
+    let sender = client.handler.lock().create_packet_sender();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let tx_comp = tx.clone();
@@ -740,7 +728,7 @@ async fn client_chat_composing_and_closed_dispatch_in_order_and_fallback_on_clid
     }));
 
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.defer_events = true;
         inner.handle_command_lines(
             "notifyclientchatcomposing clid=12 cluid=uid12=\n\
@@ -777,9 +765,9 @@ async fn on_once_unsubscribe_events_iterator_and_catch_all_notification() {
         "bot".into(),
         ClientOptions::default(),
     );
-    let sender = client.handler.lock().unwrap().create_packet_sender();
-    client.inner.lock().unwrap().crypt.crypto_init_complete = true;
-    client.inner.lock().unwrap().status = ClientStatus::Connected;
+    let sender = client.handler.lock().create_packet_sender();
+    client.inner.lock().crypt.crypto_init_complete = true;
+    client.inner.lock().status = ClientStatus::Connected;
 
     let order = Arc::new(Mutex::new(Vec::<String>::new()));
     let order_msg = Arc::clone(&order);
@@ -787,7 +775,7 @@ async fn on_once_unsubscribe_events_iterator_and_catch_all_notification() {
         EventName::TextMessage,
         Arc::new(move |ev| {
             if let Event::TextMessage(m) = ev {
-                order_msg.lock().unwrap().push(format!("typed:{}", m.message));
+                order_msg.lock().push(format!("typed:{}", m.message));
             }
         }),
     );
@@ -796,7 +784,7 @@ async fn on_once_unsubscribe_events_iterator_and_catch_all_notification() {
         EventName::Notification,
         Arc::new(move |ev| {
             if let Event::Notification(n) = ev {
-                order_notif.lock().unwrap().push(format!("notif:{}", n.name));
+                order_notif.lock().push(format!("notif:{}", n.name));
             }
         }),
     );
@@ -813,7 +801,7 @@ async fn on_once_unsubscribe_events_iterator_and_catch_all_notification() {
     let mut iter = client.events(EventName::TextMessage, None);
 
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.defer_events = true;
         inner.handle_command_lines(
             "notifytextmessage targetmode=2 msg=first invokerid=1 invokername=A invokeruid=u1=\n\
@@ -839,7 +827,7 @@ async fn on_once_unsubscribe_events_iterator_and_catch_all_notification() {
 
     // Typed event precedes catch-all Notification in strict FIFO order.
     assert_eq!(
-        *order.lock().unwrap(),
+        *order.lock(),
         vec![
             "typed:first",
             "notif:notifytextmessage",
@@ -851,7 +839,7 @@ async fn on_once_unsubscribe_events_iterator_and_catch_all_notification() {
     // Unsubscribe stops further textMessage deliveries.
     unsub_msg.unsubscribe();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.defer_events = true;
         inner.handle_command_lines(
             "notifytextmessage targetmode=2 msg=third invokerid=1 invokername=A invokeruid=u1=",
@@ -867,7 +855,7 @@ async fn on_once_unsubscribe_events_iterator_and_catch_all_notification() {
         .unwrap();
     assert!(matches!(third, Event::TextMessage(ref m) if m.message == "third"));
     assert_eq!(
-        *order.lock().unwrap(),
+        *order.lock(),
         vec![
             "typed:first",
             "notif:notifytextmessage",
@@ -879,7 +867,7 @@ async fn on_once_unsubscribe_events_iterator_and_catch_all_notification() {
 
     // Disconnecting ends the non-disconnected EventIterator cleanly with Ok(None).
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.handle_connection_closed(None);
     }
     let ended = tokio::time::timeout(Duration::from_secs(1), iter.next())
@@ -897,9 +885,9 @@ async fn self_kick_delivers_kicked_and_leave_before_disconnected_and_to_event_it
         "bot".into(),
         ClientOptions::default(),
     );
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.clid = 7;
@@ -912,14 +900,14 @@ async fn self_kick_delivers_kicked_and_leave_before_disconnected_and_to_event_it
         let o = Arc::clone(&order);
         client.on(
             EventName::Kicked,
-            Arc::new(move |_| o.lock().unwrap().push("kicked")),
+            Arc::new(move |_| o.lock().push("kicked")),
         );
     }
     {
         let o = Arc::clone(&order);
         client.on(
             EventName::ClientLeave,
-            Arc::new(move |_| o.lock().unwrap().push("leave")),
+            Arc::new(move |_| o.lock().push("leave")),
         );
     }
     {
@@ -928,8 +916,8 @@ async fn self_kick_delivers_kicked_and_leave_before_disconnected_and_to_event_it
         client.on(
             EventName::Disconnected,
             Arc::new(move |_| {
-                o.lock().unwrap().push("disconnected");
-                if let Some(tx) = done.lock().unwrap().take() {
+                o.lock().push("disconnected");
+                if let Some(tx) = done.lock().take() {
                     let _ = tx.send(());
                 }
             }),
@@ -939,7 +927,7 @@ async fn self_kick_delivers_kicked_and_leave_before_disconnected_and_to_event_it
     let mut kick_iter = client.events(EventName::Kicked, None);
 
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.defer_events = true;
         inner.handle_command_lines(
             "notifyclientleftview clid=7 cfid=1 ctid=0 reasonid=5 reasonmsg=kicked invokerid=2 invokername=Admin invokeruid=adm=",
@@ -953,7 +941,7 @@ async fn self_kick_delivers_kicked_and_leave_before_disconnected_and_to_event_it
         .expect("disconnected timeout")
         .unwrap();
 
-    assert_eq!(*order.lock().unwrap(), vec!["leave", "kicked", "disconnected"]);
+    assert_eq!(*order.lock(), vec!["leave", "kicked", "disconnected"]);
 
     let ev = tokio::time::timeout(Duration::from_secs(1), kick_iter.next())
         .await
@@ -976,13 +964,20 @@ async fn voice_event_iterator_caps_buffer_at_256_and_counts_exact_drops() {
         "bot".into(),
         ClientOptions::default(),
     );
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     let mut iter = client.events(EventName::VoiceData, None);
 
     for seq in 1u16..=300 {
         client.process_packet_for_test(
             &sender,
-            make_voice_packet(PacketType::Voice, seq, 7, 4, &[1], std::time::Instant::now()),
+            make_voice_packet(
+                PacketType::Voice,
+                seq,
+                7,
+                4,
+                &[1],
+                std::time::Instant::now(),
+            ),
         );
     }
 

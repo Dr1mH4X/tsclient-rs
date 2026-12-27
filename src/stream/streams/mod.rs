@@ -6,9 +6,10 @@ mod inbound;
 mod session;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use crate::client::{Client, ClientStatus, ClientWeak};
@@ -108,7 +109,7 @@ impl PublishAttempt {
     }
 
     fn resolve(&self, value: Result<PublishedStream, StreamError>) {
-        let tx = self.state.lock().unwrap().tx.take();
+        let tx = self.state.lock().tx.take();
         if let Some(tx) = tx {
             let _ = tx.send(value);
         }
@@ -265,7 +266,7 @@ pub(crate) struct StreamsInner {
 
 impl Drop for StreamsInner {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         for unsub in state.subscriptions.drain(..) {
             unsub.unsubscribe();
         }
@@ -334,7 +335,7 @@ impl Streams {
     #[cfg(test)]
     pub(crate) fn test_adopt_published(&self, info: StreamInfo) -> PublishedStream {
         let (published, event) = {
-            let mut state = self.inner.state.lock().unwrap();
+            let mut state = self.inner.state.lock();
             self.inner.adopt(&mut state, info)
         };
         if let Some(ev) = event {
@@ -345,12 +346,12 @@ impl Streams {
 
     #[cfg(test)]
     pub(crate) fn test_has_published(&self, id: &str) -> bool {
-        self.inner.state.lock().unwrap().published.contains_key(id)
+        self.inner.state.lock().published.contains_key(id)
     }
 
     #[cfg(test)]
     pub(crate) fn test_has_closed_views(&self) -> bool {
-        !self.inner.state.lock().unwrap().closed_views.set.is_empty()
+        !self.inner.state.lock().closed_views.set.is_empty()
     }
 
     fn build(
@@ -381,7 +382,7 @@ impl Streams {
             EventName::Connected,
             Arc::new(move |_| {
                 if let Some(streams) = weak.upgrade()
-                    && !streams.state.lock().unwrap().disposed
+                    && !streams.state.lock().disposed
                 {
                     streams.scan_view_clients(false);
                 }
@@ -393,7 +394,7 @@ impl Streams {
             EventName::ViewReady,
             Arc::new(move |event| {
                 if let Some(streams) = weak.upgrade()
-                    && !streams.state.lock().unwrap().disposed
+                    && !streams.state.lock().disposed
                     && matches!(event, Event::ViewReady(_))
                 {
                     streams.scan_view_clients(false);
@@ -406,7 +407,7 @@ impl Streams {
             EventName::ViewChanged,
             Arc::new(move |event| {
                 if let Some(streams) = weak.upgrade()
-                    && !streams.state.lock().unwrap().disposed
+                    && !streams.state.lock().disposed
                     && matches!(event, Event::ViewChanged(_))
                 {
                     streams.scan_view_clients(false);
@@ -421,7 +422,7 @@ impl Streams {
                 let Some(streams) = weak.upgrade() else {
                     return;
                 };
-                if streams.state.lock().unwrap().disposed {
+                if streams.state.lock().disposed {
                     return;
                 }
                 if let Event::ClientEnter(ev) = event {
@@ -445,7 +446,7 @@ impl Streams {
                 let Some(streams) = weak.upgrade() else {
                     return;
                 };
-                if streams.state.lock().unwrap().disposed {
+                if streams.state.lock().disposed {
                     return;
                 }
                 if let Event::ClientUpdated(ev) = event
@@ -470,7 +471,7 @@ impl Streams {
                 };
                 if let Event::ClientLeave(leave) = event {
                     let published: Vec<PublishedStream> = {
-                        let mut state = streams.state.lock().unwrap();
+                        let mut state = streams.state.lock();
                         if state.disposed {
                             return;
                         }
@@ -503,8 +504,7 @@ impl Streams {
             let Some(streams) = weak.upgrade() else {
                 return;
             };
-            if !streams.state.lock().unwrap().disposed
-                && matches!(event, Event::NotificationOverflow { .. })
+            if !streams.state.lock().disposed && matches!(event, Event::NotificationOverflow { .. })
             {
                 streams.scan_view_clients(true);
             }
@@ -515,14 +515,14 @@ impl Streams {
             EventName::Disconnected,
             Arc::new(move |_| {
                 if let Some(streams) = weak.upgrade()
-                    && !streams.state.lock().unwrap().disposed
+                    && !streams.state.lock().disposed
                 {
                     streams.reset(StreamEndCause::Disconnected);
                 }
             }),
         ));
 
-        inner.state.lock().unwrap().subscriptions = subs;
+        inner.state.lock().subscriptions = subs;
     }
 
     /// Whether the current server declares the `STREAM_P2P` capability extension.
@@ -532,12 +532,12 @@ impl Streams {
 
     /// Known active streams, in discovery order.
     pub fn list(&self) -> Vec<StreamInfo> {
-        self.inner.state.lock().unwrap().list_infos()
+        self.inner.state.lock().list_infos()
     }
 
     /// Description of a known stream by ID.
     pub fn get(&self, id: &str) -> Option<StreamInfo> {
-        self.inner.state.lock().unwrap().infos.get(id).cloned()
+        self.inner.state.lock().infos.get(id).cloned()
     }
 
     /// Actively query a client's stream info (`requeststreaminfo` with in-flight de-duplication and cooldown).
@@ -582,7 +582,7 @@ impl Streams {
     /// `stopstream` and `joinstreamrequest is_remove=1`.
     pub fn dispose(&self) {
         let subs = {
-            let mut state = self.inner.state.lock().unwrap();
+            let mut state = self.inner.state.lock();
             if state.disposed {
                 return;
             }

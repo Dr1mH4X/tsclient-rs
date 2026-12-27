@@ -17,6 +17,7 @@ stream-example = ["stream", "dep:webrtc", "dep:rtc"]
 [dependencies]
 thiserror = "2"
 bytes = "1"
+parking_lot = "0.12"
 tokio = { version = "1", features = ["net", "time", "rt", "macros", "sync", "signal"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"], optional = true }
@@ -76,3 +77,4 @@ unused_must_use = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+unwrap_used = "deny"

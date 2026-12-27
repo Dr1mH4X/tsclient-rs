@@ -14,12 +14,12 @@ fn live_view_ignores_channellist_and_tracks_enter_and_update() {
         "bot".to_string(),
         ClientOptions::default(),
     );
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
-        let mut view = inner.view.write().unwrap();
+        let mut view = inner.view.write();
         view.reset();
         view.collect_channel(ChannelInfo {
             id: 7,
@@ -30,7 +30,7 @@ fn live_view_ignores_channellist_and_tracks_enter_and_update() {
     }
 
     let rev_after_live = client.view_revision();
-    client.inner.lock().unwrap().handle_command_str(
+    client.inner.lock().handle_command_str(
         "notifycliententerview cfid=0 ctid=42 reasonid=0 clid=7 client_nickname=Alice \
          client_unique_identifier=uid client_type=0",
         &sender,
@@ -42,14 +42,13 @@ fn live_view_ignores_channellist_and_tracks_enter_and_update() {
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_str("notifyclientupdated clid=7 client_nickname=Alicia", &sender);
     assert_eq!(client.client(7).expect("client").nickname, "Alicia");
     let rev_after_update = client.view_revision();
     assert!(rev_after_update > rev_after_enter);
 
     // A channellist row arriving in Live must be ignored: it must not touch the tree or advance the revision.
-    client.inner.lock().unwrap().handle_command_str(
+    client.inner.lock().handle_command_str(
         "channellist cid=7 pid=0 channel_order=0 channel_name=Stale",
         &sender,
     );
@@ -71,9 +70,9 @@ async fn view_waits_for_the_welcome_to_finish() {
     client.reset_for_connect();
     assert_eq!(client.view_status(), ViewStatus::Loading);
     let client = Arc::new(client);
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
     }
@@ -82,7 +81,7 @@ async fn view_waits_for_the_welcome_to_finish() {
     let waiter = tokio::spawn(async move { waiter_client.wait_view_ready(None).await });
     tokio::task::yield_now().await;
 
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "channellist cid=1 pid=0 channel_order=0 channel_name=Lobby",
         &sender,
     );
@@ -93,7 +92,6 @@ async fn view_waits_for_the_welcome_to_finish() {
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_lines("channellistfinished", &sender);
     waiter.await.expect("waiter task").expect("view ready");
 
@@ -110,8 +108,8 @@ async fn cancelled_waits_take_their_wakers_back() {
         "bot".to_string(),
         ClientOptions::default(),
     ));
-    client.inner.lock().unwrap().status = ClientStatus::Connecting;
-    let view_waiters = || client.view.read().unwrap().waiter_count();
+    client.inner.lock().status = ClientStatus::Connecting;
+    let view_waiters = || client.view.read().waiter_count();
 
     let signal = AbortSignal::new();
     let mut fut = Box::pin(client.wait_view_ready(Some(&signal)));
@@ -135,9 +133,9 @@ async fn cancelled_waits_take_their_wakers_back() {
 
     let mut fut = Box::pin(client.wait_connected(None));
     poll_once(fut.as_mut()).await;
-    assert_eq!(client.inner.lock().unwrap().connected_wakers.len(), 1);
+    assert_eq!(client.inner.lock().connected_wakers.len(), 1);
     drop(fut);
-    assert_eq!(client.inner.lock().unwrap().connected_wakers.len(), 0);
+    assert_eq!(client.inner.lock().connected_wakers.len(), 0);
 }
 
 #[tokio::test]
@@ -150,14 +148,14 @@ async fn client_updates_and_group_events_follow_view_store_rules() {
     );
     client.reset_for_connect();
     let client = Arc::new(client);
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
-        inner.view.write().unwrap().finish();
+        inner.view.write().finish();
     }
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifycliententerview cfid=0 ctid=3 reasonid=0 clid=7 client_nickname=Alice client_servergroups=6",
         &sender,
     );
@@ -179,7 +177,6 @@ async fn client_updates_and_group_events_follow_view_store_rules() {
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_lines("notifyclientupdated clid=7 client_input_muted=1", &sender);
     let ev1 = tokio::time::timeout(Duration::from_secs(1), updated_rx.recv())
         .await
@@ -193,7 +190,7 @@ async fn client_updates_and_group_events_follow_view_store_rules() {
 
     // 2. notifyservergroupclientadded only dispatches the typed event and does not rewrite roster server_groups.
     let rev_before_sg = client.view_revision();
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifyservergroupclientadded clid=7 sgid=8 name=Alice cluid=u7=",
         &sender,
     );
@@ -214,7 +211,6 @@ async fn client_updates_and_group_events_follow_view_store_rules() {
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_lines("notifyclientupdated clid=99 client_input_muted=1", &sender);
     let ev_unknown = tokio::time::timeout(Duration::from_secs(1), updated_rx.recv())
         .await
@@ -237,14 +233,14 @@ async fn notifyclientupdated_updates_avatar_hash_and_skips_raw_notification() {
     );
     client.reset_for_connect();
     let client = Arc::new(client);
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
-        inner.view.write().unwrap().finish();
+        inner.view.write().finish();
     }
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifycliententerview cfid=0 ctid=3 reasonid=0 clid=7 client_nickname=Alice client_flag_avatar=",
         &sender,
     );
@@ -264,7 +260,7 @@ async fn notifyclientupdated_updates_avatar_hash_and_skips_raw_notification() {
     }));
 
     // 1. avatar_hash is added.
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifyclientupdated clid=7 client_flag_avatar=hash_one",
         &sender,
     );
@@ -282,7 +278,6 @@ async fn notifyclientupdated_updates_avatar_hash_and_skips_raw_notification() {
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_lines("notifyclientupdated clid=7 client_nickname=Alice2", &sender);
     let ev2 = tokio::time::timeout(Duration::from_secs(1), updated_rx.recv())
         .await
@@ -294,7 +289,7 @@ async fn notifyclientupdated_updates_avatar_hash_and_skips_raw_notification() {
     assert_eq!(cur2.avatar_hash.as_deref(), Some("hash_one"));
 
     // 3. avatar_hash changes.
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifyclientupdated clid=7 client_flag_avatar=hash_two",
         &sender,
     );
@@ -312,7 +307,6 @@ async fn notifyclientupdated_updates_avatar_hash_and_skips_raw_notification() {
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_lines("notifyclientupdated clid=7 client_flag_avatar=", &sender);
     let ev4 = tokio::time::timeout(Duration::from_secs(1), updated_rx.recv())
         .await
@@ -336,12 +330,12 @@ async fn server_group_notifications_in_either_order_agree_with_invoker_groups() 
     );
     client.reset_for_connect();
     let client = Arc::new(client);
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
-        inner.view.write().unwrap().finish();
+        inner.view.write().finish();
     }
 
     let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -365,7 +359,7 @@ async fn server_group_notifications_in_either_order_agree_with_invoker_groups() 
 
     let text =
         "notifytextmessage targetmode=2 msg=hi invokerid=30 invokername=n30 invokeruid=uid30";
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         &format!(
             "notifycliententerview cfid=0 ctid=2 reasonid=0 clid=30 client_unique_identifier=uid30 client_nickname=n30 client_servergroups=8\n{text}"
         ),
@@ -378,7 +372,7 @@ async fn server_group_notifications_in_either_order_agree_with_invoker_groups() 
     assert_eq!(g0.as_deref(), Some(&[8][..]));
 
     // Order A: notifyservergroupclientadded, then notifyclientupdated.
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         &format!(
             "notifyservergroupclientadded sgid=6 clid=30 name=n30 cluid=uid30\n\
              notifyclientupdated clid=30 client_servergroups=6,8\n{text}"
@@ -403,7 +397,7 @@ async fn server_group_notifications_in_either_order_agree_with_invoker_groups() 
     );
 
     // Order B: notifyclientupdated, then notifyservergroupclientdeleted.
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         &format!(
             "notifyclientupdated clid=30 client_servergroups=8\n\
              notifyservergroupclientdeleted sgid=6 clid=30 name=n30 cluid=uid30\n{text}"
@@ -436,14 +430,14 @@ async fn multi_row_enter_view_carries_target_channel_to_all_clients() {
         "bot".to_string(),
         ClientOptions::default(),
     ));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
     }
 
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifycliententerview cfid=0 ctid=20 reasonid=2 clid=110 client_nickname=Alice|clid=111 client_nickname=Bob|clid=112 client_nickname=Carol",
         &sender,
     );
@@ -481,10 +475,10 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
         }
     }));
 
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     // initserver -> Connected, establishing aclid=12.
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_lines(
@@ -496,7 +490,7 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
     assert_eq!(client.client_id(), 12);
 
     // Out-of-order channels and enterview during the welcome stream: the tree stays hidden and ViewChanged stays silent.
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "channellist cid=2 pid=0 channel_order=1 channel_name=Alpha\n\
          channellist cid=1 pid=0 channel_order=0 channel_name=Lobby\n\
          channellist cid=6 pid=2 channel_order=5 channel_name=Alpha-2\n\
@@ -517,7 +511,6 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_lines("channellistfinished", &sender);
 
     let (kind, ready_rev) = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
@@ -555,7 +548,6 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_lines("notifyclientupdated clid=13 client_nickname=peer2", &sender);
     let (kind, live_rev) = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
         .await
@@ -565,7 +557,7 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
     assert!(live_rev > ready_rev);
 
     // A disconnect switches to Stale, keeps the last data, and wait_view_ready returns NotConnected.
-    client.inner.lock().unwrap().handle_connection_closed(None);
+    client.inner.lock().handle_connection_closed(None);
     let (kind, stale_rev) = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
         .await
         .expect("stale ViewChanged timeout")
@@ -590,7 +582,7 @@ async fn view_welcome_lifecycle_silent_loading_stale_and_reconnect() {
     assert!(client.self_client().is_none());
 
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_lines(
@@ -621,9 +613,9 @@ async fn channellistfinished_is_ignored_before_connected_and_duplicate_is_noop()
     );
     client.reset_for_connect();
     let client = Arc::new(client);
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
     }
@@ -638,14 +630,13 @@ async fn channellistfinished_is_ignored_before_connected_and_duplicate_is_noop()
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_lines("channellistfinished", &sender);
     assert_eq!(client.view_status(), ViewStatus::Loading);
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(ready_count.load(Ordering::SeqCst), 0);
 
     // The first channellistfinished after connect fires ViewReady once; the second is ignored.
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "initserver aclid=3 acn=watcher\nchannellistfinished\nchannellistfinished",
         &sender,
     );
@@ -663,9 +654,9 @@ async fn self_identification_uses_only_aclid_and_syncs_nickname_on_enter_and_upd
         "bot".to_string(),
         ClientOptions::default(),
     );
-    let sender0 = no_aclid.handler.lock().unwrap().create_packet_sender();
+    let sender0 = no_aclid.handler.lock().create_packet_sender();
     {
-        let mut inner = no_aclid.inner.lock().unwrap();
+        let mut inner = no_aclid.inner.lock();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_lines("initserver clid=99 virtualserver_name=NoAclid", &sender0);
@@ -681,9 +672,9 @@ async fn self_identification_uses_only_aclid_and_syncs_nickname_on_enter_and_upd
         ClientOptions::default(),
     );
     client.reset_for_connect();
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_lines("initserver aclid=7 virtualserver_name=Srv", &sender);
@@ -691,14 +682,14 @@ async fn self_identification_uses_only_aclid_and_syncs_nickname_on_enter_and_upd
     assert_eq!(client.client_id(), 7);
     assert_eq!(client.current_nickname(), "bot");
 
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifycliententerview cfid=0 ctid=2 reasonid=0 clid=8 client_nickname=bot1",
         &sender,
     );
     assert_eq!(client.client_id(), 7);
     assert_eq!(client.current_nickname(), "bot");
 
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifycliententerview cfid=0 ctid=3 reasonid=0 clid=7 client_nickname=bot2",
         &sender,
     );
@@ -706,7 +697,7 @@ async fn self_identification_uses_only_aclid_and_syncs_nickname_on_enter_and_upd
     assert_eq!(client.channel_id(), 3);
     assert_eq!(client.current_nickname(), "bot2");
 
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifyclientupdated clid=7 client_nickname=bot_renamed",
         &sender,
     );
@@ -725,7 +716,7 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
     );
     client.reset_for_connect();
     let client = Arc::new(client);
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
 
     let (kicked_tx, mut kicked_rx) = tokio::sync::mpsc::unbounded_channel();
     let (disc_tx, mut disc_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -741,7 +732,7 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
     }));
 
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_lines(
@@ -753,7 +744,7 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
     }
 
     // Channel kick (reasonid=4)
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifyclientmoved clid=7 cfid=2 ctid=1 reasonid=4 reasonmsg=moved\\sout invokerid=2 invokername=Mod invokeruid=mod=",
         &sender,
     );
@@ -772,7 +763,7 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
     assert!(disc_rx.try_recv().is_err());
 
     // Server kick (reasonid=5)
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifyclientleftview clid=7 cfid=1 ctid=0 reasonid=5 reasonmsg=kicked\\sout invokerid=2 invokername=Mod invokeruid=mod=",
         &sender,
     );
@@ -803,7 +794,7 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
     );
     banned_client.reset_for_connect();
     let banned_client = Arc::new(banned_client);
-    let ban_sender = banned_client.handler.lock().unwrap().create_packet_sender();
+    let ban_sender = banned_client.handler.lock().create_packet_sender();
     let (ban_kicked_tx, mut ban_kicked_rx) = tokio::sync::mpsc::unbounded_channel();
     banned_client.on_kicked(Arc::new(move |ev| {
         if let Event::Kicked(k) = ev {
@@ -811,7 +802,7 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
         }
     }));
     {
-        let mut inner = banned_client.inner.lock().unwrap();
+        let mut inner = banned_client.inner.lock();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_lines(
@@ -823,7 +814,7 @@ async fn self_channel_kick_server_kick_and_server_ban_events_and_disconnect() {
     let waiter = tokio::spawn(async move { waiter_client.wait_view_ready(None).await });
     tokio::task::yield_now().await;
 
-    banned_client.inner.lock().unwrap().handle_command_lines(
+    banned_client.inner.lock().handle_command_lines(
         "notifyclientleftview clid=9 cfid=1 ctid=0 reasonid=6 reasonmsg=banned bantime=600 invokerid=2 invokername=Admin invokeruid=adm=",
         &ban_sender,
     );
@@ -853,12 +844,12 @@ async fn clid_zero_icon_clear_and_channel_group_changed_semantics() {
     );
     client.reset_for_connect();
     let client = Arc::new(client);
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
-        inner.view.write().unwrap().finish();
+        inner.view.write().finish();
     }
 
     let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -888,11 +879,7 @@ async fn clid_zero_icon_clear_and_channel_group_changed_semantics() {
         "notifyclientmoved clid=0 ctid=2 reasonid=0",
         "notifyclientupdated clid=0 client_nickname=zero2",
     ] {
-        client
-            .inner
-            .lock()
-            .unwrap()
-            .handle_command_lines(line, &sender);
+        client.inner.lock().handle_command_lines(line, &sender);
     }
     for expected in [
         "notifycliententerview",
@@ -910,7 +897,7 @@ async fn clid_zero_icon_clear_and_channel_group_changed_semantics() {
     assert_eq!(client.view_revision(), rev0);
 
     // 2. icon_id is set and cleared by 0 (Patch::Clear).
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifycliententerview cfid=0 ctid=3 reasonid=0 clid=40 client_nickname=n40 client_icon_id=123",
         &sender,
     );
@@ -919,7 +906,6 @@ async fn clid_zero_icon_clear_and_channel_group_changed_semantics() {
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_lines("notifyclientupdated clid=40 client_icon_id=0", &sender);
     let u1 = tokio::time::timeout(Duration::from_secs(1), upd_rx.recv())
         .await
@@ -930,7 +916,7 @@ async fn clid_zero_icon_clear_and_channel_group_changed_semantics() {
     assert_eq!(client.client(40).unwrap().icon_id, None);
 
     // 3. notifyclientchannelgroupchanged rewrites the roster only when cid matches the current channel.
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifyclientchannelgroupchanged cgid=8 cid=99 clid=40 invokerid=1 invokername=Admin invokeruid=adm=",
         &sender,
     );
@@ -944,7 +930,7 @@ async fn clid_zero_icon_clear_and_channel_group_changed_semantics() {
     );
     assert_eq!(client.client(40).unwrap().channel_group_id, None);
 
-    client.inner.lock().unwrap().handle_command_lines(
+    client.inner.lock().handle_command_lines(
         "notifyclientchannelgroupchanged cgid=8 cid=3 clid=40 invokerid=1 invokername=Admin invokeruid=adm=",
         &sender,
     );
@@ -967,14 +953,14 @@ async fn channel_unsubscribe_drops_its_clients_before_the_event() {
         "bot".to_string(),
         ClientOptions::default(),
     ));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.clid = 1;
         {
-            let mut view = inner.view.write().unwrap();
+            let mut view = inner.view.write();
             view.reset();
             view.set_self_id(1);
             view.finish();
@@ -998,7 +984,6 @@ async fn channel_unsubscribe_drops_its_clients_before_the_event() {
     client
         .inner
         .lock()
-        .unwrap()
         .handle_command_str("notifychannelunsubscribed cid=5", &sender);
     let (event, ids) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
         .await
@@ -1016,14 +1001,14 @@ async fn view_groups_absorption_coalescing_and_list_apis() {
         "bot".to_string(),
         ClientOptions::default(),
     ));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
         inner.clid = 1;
         {
-            let mut view = inner.view.write().unwrap();
+            let mut view = inner.view.write();
             view.reset();
             view.set_self_id(1);
             view.finish();
@@ -1051,7 +1036,7 @@ async fn view_groups_absorption_coalescing_and_list_apis() {
         "|sgid=8 name=Guest type=1 iconid=0 savedb=0 sortid=2 namemode=0 n_modifyp=75 n_member_addp=0 n_member_removep=0"
     );
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.defer_events = true;
         inner.handle_command_lines(packet_text, &sender);
     }
@@ -1093,7 +1078,7 @@ async fn view_groups_absorption_coalescing_and_list_apis() {
     // Receiving an identical list again neither advances the revision nor fires ViewChanged.
     let before_rev = client.view_revision();
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         inner.defer_events = true;
         inner.handle_command_lines(
             "notifyservergrouplist sgid=6 name=Server\\sAdmin type=1 iconid=-1285107717 savedb=1 sortid=1 namemode=1 n_modifyp=75 n_member_addp=75 n_member_removep=75|sgid=8 name=Guest type=1 iconid=0 savedb=0 sortid=2 namemode=0 n_modifyp=75 n_member_addp=0 n_member_removep=0",
@@ -1107,11 +1092,11 @@ async fn view_groups_absorption_coalescing_and_list_apis() {
 
     // list_channels / list_server_groups / list_channel_groups parse rows and tolerate an empty 1281 result.
     let inner_arc = Arc::clone(&client.inner);
-    let sender_cmd = client.handler.lock().unwrap().create_packet_sender();
-    client.inner.lock().unwrap().mock_transport = true;
-    *client.final_cmd_handler.lock().unwrap() = Arc::new(move |line: String| {
+    let sender_cmd = client.handler.lock().create_packet_sender();
+    client.inner.lock().mock_transport = true;
+    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
         let rc: i32 = line.split("return_code=").last().unwrap().parse().unwrap();
-        let mut inner = inner_arc.lock().unwrap();
+        let mut inner = inner_arc.lock();
         if line.starts_with("channellist ") {
             inner.handle_command_str(
                 "cid=1 cpid=0 channel_order=0 channel_name=Main channel_topic=Welcome channel_flag_default=1 channel_flag_permanent=1 channel_maxclients=-1 channel_flag_maxclients_unlimited=1 total_clients=3 seconds_empty=-1",

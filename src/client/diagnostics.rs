@@ -7,7 +7,9 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::RwLock;
 
 /// Outbound command trace payload (mirrors JS `CommandTrace`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,13 +99,13 @@ impl CommandChannel {
     {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         {
-            let mut guard = self.subscribers.write().unwrap();
+            let mut guard = self.subscribers.write();
             guard.push((id, Arc::new(listener)));
             self.count.store(guard.len(), Ordering::Release);
         }
         DiagnosticsSubscription {
             unsubscribe_fn: Some(Box::new(move || {
-                let mut guard = self.subscribers.write().unwrap();
+                let mut guard = self.subscribers.write();
                 guard.retain(|(sub_id, _)| *sub_id != id);
                 self.count.store(guard.len(), Ordering::Release);
             })),
@@ -115,7 +117,7 @@ impl CommandChannel {
             return;
         }
         let snapshot: Vec<CommandSubscriber> = {
-            let guard = self.subscribers.read().unwrap();
+            let guard = self.subscribers.read();
             guard.iter().map(|(_, sub)| Arc::clone(sub)).collect()
         };
         for sub in snapshot {
@@ -150,13 +152,13 @@ impl IncomingChannel {
     {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         {
-            let mut guard = self.subscribers.write().unwrap();
+            let mut guard = self.subscribers.write();
             guard.push((id, Arc::new(listener)));
             self.count.store(guard.len(), Ordering::Release);
         }
         DiagnosticsSubscription {
             unsubscribe_fn: Some(Box::new(move || {
-                let mut guard = self.subscribers.write().unwrap();
+                let mut guard = self.subscribers.write();
                 guard.retain(|(sub_id, _)| *sub_id != id);
                 self.count.store(guard.len(), Ordering::Release);
             })),
@@ -168,7 +170,7 @@ impl IncomingChannel {
             return;
         }
         let snapshot: Vec<IncomingSubscriber> = {
-            let guard = self.subscribers.read().unwrap();
+            let guard = self.subscribers.read();
             guard.iter().map(|(_, sub)| Arc::clone(sub)).collect()
         };
         for sub in snapshot {

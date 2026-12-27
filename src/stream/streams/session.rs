@@ -41,17 +41,13 @@ fn abandon_publish_attempt(
     rt: Option<&tokio::runtime::Handle>,
 ) {
     let adopted_id = {
-        let Ok(mut st) = attempt.state.lock() else {
-            return;
-        };
+        let mut st = attempt.state.lock();
         st.abandoned = true;
         st.tx.take();
         st.adopted_id.take()
     };
     if let Some(id) = adopted_id {
-        if let Ok(mut state) = streams.state.lock() {
-            state.orphans.insert(id.clone());
-        }
+        streams.state.lock().orphans.insert(id.clone());
         streams.end_stream(&id, 0, StreamEndCause::Stopped);
         let s = Arc::clone(streams);
         let fut = async move { s.stop_on_server(&id, 0, None).await };
@@ -91,7 +87,7 @@ impl StreamsInner {
         let (tx, rx) = oneshot::channel();
         let attempt = Arc::new(PublishAttempt::new(tx));
         let attempt_id = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             state.next_attempt_id = state.next_attempt_id.wrapping_add(1);
             let id = state.next_attempt_id;
             state.publishing.insert(id, Arc::clone(&attempt));
@@ -144,7 +140,7 @@ impl StreamsInner {
         timeout_ms: u64,
     ) {
         let Some(handle) = self.client.upgrade() else {
-            self.state.lock().unwrap().publishing.remove(&attempt_id);
+            self.state.lock().publishing.remove(&attempt_id);
             attempt.resolve(Err(StreamError::NotConnected));
             return;
         };
@@ -154,7 +150,7 @@ impl StreamsInner {
         {
             Ok(rows) => rows,
             Err(err) => {
-                self.state.lock().unwrap().publishing.remove(&attempt_id);
+                self.state.lock().publishing.remove(&attempt_id);
                 attempt.resolve(Err(translate_stream_error(err, None)));
                 return;
             }
@@ -167,7 +163,7 @@ impl StreamsInner {
         let mut resolve_val: Option<Result<PublishedStream, StreamError>> = None;
 
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             state.publishing.remove(&attempt_id);
 
             let mut found: Option<StreamInfo> = None;
@@ -178,7 +174,7 @@ impl StreamsInner {
                 }
             }
 
-            let mut attempt_state = attempt.state.lock().unwrap();
+            let mut attempt_state = attempt.state.lock();
             if attempt_state.reset {
                 if let Some(info) = found
                     && handle.status() == ClientStatus::Connected
@@ -237,10 +233,7 @@ impl StreamsInner {
     ) -> Result<StreamView, StreamError> {
         self.assert_usable()?;
         let (id, known) = match target {
-            WatchTarget::Id(id) => (
-                id.to_string(),
-                self.state.lock().unwrap().infos.get(id).cloned(),
-            ),
+            WatchTarget::Id(id) => (id.to_string(), self.state.lock().infos.get(id).cloned()),
             WatchTarget::Info(info) => (info.id.clone(), Some(info.clone())),
         };
         let Some(known) = known else {
@@ -269,7 +262,7 @@ impl StreamsInner {
         let cmd = build_join_command(&id, streamer, &options.message, false)?;
         let (tx, mut rx) = oneshot::channel();
         let token = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if state.watching.contains_key(&id) {
                 return Err(StreamError::Client(crate::Error::Teamspeak(format!(
                     "already watching stream {id}"
@@ -314,7 +307,7 @@ impl StreamsInner {
                 &cmd,
                 Some(&id),
                 crate::core::api::CMD_TIMEOUT_MS,
-                Some(&sent_flag),
+                Some(Arc::clone(&sent_flag)),
                 send_cmd_opts.as_ref(),
             )
             .await;
@@ -348,7 +341,6 @@ impl StreamsInner {
                 let existing_view = self
                     .state
                     .lock()
-                    .unwrap()
                     .watching
                     .get(&id)
                     .filter(|w| w.token == token)
@@ -365,7 +357,7 @@ impl StreamsInner {
                 }
 
                 let was_pending = {
-                    let mut state = self.state.lock().unwrap();
+                    let mut state = self.state.lock();
                     if state
                         .watching
                         .get(&id)
@@ -425,9 +417,7 @@ impl Drop for WatchGuard {
             return;
         }
         let (removed_pending, unreturned_view) = {
-            let Ok(mut state) = self.streams.state.lock() else {
-                return;
-            };
+            let mut state = self.streams.state.lock();
             let Some(entry) = state.watching.get(&self.id) else {
                 return;
             };

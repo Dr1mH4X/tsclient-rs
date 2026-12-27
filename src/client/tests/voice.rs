@@ -17,8 +17,8 @@ async fn voice_packet_parses_seq_whisper_received_at_and_empty_tail_frame() {
         "bot".to_string(),
         ClientOptions::default(),
     ));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
-    client.inner.lock().unwrap().clid = 99;
+    let sender = client.handler.lock().create_packet_sender();
+    client.inner.lock().clid = 99;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     client.on_voice_data(Arc::new(move |ev| {
@@ -32,7 +32,7 @@ async fn voice_packet_parses_seq_whisper_received_at_and_empty_tail_frame() {
     let t2 = base + Duration::from_millis(20);
     let t3 = base + Duration::from_millis(30);
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         // 1. Voice packet with audio payload
         inner.process_packet(
             &sender,
@@ -114,15 +114,15 @@ async fn voice_data_passes_through_event_middleware() {
             let client_ref = Arc::clone(&self.client_ref);
             Arc::new(move |ev| match ev {
                 Event::VoiceData(mut vd) => {
-                    if let Some(client) = client_ref.lock().unwrap().as_ref() {
+                    if let Some(client) = client_ref.lock().as_ref() {
                         // Synchronous client APIs lock ClientInner; this must not deadlock.
                         let _ = client.client_id();
                         let _ = client.channel_id();
                         let _ = client.clients();
                         let _ = client.channels();
-                        *client_probe.lock().unwrap() = Some(client.status());
+                        *client_probe.lock() = Some(client.status());
                     }
-                    seen.lock().unwrap().push(vd.seq);
+                    seen.lock().push(vd.seq);
                     if vd.seq == 1 {
                         return;
                     }
@@ -149,8 +149,8 @@ async fn voice_data_passes_through_event_middleware() {
         "bot".to_string(),
         opts,
     ));
-    *client_ref.lock().unwrap() = Some(Arc::clone(&client));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    *client_ref.lock() = Some(Arc::clone(&client));
+    let sender = client.handler.lock().create_packet_sender();
     let now = std::time::Instant::now();
 
     // Even before any on_voice_data listener is registered, middleware observes voiceData.
@@ -158,11 +158,8 @@ async fn voice_data_passes_through_event_middleware() {
         &sender,
         make_voice_packet(PacketType::Voice, 10, 7, 4, &[1], now),
     );
-    assert_eq!(*mw_seen.lock().unwrap(), vec![10]);
-    assert_eq!(
-        *client_probe.lock().unwrap(),
-        Some(ClientStatus::Disconnected)
-    );
+    assert_eq!(*mw_seen.lock(), vec![10]);
+    assert_eq!(*client_probe.lock(), Some(ClientStatus::Disconnected));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     client.on_voice_data(Arc::new(move |ev| {
@@ -188,8 +185,8 @@ async fn voice_data_passes_through_event_middleware() {
     assert!(rx.try_recv().is_err());
     assert_eq!(delivered.seq, 2);
     assert_eq!(delivered.codec, 99);
-    assert_eq!(*mw_seen.lock().unwrap(), vec![10, 1, 2]);
-    *client_ref.lock().unwrap() = None;
+    assert_eq!(*mw_seen.lock(), vec![10, 1, 2]);
+    *client_ref.lock() = None;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -200,7 +197,7 @@ async fn voice_data_handlers_run_serially_in_arrival_order_and_drop_oldest_above
         "bot".to_string(),
         ClientOptions::default(),
     ));
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     let now = std::time::Instant::now();
 
     let seen = Arc::new(Mutex::new(Vec::<u16>::new()));
@@ -208,7 +205,7 @@ async fn voice_data_handlers_run_serially_in_arrival_order_and_drop_oldest_above
     let overlapped = Arc::new(AtomicBool::new(false));
     let (entered_tx, entered_rx) = oneshot::channel();
     let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
-    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let gate = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
     let (done_tx, done_rx) = oneshot::channel();
     let done_tx = Arc::new(Mutex::new(Some(done_tx)));
 
@@ -226,19 +223,19 @@ async fn voice_data_handlers_run_serially_in_arrival_order_and_drop_oldest_above
         }
         if let Event::VoiceData(vd) = ev {
             if vd.seq == 0 {
-                if let Some(tx) = entered_tx_cb.lock().unwrap().take() {
+                if let Some(tx) = entered_tx_cb.lock().take() {
                     let _ = tx.send(());
                 }
                 let (lock, cvar) = &*gate_cb;
-                let mut open = lock.lock().unwrap();
+                let mut open = lock.lock();
                 while !*open {
-                    open = cvar.wait(open).unwrap();
+                    cvar.wait(&mut open);
                 }
             }
-            let mut guard = seen_cb.lock().unwrap();
+            let mut guard = seen_cb.lock();
             guard.push(vd.seq);
             if guard.len() == 1 + MAX_QUEUED_SERIAL_EVENTS {
-                if let Some(tx) = done_tx_cb.lock().unwrap().take() {
+                if let Some(tx) = done_tx_cb.lock().take() {
                     let _ = tx.send(());
                 }
             }
@@ -256,7 +253,7 @@ async fn voice_data_handlers_run_serially_in_arrival_order_and_drop_oldest_above
         .unwrap();
 
     {
-        let mut inner = client.inner.lock().unwrap();
+        let mut inner = client.inner.lock();
         for seq in 1..=total {
             inner.process_packet(
                 &sender,
@@ -268,7 +265,7 @@ async fn voice_data_handlers_run_serially_in_arrival_order_and_drop_oldest_above
     tokio::time::sleep(Duration::from_millis(10)).await;
     {
         let (lock, cvar) = &*gate;
-        *lock.lock().unwrap() = true;
+        *lock.lock() = true;
         cvar.notify_all();
     }
 
@@ -278,7 +275,7 @@ async fn voice_data_handlers_run_serially_in_arrival_order_and_drop_oldest_above
         .ok();
 
     assert!(!overlapped.load(Ordering::SeqCst));
-    let got = seen.lock().unwrap();
+    let got = seen.lock();
     assert_eq!(got.len(), 1 + MAX_QUEUED_SERIAL_EVENTS);
     assert_eq!(got[0], 0);
     assert_eq!(got[1], 45);
@@ -300,7 +297,7 @@ async fn send_voice_validates_connected_state_and_484_byte_frame_limit() {
         Err(Error::NotConnected)
     ));
 
-    client.inner.lock().unwrap().status = ClientStatus::Connecting;
+    client.inner.lock().status = ClientStatus::Connecting;
     assert!(matches!(
         client.send_voice(vec![1, 2, 3], 4),
         Err(Error::NotConnected)
@@ -310,8 +307,8 @@ async fn send_voice_validates_connected_state_and_484_byte_frame_limit() {
     let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let sink_addr = sink.local_addr().unwrap().to_string();
     let socket = PacketHandler::bind_socket(&sink_addr).await.unwrap();
-    client.handler.lock().unwrap().start_with_socket(socket);
-    client.inner.lock().unwrap().status = ClientStatus::Connected;
+    client.handler.lock().start_with_socket(socket);
+    client.inner.lock().status = ClientStatus::Connected;
 
     let oversize = vec![0xabu8; crate::client::transport::MAX_VOICE_FRAME_SIZE + 1];
     assert!(matches!(
@@ -325,7 +322,7 @@ async fn send_voice_validates_connected_state_and_484_byte_frame_limit() {
     let max_frame = vec![0xcdu8; crate::client::transport::MAX_VOICE_FRAME_SIZE];
     assert!(client.send_voice(max_frame, 4).is_ok());
 
-    client.handler.lock().unwrap().close();
+    client.handler.lock().close();
 }
 
 #[tokio::test]
@@ -337,7 +334,7 @@ async fn voice_data_session_increments_across_reconnects() {
         ClientOptions::default(),
     );
     assert_eq!(client.session(), 0);
-    let sender = client.handler.lock().unwrap().create_packet_sender();
+    let sender = client.handler.lock().create_packet_sender();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     client.on_voice_data(Arc::new(move |ev| {
         if let Event::VoiceData(vd) = ev {
@@ -364,7 +361,7 @@ async fn voice_data_session_increments_across_reconnects() {
         .unwrap();
     assert_eq!(first, (1, 7, 10));
 
-    client.inner.lock().unwrap().handle_connection_closed(None);
+    client.inner.lock().handle_connection_closed(None);
     client.mark_connected();
     assert_eq!(client.session(), 2);
     client.process_packet_for_test(
@@ -419,8 +416,8 @@ async fn client_and_handle_send_whisper_and_group_whisper_enforce_state_and_targ
 
     // 2. Connect UDP socket and mark connected to inspect transmitted wire datagrams on loopback.
     let socket = PacketHandler::bind_socket(&sink_addr).await.unwrap();
-    client.handler.lock().unwrap().start_with_socket(socket);
-    client.handler.lock().unwrap().set_client_id(0x0042);
+    client.handler.lock().start_with_socket(socket);
+    client.handler.lock().set_client_id(0x0042);
     client.mark_connected();
 
     // Discard initial Init1 packet emitted by start_with_socket.
@@ -506,5 +503,5 @@ async fn client_and_handle_send_whisper_and_group_whisper_enforce_state_and_targ
     assert_eq!(u64::from_be_bytes(payload2[5..13].try_into().unwrap()), 6);
     assert_eq!(&payload2[13..], &[0xbe, 0xef]);
 
-    client.handler.lock().unwrap().close();
+    client.handler.lock().close();
 }
