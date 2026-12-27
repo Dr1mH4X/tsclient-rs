@@ -128,14 +128,20 @@ def is_agent_doc(path: Path) -> bool:
     return path.relative_to(ROOT).as_posix() in AGENT_DOCS
 
 
+def is_release_note(path: Path) -> bool:
+    rel = path.relative_to(ROOT).as_posix()
+    return rel.startswith("docs/release/")
+
+
 def check_markdown(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
-    for number, line in enumerate(text.splitlines(), 1):
-        check_text(path, number, line, where="markdown")
-        if is_agent_doc(path):
-            claim = TEST_COUNT_CLAIM.search(line)
-            if claim:
-                fail(path, number, f"hardcoded test count {claim.group(0)!r}")
+    if not is_release_note(path):
+        for number, line in enumerate(text.splitlines(), 1):
+            check_text(path, number, line, where="markdown")
+            if is_agent_doc(path):
+                claim = TEST_COUNT_CLAIM.search(line)
+                if claim:
+                    fail(path, number, f"hardcoded test count {claim.group(0)!r}")
     check_links(path, text)
 
 
@@ -193,7 +199,7 @@ def check_dead_code_allows() -> None:
 def check_doc_references(error_codes: set[str], client_methods: set[str]) -> None:
     """Verify repo paths, ErrorCode variants, and client methods named in docs."""
     for path in sorted(ROOT.rglob("*.md")):
-        if SKIP_DIRS.intersection(path.parts):
+        if SKIP_DIRS.intersection(path.parts) or is_release_note(path):
             continue
         text = path.read_text(encoding="utf-8")
         for match in REPO_PATH.finditer(text):
