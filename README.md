@@ -34,7 +34,7 @@ Excludes ServerQuery; adds optional extras such as OpenProtocol and network tele
 tsclient-rs = "0.4.0"
 ```
 
-The default build has no optional dependencies. Features: `open-protocol` (typed identity and slash-command discovery), `stream` (TS6 screen-share control plane, SDP/ICE pass-through), `s3` (TS6 presigned file transfer), `stream-example` (adds `webrtc` / `rtc` for the runnable stream examples only).
+The default build has no optional dependencies. Features: `open-protocol` (typed identity and slash-command discovery), `stream` (TS6 screen-share control plane, SDP/ICE pass-through), `s3` (TS6 presigned file transfer), `stream-example` (enables `stream`; the runnable examples' `webrtc` / `rtc` deps live in `[dev-dependencies]`).
 
 ## What it does
 

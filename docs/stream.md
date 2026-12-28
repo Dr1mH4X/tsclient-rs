@@ -21,7 +21,7 @@ features = ["stream"]
 
 ## Runnable examples
 
-Only `stream-example` pulls in `webrtc` / `rtc`, solely for the examples:
+The examples use `webrtc` / `rtc` from `[dev-dependencies]`, while the library itself has no WebRTC dependency:
 
 ```sh
 # Capture VP8 IVF on macOS (use platform capture elsewhere)
