@@ -8,6 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hickory_resolver::TokioResolver;
+#[cfg(any(target_os = "macos", test))]
+use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+#[cfg(any(target_os = "macos", test))]
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::RData;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,6 +26,8 @@ const TS_DNS_DEFAULT_PORT: u16 = 41144;
 const PORT_PLACEHOLDER: &str = ":$PORT";
 const NICKNAME_LOOKUP_URL: &str = "https://named.myteamspeak.com/lookup";
 const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+#[cfg(target_os = "macos")]
+const MACOS_RESOLV_CONF_PATH: &str = "/etc/resolv.conf";
 
 /// Total resolution budget before falling back to `Direct` (10 seconds, matching JS `RESOLVE_BUDGET_MS`).
 pub const RESOLVE_BUDGET_MS: u64 = 10_000;
@@ -226,6 +232,97 @@ pub(super) async fn resolve_nickname(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn parse_macos_resolv_conf(contents: &str) -> Result<ResolverConfig, String> {
+    let mut name_servers = Vec::new();
+    for raw_line in contents.lines() {
+        let line = raw_line
+            .split_once(['#', ';'])
+            .map_or(raw_line, |(before_comment, _)| before_comment)
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(raw_addr) = parts.next() else {
+            continue;
+        };
+        if parts.next().is_some() {
+            continue;
+        }
+        if raw_addr.contains('%') {
+            continue;
+        }
+        let Ok(ip) = raw_addr.parse::<IpAddr>() else {
+            continue;
+        };
+        if matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()) {
+            continue;
+        }
+        name_servers.push(NameServerConfig::udp_and_tcp(ip));
+    }
+
+    if name_servers.is_empty() {
+        return Err("no usable nameserver entries in resolv.conf".to_string());
+    }
+
+    Ok(ResolverConfig::from_name_servers(name_servers))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn build_resolver_from_resolv_conf(contents: &str) -> Result<TokioResolver, String> {
+    let config = parse_macos_resolv_conf(contents)?;
+    TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
+        .build()
+        .map_err(|err| format!("failed to build TokioResolver: {err}"))
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_resolv_conf_resolver() -> Result<TokioResolver, String> {
+    let contents = std::fs::read_to_string(MACOS_RESOLV_CONF_PATH)
+        .map_err(|err| format!("failed to read {MACOS_RESOLV_CONF_PATH}: {err}"))?;
+    build_resolver_from_resolv_conf(&contents)
+}
+
+fn build_system_srv_resolver() -> Option<TokioResolver> {
+    let primary_err = match TokioResolver::builder_tokio() {
+        Ok(builder) => match builder.build() {
+            Ok(resolver) => return Some(resolver),
+            Err(err) => format!("failed to build TokioResolver: {err}"),
+        },
+        Err(err) => format!("TokioResolver::builder_tokio() failed: {err}"),
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        tracing::warn!(
+            error = %primary_err,
+            path = MACOS_RESOLV_CONF_PATH,
+            "default system DNS resolver failed; falling back to /etc/resolv.conf on macOS"
+        );
+        match build_macos_resolv_conf_resolver() {
+            Ok(resolver) => Some(resolver),
+            Err(fallback_err) => {
+                tracing::warn!(
+                    error = %fallback_err,
+                    path = MACOS_RESOLV_CONF_PATH,
+                    "macOS /etc/resolv.conf fallback DNS resolver failed"
+                );
+                None
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        tracing::warn!(error = %primary_err, "default system DNS resolver failed");
+        None
+    }
+}
+
 struct CachedResult {
     addrs: Vec<ResolvedAddr>,
     expires_at: Instant,
@@ -340,7 +437,7 @@ impl Resolver {
             } else {
                 // Reload system DNS config on every lookup so network/VPN changes take effect
                 // immediately, with no hardcoded public DNS fallback (matching JS resolveSrv).
-                let resolver = TokioResolver::builder_tokio().ok()?.build().ok()?;
+                let resolver = build_system_srv_resolver()?;
                 let response = resolver.srv_lookup(name.to_string()).await.ok()?;
                 let records: Vec<SrvRecord> = response
                     .answers()

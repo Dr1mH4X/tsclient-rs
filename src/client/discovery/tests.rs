@@ -2,6 +2,7 @@
 //! and `teamspeak-js/src/client/discovery/resolver.paths.test.ts`.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -12,8 +13,9 @@ use tokio::net::TcpListener;
 
 use super::resolver::{
     MAX_DISCOVERY_RESPONSE, RESOLVE_BUDGET_MS, Resolver, ResolverOptions, SrvLookupFn, SrvRecord,
-    is_ip_address, join_host_port, lookup_tsdns, lookup_tsdns_all, normalize_tsdns_entries,
-    order_srv_records, resolve_nickname, split_host_port,
+    build_resolver_from_resolv_conf, is_ip_address, join_host_port, lookup_tsdns,
+    lookup_tsdns_all, normalize_tsdns_entries, order_srv_records, parse_macos_resolv_conf,
+    resolve_nickname, split_host_port,
 };
 use crate::Error;
 use crate::core::types::{AbortSignal, AddrResolver, ResolveSource};
@@ -1035,4 +1037,93 @@ async fn resolver_falls_back_to_direct_when_budget_expires_and_aborts_lookup_sig
 
     let lookup_signal = captured_signal.lock().clone().unwrap();
     assert!(lookup_signal.is_aborted());
+}
+
+// ---- macOS resolv.conf fallback parsing ------------------------------------
+
+#[test]
+fn macos_resolv_conf_skips_leading_scoped_link_local_ipv6_and_keeps_valid_ipv4() {
+    let conf = "\
+#
+# macOS Notice
+#
+search lan
+nameserver fe80::667:61ff:feb4:1b18%en0
+nameserver 223.6.6.6
+nameserver 119.29.29.29 # backup
+";
+
+    let parsed = parse_macos_resolv_conf(conf).unwrap();
+    let ips: Vec<IpAddr> = parsed.name_servers().iter().map(|ns| ns.ip).collect();
+    assert_eq!(
+        ips,
+        vec![
+            IpAddr::V4(Ipv4Addr::new(223, 6, 6, 6)),
+            IpAddr::V4(Ipv4Addr::new(119, 29, 29, 29)),
+        ]
+    );
+    assert!(build_resolver_from_resolv_conf(conf).is_ok());
+}
+
+#[test]
+fn macos_resolv_conf_filters_zone_ids_link_local_range_and_invalid_entries() {
+    let conf = "\
+domain example.com
+options ndots:2
+nameserver fe80::1%en0
+nameserver 2001:db8::1%en0
+nameserver 1.1.1.1%en0
+nameserver fe80::1
+nameserver fe90::1
+nameserver febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+nameserver
+nameserver not-an-ip
+nameserver 999.999.999.999
+nameserver 8.8.8.8:53
+nameserver 8.8.8.8 trailing
+nameserver\t1.1.1.1 ; cloudflare
+nameserver 2001:4860:4860::8888
+nameserver fe7f::1
+nameserver fec0::1
+nameserver ::1
+";
+
+    let parsed = parse_macos_resolv_conf(conf).unwrap();
+    let ips: Vec<IpAddr> = parsed.name_servers().iter().map(|ns| ns.ip).collect();
+    assert_eq!(
+        ips,
+        vec![
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V6("2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap()),
+            IpAddr::V6("fe7f::1".parse::<Ipv6Addr>().unwrap()),
+            IpAddr::V6("fec0::1".parse::<Ipv6Addr>().unwrap()),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]
+    );
+    assert!(build_resolver_from_resolv_conf(conf).is_ok());
+}
+
+#[test]
+fn macos_resolv_conf_fails_when_all_entries_are_invalid_or_filtered() {
+    let all_invalid = "\
+# macOS resolv.conf with no usable nameservers
+nameserver fe80::667:61ff:feb4:1b18%en0
+nameserver fe80::1
+nameserver febf::1
+nameserver 2001:db8::1%en0
+nameserver invalid-host
+nameserver 999.999.999.999
+nameserver
+nameserver 8.8.8.8 extra
+";
+    assert!(parse_macos_resolv_conf(all_invalid).is_err());
+    assert!(build_resolver_from_resolv_conf(all_invalid).is_err());
+
+    let empty = "\
+# comments only
+; semicolon comment
+search example.com
+";
+    assert!(parse_macos_resolv_conf(empty).is_err());
+    assert!(build_resolver_from_resolv_conf(empty).is_err());
 }
