@@ -3,6 +3,8 @@
 //! Mirrors `teamspeak-js/src/client/discovery/`.
 
 pub mod resolver;
+#[cfg(test)]
+mod tests;
 
 pub use resolver::{
     MAX_DISCOVERY_RESPONSE, RESOLVE_BUDGET_MS, Resolver, ResolverOptions, SrvLookupFn, SrvRecord,

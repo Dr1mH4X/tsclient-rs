@@ -8,8 +8,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hickory_resolver::TokioResolver;
-use hickory_resolver::config::{GOOGLE, ResolverConfig, ResolverOpts};
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::RData;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -184,7 +182,7 @@ fn validate_nickname_service_url(raw: &str) -> Result<reqwest::Url, Error> {
     Ok(url)
 }
 
-async fn resolve_nickname(
+pub(super) async fn resolve_nickname(
     nickname: &str,
     service: &reqwest::Url,
     http_client: &reqwest::Client,
@@ -233,13 +231,17 @@ struct CachedResult {
     expires_at: Instant,
 }
 
+#[cfg(test)]
+type TsdnsRedirectFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 pub struct Resolver {
     cache: Mutex<HashMap<String, CachedResult>>,
-    dns: TokioResolver,
     nickname_lookup: bool,
     nickname_service: reqwest::Url,
     resolve_srv: Option<SrvLookupFn>,
     http_client: reqwest::Client,
+    #[cfg(test)]
+    tsdns_redirect: Option<TsdnsRedirectFn>,
 }
 
 impl Default for Resolver {
@@ -249,23 +251,7 @@ impl Default for Resolver {
 }
 
 impl Resolver {
-    fn new_dns_resolver() -> TokioResolver {
-        // Prefer system DNS (handles local/LAN/split-horizon DNS), falling back to Google DNS.
-        if let Ok(builder) = TokioResolver::builder_tokio() {
-            if let Ok(resolver) = builder.build() {
-                return resolver;
-            }
-        }
-        TokioResolver::builder_with_config(
-            ResolverConfig::udp_and_tcp(&GOOGLE),
-            TokioRuntimeProvider::default(),
-        )
-        .with_options(ResolverOpts::default())
-        .build()
-        .expect("default DNS resolver configuration must be valid")
-    }
-
-    /// Create a default resolver (`nickname_lookup: false`, system DNS).
+    /// Create a default resolver (`nickname_lookup: false`, fresh system DNS per SRV lookup).
     pub fn new() -> Self {
         Self::with_options(ResolverOptions::default())
             .expect("default ResolverOptions must be valid")
@@ -288,12 +274,30 @@ impl Resolver {
         };
         Ok(Self {
             cache: Mutex::new(HashMap::new()),
-            dns: Self::new_dns_resolver(),
             nickname_lookup: options.nickname_lookup,
             nickname_service,
             resolve_srv: options.resolve_srv,
             http_client,
+            #[cfg(test)]
+            tsdns_redirect: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_tsdns_redirect(
+        mut self,
+        redirect: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.tsdns_redirect = Some(Arc::new(redirect));
+        self
+    }
+
+    fn resolve_tsdns_target(&self, tsdns_addr: &str) -> String {
+        #[cfg(test)]
+        if let Some(redirect) = &self.tsdns_redirect {
+            return redirect(tsdns_addr);
+        }
+        tsdns_addr.to_string()
     }
 
     fn get_valid_cache(&self, key: &str) -> Option<Vec<ResolvedAddr>> {
@@ -334,7 +338,10 @@ impl Resolver {
             if let Some(custom) = &self.resolve_srv {
                 custom(name.to_string(), signal.cloned()).await.ok()
             } else {
-                let response = self.dns.srv_lookup(name.to_string()).await.ok()?;
+                // Reload system DNS config on every lookup so network/VPN changes take effect
+                // immediately, with no hardcoded public DNS fallback (matching JS resolveSrv).
+                let resolver = TokioResolver::builder_tokio().ok()?.build().ok()?;
+                let response = resolver.srv_lookup(name.to_string()).await.ok()?;
                 let records: Vec<SrvRecord> = response
                     .answers()
                     .iter()
@@ -410,8 +417,12 @@ impl Resolver {
                 continue;
             };
             for srv in ordered {
+                if signal.is_some_and(AbortSignal::is_aborted) {
+                    return Vec::new();
+                }
                 let tsdns_addr = join_host_port(srv.name.trim_end_matches('.'), srv.port);
-                if let Ok(entries) = lookup_tsdns_all(&tsdns_addr, query_host, signal).await {
+                let dial_addr = self.resolve_tsdns_target(&tsdns_addr);
+                if let Ok(entries) = lookup_tsdns_all(&dial_addr, query_host, signal).await {
                     let normalized = normalize_tsdns_entries(&entries, port);
                     if !normalized.is_empty() {
                         return normalized;
@@ -423,6 +434,7 @@ impl Resolver {
     }
 
     async fn resolve_tsdns_direct(
+        &self,
         domains: &[String],
         query_host: &str,
         port: u16,
@@ -434,20 +446,25 @@ impl Resolver {
         let mut handles = Vec::with_capacity(domains.len());
         for domain in domains {
             let tsdns_addr = join_host_port(domain, TS_DNS_DEFAULT_PORT);
+            let dial_addr = self.resolve_tsdns_target(&tsdns_addr);
             let qhost = query_host.to_string();
             let sig = signal.cloned();
             handles.push(tokio::spawn(async move {
-                match lookup_tsdns_all(&tsdns_addr, &qhost, sig.as_ref()).await {
+                match lookup_tsdns_all(&dial_addr, &qhost, sig.as_ref()).await {
                     Ok(entries) => normalize_tsdns_entries(&entries, port),
                     Err(_) => Vec::new(),
                 }
             }));
         }
-        for handle in handles {
-            if let Ok(entries) = handle.await {
-                if !entries.is_empty() {
-                    return entries;
+        let mut iter = handles.into_iter();
+        while let Some(handle) = iter.next() {
+            if let Ok(entries) = handle.await
+                && !entries.is_empty()
+            {
+                for remaining in iter {
+                    remaining.abort();
                 }
+                return entries;
             }
         }
         Vec::new()
@@ -512,7 +529,9 @@ impl Resolver {
                 ));
             }
 
-            let tsdns_direct = Self::resolve_tsdns_direct(&domain_list, host, port, signal).await;
+            let tsdns_direct = self
+                .resolve_tsdns_direct(&domain_list, host, port, signal)
+                .await;
             check_aborted(signal)?;
             if !tsdns_direct.is_empty() {
                 let now = Instant::now();
@@ -649,6 +668,18 @@ impl AddrResolver for Resolver {
         addr: &str,
         signal: Option<&AbortSignal>,
     ) -> Result<Vec<ResolvedAddr>, Error> {
+        self.resolve_with_budget(addr, signal, Duration::from_millis(RESOLVE_BUDGET_MS))
+            .await
+    }
+}
+
+impl Resolver {
+    pub(super) async fn resolve_with_budget(
+        &self,
+        addr: &str,
+        signal: Option<&AbortSignal>,
+        budget: Duration,
+    ) -> Result<Vec<ResolvedAddr>, Error> {
         if addr.is_empty() {
             return Err(Error::InvalidAddress(InvalidAddressError::new(
                 addr,
@@ -657,14 +688,37 @@ impl AddrResolver for Resolver {
         }
         check_aborted(signal)?;
 
+        let budget_signal = AbortSignal::new();
+        let bridge = signal.cloned().map(|outer| {
+            let inner = budget_signal.clone();
+            tokio::spawn(async move {
+                outer.wait_for_abort().await;
+                if let Some(reason) = outer.reason() {
+                    inner.abort_with_reason(reason);
+                } else {
+                    inner.abort();
+                }
+            })
+        });
+        struct BridgeGuard(Option<tokio::task::JoinHandle<()>>);
+        impl Drop for BridgeGuard {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    handle.abort();
+                }
+            }
+        }
+        let _bridge_guard = BridgeGuard(bridge);
+
         match tokio::time::timeout(
-            Duration::from_millis(RESOLVE_BUDGET_MS),
-            self.resolve_inner(addr, signal, true),
+            budget,
+            self.resolve_inner(addr, Some(&budget_signal), true),
         )
         .await
         {
             Ok(res) => res,
             Err(_) => {
+                budget_signal.abort_with_reason("address resolution took too long");
                 check_aborted(signal)?;
                 let (host, port) = split_host_port(addr);
                 Ok(vec![ResolvedAddr {
@@ -674,104 +728,5 @@ impl AddrResolver for Resolver {
                 }])
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ip_and_ipv6_host_port_helpers_handle_brackets_and_bare_ipv6() {
-        assert!(is_ip_address("127.0.0.1"));
-        assert!(is_ip_address("::1"));
-        assert!(is_ip_address("[::1]"));
-        assert!(!is_ip_address("999.999.999.999"));
-        assert!(!is_ip_address("[garbage]"));
-
-        assert_eq!(split_host_port("::1"), ("::1", 9987));
-        assert_eq!(split_host_port("[::1]:9988"), ("::1", 9988));
-        assert_eq!(split_host_port("[::1]"), ("::1", 9987));
-        assert_eq!(join_host_port("::1", 9987), "[::1]:9987");
-        assert_eq!(join_host_port("[::1]", 9987), "[::1]:9987");
-    }
-
-    #[test]
-    fn normalize_tsdns_entries_applies_port_placeholder_and_default_port() {
-        let entries = vec![
-            "a.example.com".to_string(),
-            "b.example.com:$PORT".to_string(),
-            "c.example.com:1234".to_string(),
-            "[::1]:$PORT".to_string(),
-        ];
-        assert_eq!(
-            normalize_tsdns_entries(&entries, 9999),
-            vec![
-                "a.example.com:9987",
-                "b.example.com:9999",
-                "c.example.com:1234",
-                "[::1]:9999",
-            ]
-        );
-    }
-
-    #[test]
-    fn order_srv_records_follows_rfc2782_priority_and_weights() {
-        let records = vec![
-            SrvRecord {
-                name: "slow.example.com".into(),
-                port: 9987,
-                priority: 20,
-                weight: 10,
-            },
-            SrvRecord {
-                name: "zero.example.com".into(),
-                port: 9987,
-                priority: 10,
-                weight: 0,
-            },
-            SrvRecord {
-                name: "heavy.example.com".into(),
-                port: 9987,
-                priority: 10,
-                weight: 90,
-            },
-            SrvRecord {
-                name: "light.example.com".into(),
-                port: 9987,
-                priority: 10,
-                weight: 10,
-            },
-        ];
-        // random = 0.0 picks the first weighted record (heavy) before light, then zero, then priority 20.
-        let ordered = order_srv_records(&records, || 0.0);
-        let names: Vec<&str> = ordered.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "heavy.example.com",
-                "light.example.com",
-                "zero.example.com",
-                "slow.example.com"
-            ]
-        );
-    }
-
-    #[test]
-    fn resolver_options_rejects_non_http_nickname_service() {
-        assert!(
-            Resolver::with_options(ResolverOptions {
-                nickname_service: Some("ftp://example.com/lookup".into()),
-                ..ResolverOptions::default()
-            })
-            .is_err()
-        );
-        assert!(
-            Resolver::with_options(ResolverOptions {
-                nickname_service: Some("https://example.com/lookup".into()),
-                ..ResolverOptions::default()
-            })
-            .is_ok()
-        );
     }
 }
