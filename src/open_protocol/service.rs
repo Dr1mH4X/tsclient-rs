@@ -11,7 +11,7 @@ use crate::core::types::{Event, ViewStatus};
 use super::engine::OpenProtocolEngine;
 use super::types::{
     BotCommandList, EngineEffects, OpenProtocolConfig, OpenProtocolEvent, PeerIdentity,
-    SendOutcome, SendReceipt, TimerToken,
+    SendOutcome, SendReceipt, TimerToken, WebPanelInfo,
 };
 
 struct ServiceState {
@@ -76,6 +76,22 @@ impl OpenProtocolHandle {
         self.dispatch_effects(epoch, effects);
     }
 
+    pub fn local_web_panel(&self) -> Option<WebPanelInfo> {
+        self.state.lock().engine.local_web_panel().cloned()
+    }
+
+    pub fn set_web_panel(self: &Arc<Self>, web_panel: Option<WebPanelInfo>) {
+        let (epoch, effects) = {
+            let mut guard = self.state.lock();
+            let epoch = guard.epoch;
+            let effects = guard
+                .engine
+                .set_web_panel_and_announce(web_panel, Instant::now());
+            (epoch, effects)
+        };
+        self.dispatch_effects(epoch, effects);
+    }
+
     pub fn announce(self: &Arc<Self>) {
         let (epoch, effects) = {
             let mut guard = self.state.lock();
@@ -110,6 +126,18 @@ impl OpenProtocolHandle {
         self.dispatch_effects(epoch, effects);
     }
 
+    pub fn fetch_web_panel(self: &Arc<Self>, clid: i32, peer_uid: &str) {
+        let (epoch, effects) = {
+            let mut guard = self.state.lock();
+            let epoch = guard.epoch;
+            let effects = guard
+                .engine
+                .request_fetch_web_panel(clid, peer_uid, Instant::now());
+            (epoch, effects)
+        };
+        self.dispatch_effects(epoch, effects);
+    }
+
     pub fn peer_identity(&self, uid: &str) -> Option<PeerIdentity> {
         self.state.lock().engine.peer_identity(uid).cloned()
     }
@@ -118,12 +146,20 @@ impl OpenProtocolHandle {
         self.state.lock().engine.peer_commands(uid).cloned()
     }
 
+    pub fn peer_web_panel(&self, uid: &str) -> Option<WebPanelInfo> {
+        self.state.lock().engine.peer_web_panel(uid).cloned()
+    }
+
     pub fn all_peer_identities(&self) -> HashMap<String, PeerIdentity> {
         self.state.lock().engine.peer_identities().clone()
     }
 
     pub fn all_peer_commands(&self) -> HashMap<String, BotCommandList> {
         self.state.lock().engine.peer_commands_map().clone()
+    }
+
+    pub fn all_peer_web_panels(&self) -> HashMap<String, WebPanelInfo> {
+        self.state.lock().engine.peer_web_panels_map().clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<OpenProtocolEvent> {
@@ -701,5 +737,281 @@ mod tests {
                 ..
             } if peer_uid == "hidden-uid"
         ));
+    }
+
+    #[tokio::test]
+    async fn handle_answers_panel_get_req_and_fetches_and_caches_peer_panel() {
+        use super::super::types::{CAP_UI_WEB_PANEL, PANEL_PLUGIN};
+
+        let client = Client::new(
+            crate::client::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "PanelBot".to_string(),
+            ClientOptions::default(),
+        );
+        let sent_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        client.install_open_protocol_test_transport(Arc::clone(&sent_cmds));
+
+        let config =
+            OpenProtocolConfig::new(PeerIdentity::new(ClientKind::Bot, "PanelBot", "0.1.0"))
+                .with_web_panel(
+                    WebPanelInfo::new("https://panel.example.com/bot").with_title("Bot Dashboard"),
+                );
+
+        let handle = OpenProtocolHandle::attach(&client, config);
+        assert!(handle.effective_identity().has_capability(CAP_UI_WEB_PANEL));
+        assert_eq!(
+            handle.local_web_panel(),
+            Some(WebPanelInfo {
+                url: "https://panel.example.com/bot".to_string(),
+                title: Some("Bot Dashboard".to_string()),
+            })
+        );
+        let mut rx = handle.subscribe();
+
+        // 1. Inbound get_req automatically sends unicast get_ack back to invoker.
+        client.inject_open_protocol_test_line(
+            7,
+            r#"notifyplugincmd name=tsclient:panel data={"v":1,"action":"get_req"} invokerid=42 invokername=Alice invokeruid=alice-uid"#,
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sent_cmds.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("get_ack command sent");
+
+        let lines = sent_cmds.lock().clone();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains(&format!("name={PANEL_PLUGIN}")));
+        assert!(lines[0].contains("targetmode=2 target=42"));
+        assert!(lines[0].contains("get_ack"));
+        assert!(lines[0].contains("panel.example.com"));
+        assert!(lines[0].contains("Bot"));
+
+        // 2. fetch_web_panel sends unicast get_req, and inbound get_ack updates cache + emits event.
+        sent_cmds.lock().clear();
+        handle.fetch_web_panel(55, "remote-bot-uid");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sent_cmds.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("get_req command sent");
+
+        let req_lines = sent_cmds.lock().clone();
+        assert_eq!(req_lines.len(), 1);
+        assert!(req_lines[0].contains(&format!("name={PANEL_PLUGIN}")));
+        assert!(req_lines[0].contains("targetmode=2 target=55"));
+        assert!(req_lines[0].contains("get_req"));
+
+        let ack_data = crate::core::command::escape(
+            r#"{"v":1,"action":"get_ack","url":"https://remote.example.com/ui","title":"Remote Panel"}"#,
+        );
+        client.inject_open_protocol_test_line(
+            7,
+            &format!(
+                "notifyplugincmd name=tsclient:panel data={} invokerid=55 invokername=RemoteBot invokeruid=remote-bot-uid",
+                ack_data.0
+            ),
+        );
+        let evt = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("panel event timeout")
+            .expect("panel event received");
+        assert_eq!(
+            evt,
+            OpenProtocolEvent::PeerWebPanelUpdated {
+                peer_uid: "remote-bot-uid".to_string(),
+                clid: 55,
+                panel: WebPanelInfo {
+                    url: "https://remote.example.com/ui".to_string(),
+                    title: Some("Remote Panel".to_string()),
+                },
+            }
+        );
+        assert_eq!(
+            handle.peer_web_panel("remote-bot-uid"),
+            Some(WebPanelInfo {
+                url: "https://remote.example.com/ui".to_string(),
+                title: Some("Remote Panel".to_string()),
+            })
+        );
+        assert_eq!(handle.all_peer_web_panels().len(), 1);
+
+        // 3. Disconnect clears cached panels.
+        client.mark_connected();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        client.disconnect().await.unwrap();
+        assert!(handle.peer_web_panel("remote-bot-uid").is_none());
+        assert!(handle.all_peer_web_panels().is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_web_panel_reannounces_on_capability_change_only() {
+        use super::super::types::CAP_UI_WEB_PANEL;
+
+        let client = Client::new(
+            crate::client::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "PanelBot".to_string(),
+            ClientOptions::default(),
+        );
+        let sent_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        client.install_open_protocol_test_transport(Arc::clone(&sent_cmds));
+
+        let config =
+            OpenProtocolConfig::new(PeerIdentity::new(ClientKind::Bot, "PanelBot", "0.1.0"));
+        let handle = OpenProtocolHandle::attach(&client, config);
+        handle.handle_connected(7, 5);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sent_cmds.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial announce");
+        assert!(!sent_cmds.lock()[0].contains(CAP_UI_WEB_PANEL));
+        sent_cmds.lock().clear();
+
+        // Adding a valid panel changes capabilities -> broadcasts announce with ui:web_panel.
+        handle.set_web_panel(Some(
+            WebPanelInfo::new("https://panel.example.com/v1").with_title("V1"),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while sent_cmds.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("panel capability announce");
+        assert!(sent_cmds.lock()[0].contains(CAP_UI_WEB_PANEL));
+        assert!(handle.effective_identity().has_capability(CAP_UI_WEB_PANEL));
+
+        // Changing to another valid panel keeps capability identical -> no extra announce
+        // even past the announce debounce window, and subsequent get_req serves the updated panel.
+        sent_cmds.lock().clear();
+        handle.set_web_panel(Some(
+            WebPanelInfo::new("https://panel.example.com/v2").with_title("V2"),
+        ));
+        tokio::time::sleep(
+            super::super::types::SELF_ANNOUNCE_DEBOUNCE + Duration::from_millis(200),
+        )
+        .await;
+        assert!(
+            sent_cmds.lock().is_empty(),
+            "switching between two valid panels must not trigger an immediate or trailing announce"
+        );
+        assert_eq!(
+            handle.local_web_panel().map(|p| p.url),
+            Some("https://panel.example.com/v2".to_string())
+        );
+
+        client.inject_open_protocol_test_line(
+            7,
+            r#"notifyplugincmd name=tsclient:panel data={"v":1,"action":"get_req"} invokerid=42 invokername=Alice invokeruid=alice-uid"#,
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sent_cmds.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("updated v2 get_ack sent");
+        let lines = sent_cmds.lock().clone();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("v2"));
+        assert!(lines[0].contains("V2"));
+    }
+
+    #[tokio::test]
+    async fn fetch_web_panel_524_flood_halts_probing_and_rolls_back_inflight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::core::command::{CommandLine, LineOptions};
+        use crate::core::errors::{Error, ServerError};
+        use crate::core::types::{LineMiddleware, LineSender};
+
+        struct FailFirstWith524 {
+            attempts: Arc<AtomicUsize>,
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl LineMiddleware for FailFirstWith524 {
+            fn wrap(&self, _next: LineSender) -> LineSender {
+                let attempts = Arc::clone(&self.attempts);
+                let seen = Arc::clone(&self.seen);
+                Arc::new(move |line: CommandLine, _opts: LineOptions| {
+                    seen.lock().push(line.text);
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        Box::pin(async {
+                            Err(Error::from(ServerError::new(524, "client is flooding")))
+                        })
+                    } else {
+                        Box::pin(async { Ok(Vec::new()) })
+                    }
+                })
+            }
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let client = Client::new(
+            crate::client::crypto::generate_identity(0),
+            "127.0.0.1:9987".to_string(),
+            "FlSpeak".to_string(),
+            ClientOptions {
+                line_middleware: vec![Box::new(FailFirstWith524 {
+                    attempts: Arc::clone(&attempts),
+                    seen: Arc::clone(&seen),
+                })],
+                ..Default::default()
+            },
+        );
+
+        let config =
+            OpenProtocolConfig::new(PeerIdentity::new(ClientKind::FlSpeak, "FlSpeak", "0.1.14"))
+                .with_announce_on_join(false)
+                .with_auto_discover_peers(true);
+        let handle = OpenProtocolHandle::attach(&client, config);
+        let mut rx = handle.subscribe();
+        handle.handle_connected(3, 1);
+
+        handle.fetch_web_panel(55, "bot-uid");
+
+        let mut saw_send_failed = false;
+        let mut saw_flood_halt = false;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !(saw_send_failed && saw_flood_halt) {
+                match rx.recv().await.expect("event channel open") {
+                    OpenProtocolEvent::SendFailed { plugin, .. }
+                        if plugin == super::super::types::PANEL_PLUGIN =>
+                    {
+                        saw_send_failed = true;
+                    }
+                    OpenProtocolEvent::ProbeHaltedByFlood => {
+                        saw_flood_halt = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("received SendFailed and ProbeHaltedByFlood");
+
+        // In-flight entry was rolled back on 524, so retrying immediately sends a second get_req.
+        handle.fetch_web_panel(55, "bot-uid");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while attempts.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retried get_req sent after rollback");
+        assert_eq!(seen.lock().len(), 2);
     }
 }

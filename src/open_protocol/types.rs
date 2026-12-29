@@ -7,7 +7,9 @@ use crate::core::types::PluginCommandTarget;
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const IDENTITY_PLUGIN: &str = "tsclient:identity";
 pub const COMMANDS_PLUGIN: &str = "tsclient:commands";
+pub const PANEL_PLUGIN: &str = "tsclient:panel";
 pub const CAP_CHAT_SLASH_COMMANDS: &str = "chat:slash_commands";
+pub const CAP_UI_WEB_PANEL: &str = "ui:web_panel";
 
 pub const MAX_PAYLOAD_BYTES: usize = 1024;
 pub const MAX_IDENTITY_FIELD_CHARS: usize = 32;
@@ -17,14 +19,18 @@ pub const MAX_COMMAND_PREFIX_CHARS: usize = 8;
 pub const MAX_COMMAND_NAME_CHARS: usize = 24;
 pub const MAX_COMMAND_ARGS_CHARS: usize = 32;
 pub const MAX_COMMAND_DESC_CHARS: usize = 64;
+pub const MAX_PANEL_URL_CHARS: usize = 512;
+pub const MAX_PANEL_TITLE_CHARS: usize = 32;
 
 pub const ANNOUNCE_ACK_COOLDOWN: Duration = Duration::from_secs(10);
 pub const QUERY_ACK_COOLDOWN: Duration = Duration::from_secs(5);
 pub const COMMANDS_ACK_COOLDOWN: Duration = Duration::from_secs(5);
+pub const PANEL_ACK_COOLDOWN: Duration = Duration::from_secs(5);
 pub const SELF_ANNOUNCE_DEBOUNCE: Duration = Duration::from_secs(2);
 pub const SELF_ANNOUNCE_RETRY_DELAY: Duration = Duration::from_millis(500);
 pub const DEFAULT_QUERY_COOLDOWN: Duration = Duration::from_secs(30);
 pub const DEFAULT_COMMANDS_FETCH_TTL: Duration = Duration::from_secs(15);
+pub const DEFAULT_PANEL_FETCH_TTL: Duration = Duration::from_secs(15);
 pub const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_millis(900);
 pub const DEFAULT_PROBE_INITIAL_DELAY: Duration = Duration::from_millis(1500);
 pub const DEFAULT_MAX_AUTO_DISCOVER_PEERS: usize = 64;
@@ -159,9 +165,30 @@ impl BotCommandList {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebPanelInfo {
+    pub url: String,
+    pub title: Option<String>,
+}
+
+impl WebPanelInfo {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            title: None,
+        }
+    }
+
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenProtocolConfig {
     pub identity: PeerIdentity,
     pub commands: Option<BotCommandList>,
+    pub web_panel: Option<WebPanelInfo>,
     pub cache_peers: bool,
     pub reply_to_bots: bool,
     pub announce_on_join: bool,
@@ -172,6 +199,7 @@ pub struct OpenProtocolConfig {
     pub max_auto_discover_peers: usize,
     pub query_cooldown: Duration,
     pub commands_fetch_ttl: Duration,
+    pub panel_fetch_ttl: Duration,
 }
 
 impl OpenProtocolConfig {
@@ -179,6 +207,7 @@ impl OpenProtocolConfig {
         Self {
             identity,
             commands: None,
+            web_panel: None,
             cache_peers: true,
             reply_to_bots: true,
             announce_on_join: true,
@@ -189,6 +218,7 @@ impl OpenProtocolConfig {
             max_auto_discover_peers: DEFAULT_MAX_AUTO_DISCOVER_PEERS,
             query_cooldown: DEFAULT_QUERY_COOLDOWN,
             commands_fetch_ttl: DEFAULT_COMMANDS_FETCH_TTL,
+            panel_fetch_ttl: DEFAULT_PANEL_FETCH_TTL,
         }
     }
 
@@ -199,6 +229,16 @@ impl OpenProtocolConfig {
 
     pub fn with_commands_opt(mut self, commands: Option<BotCommandList>) -> Self {
         self.commands = commands;
+        self
+    }
+
+    pub fn with_web_panel(mut self, panel: WebPanelInfo) -> Self {
+        self.web_panel = Some(panel);
+        self
+    }
+
+    pub fn with_web_panel_opt(mut self, panel: Option<WebPanelInfo>) -> Self {
+        self.web_panel = panel;
         self
     }
 
@@ -251,6 +291,11 @@ impl OpenProtocolConfig {
         self.commands_fetch_ttl = ttl;
         self
     }
+
+    pub fn with_panel_fetch_ttl(mut self, ttl: Duration) -> Self {
+        self.panel_fetch_ttl = ttl;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -258,6 +303,7 @@ pub enum CooldownAction {
     IdentityAnnounce,
     IdentityQuery,
     CommandsList,
+    PanelGet,
 }
 
 impl CooldownAction {
@@ -266,6 +312,7 @@ impl CooldownAction {
             Self::IdentityAnnounce => ANNOUNCE_ACK_COOLDOWN,
             Self::IdentityQuery => QUERY_ACK_COOLDOWN,
             Self::CommandsList => COMMANDS_ACK_COOLDOWN,
+            Self::PanelGet => PANEL_ACK_COOLDOWN,
         }
     }
 }
@@ -292,6 +339,10 @@ pub enum SendReceipt {
         acquired_at: Instant,
     },
     CommandsFetch {
+        peer_uid: String,
+        started_at: Instant,
+    },
+    PanelFetch {
         peer_uid: String,
         started_at: Instant,
     },
@@ -347,6 +398,11 @@ pub enum OpenProtocolEvent {
         peer_uid: String,
         clid: i32,
         commands: BotCommandList,
+    },
+    PeerWebPanelUpdated {
+        peer_uid: String,
+        clid: i32,
+        panel: WebPanelInfo,
     },
     ProbeHaltedByFlood,
     SendFailed {

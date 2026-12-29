@@ -198,7 +198,7 @@ impl QueryRateLimiter {
     }
 }
 
-/// In-flight `list_req` duplicate tracker with TTL expiry so an entry cannot get stuck forever.
+/// In-flight request duplicate tracker (e.g. `list_req` and `get_req`) keyed by peer UID with TTL expiry so an entry cannot get stuck forever.
 pub struct InflightCommands {
     ttl: Duration,
     inflight: HashMap<String, Instant>,
@@ -468,6 +468,18 @@ mod tests {
         assert!(limiter.try_acquire("uid_1", CooldownAction::IdentityAnnounce, t0));
         assert!(limiter.try_acquire("uid_1", CooldownAction::IdentityQuery, t0));
         assert!(limiter.try_acquire("uid_1", CooldownAction::CommandsList, t0));
+        assert!(limiter.try_acquire("uid_1", CooldownAction::PanelGet, t0));
+
+        assert!(!limiter.try_acquire(
+            "uid_1",
+            CooldownAction::PanelGet,
+            t0 + Duration::from_secs(4),
+        ));
+        assert!(limiter.try_acquire(
+            "uid_1",
+            CooldownAction::PanelGet,
+            t0 + Duration::from_secs(5),
+        ));
 
         assert!(!limiter.try_acquire(
             "uid_1",
