@@ -29,9 +29,7 @@ async fn main() -> Result<(), tsclient_rs::Error> {
         ])
         .with_prefix("!"),
     )
-    .with_web_panel(
-        WebPanelInfo::new("https://panel.example.com/bot").with_title("Bot Dashboard"),
-    );
+    .with_web_panel(WebPanelInfo::new("https://panel.example.com/bot").with_title("Bot Dashboard"));
 
     let open_protocol = OpenProtocolHandle::attach(&client, config);
     let mut events = open_protocol.subscribe();

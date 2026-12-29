@@ -807,11 +807,8 @@ impl Resolver {
         }
         let _bridge_guard = BridgeGuard(bridge);
 
-        match tokio::time::timeout(
-            budget,
-            self.resolve_inner(addr, Some(&budget_signal), true),
-        )
-        .await
+        match tokio::time::timeout(budget, self.resolve_inner(addr, Some(&budget_signal), true))
+            .await
         {
             Ok(res) => res,
             Err(_) => {

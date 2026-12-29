@@ -153,9 +153,7 @@ pub(crate) fn effective_identity(
 }
 
 fn is_valid_port(port: &str) -> bool {
-    !port.is_empty()
-        && port.bytes().all(|b| b.is_ascii_digit())
-        && port.parse::<u16>().is_ok()
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
 pub fn sanitize_panel_url(raw: &str) -> Option<String> {
@@ -795,13 +793,13 @@ mod tests {
                 "HtTpS://panel.example.com:8443/bot/@me?k=v&x=2#top",
                 "https://panel.example.com:8443/bot/@me?k=v&x=2#top",
             ),
-            ("http://127.0.0.1:8080/status", "http://127.0.0.1:8080/status"),
+            (
+                "http://127.0.0.1:8080/status",
+                "http://127.0.0.1:8080/status",
+            ),
             ("https://192.168.1.1", "https://192.168.1.1"),
             ("http://[::1]/panel", "http://[::1]/panel"),
-            (
-                "http://[::1]:8080/panel",
-                "http://[::1]:8080/panel",
-            ),
+            ("http://[::1]:8080/panel", "http://[::1]:8080/panel"),
             (
                 "https://[2001:db8::1]:8443/panel",
                 "https://[2001:db8::1]:8443/panel",
@@ -827,7 +825,10 @@ mod tests {
             "a".repeat(MAX_PANEL_URL_CHARS - "https://example.com/".len())
         );
         assert_eq!(exact_max.chars().count(), MAX_PANEL_URL_CHARS);
-        assert_eq!(sanitize_panel_url(&exact_max).as_deref(), Some(exact_max.as_str()));
+        assert_eq!(
+            sanitize_panel_url(&exact_max).as_deref(),
+            Some(exact_max.as_str())
+        );
 
         let over_max = format!("{exact_max}b");
         assert_eq!(over_max.chars().count(), MAX_PANEL_URL_CHARS + 1);
@@ -1007,7 +1008,8 @@ mod tests {
                 break;
             }
         }
-        let drop_title_url = drop_title_url.expect("found boundary URL where title drop rescues fit");
+        let drop_title_url =
+            drop_title_url.expect("found boundary URL where title drop rescues fit");
         let panel = WebPanelInfo::new(drop_title_url.clone()).with_title(title);
         let encoded = encode_panel_ack(&panel, 65535).expect("fits after dropping title");
         assert!(!encoded.contains("title"));
@@ -1032,7 +1034,10 @@ mod tests {
 
         // Even without a title, a 512-char slash-heavy URL that exceeds wire budget returns None
         // rather than truncating the URL, and effective_identity must not advertise ui:web_panel.
-        let over_wire_url = format!("{base_prefix}{}", "/".repeat(MAX_PANEL_URL_CHARS - base_prefix.len()));
+        let over_wire_url = format!(
+            "{base_prefix}{}",
+            "/".repeat(MAX_PANEL_URL_CHARS - base_prefix.len())
+        );
         assert_eq!(over_wire_url.chars().count(), MAX_PANEL_URL_CHARS);
         assert!(sanitize_panel_url(&over_wire_url).is_some());
         let over_wire_panel = WebPanelInfo::new(over_wire_url).with_title("Panel");

@@ -13,9 +13,9 @@ use tokio::net::TcpListener;
 
 use super::resolver::{
     MAX_DISCOVERY_RESPONSE, RESOLVE_BUDGET_MS, Resolver, ResolverOptions, SrvLookupFn, SrvRecord,
-    build_resolver_from_resolv_conf, is_ip_address, join_host_port, lookup_tsdns,
-    lookup_tsdns_all, normalize_tsdns_entries, order_srv_records, parse_macos_resolv_conf,
-    resolve_nickname, split_host_port,
+    build_resolver_from_resolv_conf, is_ip_address, join_host_port, lookup_tsdns, lookup_tsdns_all,
+    normalize_tsdns_entries, order_srv_records, parse_macos_resolv_conf, resolve_nickname,
+    split_host_port,
 };
 use crate::Error;
 use crate::core::types::{AbortSignal, AddrResolver, ResolveSource};
@@ -206,7 +206,10 @@ fn normalize_tsdns_entries_keeps_numeric_defaults_bare_to_9987_and_expands_place
         vec!["1.2.3.4:5000", "[::1]:9988"]
     );
     assert_eq!(
-        normalize_tsdns_entries(&["1.2.3.4".into(), "[::1]".into(), "ts.example".into()], 4321),
+        normalize_tsdns_entries(
+            &["1.2.3.4".into(), "[::1]".into(), "ts.example".into()],
+            4321
+        ),
         vec!["1.2.3.4:9987", "[::1]:9987", "ts.example:9987"]
     );
     assert_eq!(
@@ -230,9 +233,8 @@ fn order_srv_records_follows_rfc2782_priority_weights_and_zero_weight_order() {
         priority,
         weight,
     };
-    let names = |records: Vec<SrvRecord>| -> Vec<String> {
-        records.into_iter().map(|r| r.name).collect()
-    };
+    let names =
+        |records: Vec<SrvRecord>| -> Vec<String> { records.into_iter().map(|r| r.name).collect() };
 
     // Lowest priority first regardless of input order.
     let ordered = order_srv_records(&[rec("c", 20, 1), rec("a", 5, 1), rec("b", 10, 1)], || 0.0);
@@ -344,7 +346,10 @@ async fn resolver_answers_ip_addresses_directly_without_srv_lookup() {
     assert_eq!(srv_calls.load(Ordering::SeqCst), 0);
 
     // Default Resolver::new() also resolves IP addresses directly with zero network calls.
-    let default_v4 = Resolver::new().resolve("127.0.0.1:9987", None).await.unwrap();
+    let default_v4 = Resolver::new()
+        .resolve("127.0.0.1:9987", None)
+        .await
+        .unwrap();
     assert_eq!(default_v4[0].addr, "127.0.0.1:9987");
     assert_eq!(default_v4[0].source, ResolveSource::Direct.as_str());
 }
@@ -449,12 +454,10 @@ async fn resolver_uses_custom_http_client_proxy_headers_and_timeout_for_nickname
         *proxy_targets.lock(),
         vec!["http://nick.example/lookup?name=mybox".to_string()]
     );
-    assert!(
-        proxy_raw
-            .lock()
-            .first()
-            .is_some_and(|req| req.to_ascii_lowercase().contains("x-tsclient-test: custom-client"))
-    );
+    assert!(proxy_raw.lock().first().is_some_and(|req| {
+        req.to_ascii_lowercase()
+            .contains("x-tsclient-test: custom-client")
+    }));
     proxy_server.abort();
 
     // 2. Custom http_client timeout bounds a hanging nickname service and falls back cleanly.
@@ -497,19 +500,33 @@ async fn resolve_nickname_returns_none_on_http_error_network_error_or_empty_body
 
     let (not_found_url, _, _, s404) = spawn_http_server("404 Not Found", "not found".into()).await;
     assert_eq!(
-        resolve_nickname("mybox", &reqwest::Url::parse(&not_found_url).unwrap(), &client, None)
-            .await,
+        resolve_nickname(
+            "mybox",
+            &reqwest::Url::parse(&not_found_url).unwrap(),
+            &client,
+            None
+        )
+        .await,
         None
     );
     s404.abort();
 
     let closed = closed_loopback_addr().await;
     let refused_url = reqwest::Url::parse(&format!("http://{closed}/lookup")).unwrap();
-    assert_eq!(resolve_nickname("mybox", &refused_url, &client, None).await, None);
+    assert_eq!(
+        resolve_nickname("mybox", &refused_url, &client, None).await,
+        None
+    );
 
     let (empty_url, _, _, sempty) = spawn_http_server("200 OK", String::new()).await;
     assert_eq!(
-        resolve_nickname("mybox", &reqwest::Url::parse(&empty_url).unwrap(), &client, None).await,
+        resolve_nickname(
+            "mybox",
+            &reqwest::Url::parse(&empty_url).unwrap(),
+            &client,
+            None
+        )
+        .await,
         None
     );
     sempty.abort();
@@ -584,9 +601,24 @@ async fn lookup_tsdns_all_returns_empty_for_404_errors_and_empty_answer() {
     let (aerr, _, _, serr) = spawn_tsdns_serving(Some("errors")).await;
     let (aempty, _, _, sempty) = spawn_tsdns_serving(Some("")).await;
 
-    assert!(lookup_tsdns_all(&a404, "ts.example", None).await.unwrap().is_empty());
-    assert!(lookup_tsdns_all(&aerr, "ts.example", None).await.unwrap().is_empty());
-    assert!(lookup_tsdns_all(&aempty, "ts.example", None).await.unwrap().is_empty());
+    assert!(
+        lookup_tsdns_all(&a404, "ts.example", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        lookup_tsdns_all(&aerr, "ts.example", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        lookup_tsdns_all(&aempty, "ts.example", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     s404.abort();
     serr.abort();
@@ -764,10 +796,16 @@ async fn resolver_asks_tsdns_srv_servers_in_order_until_one_answers() {
     .unwrap()
     .with_tsdns_redirect(move |target| {
         dialed_bg.lock().push(target.to_string());
-        routes.get(target).cloned().unwrap_or_else(|| closed.clone())
+        routes
+            .get(target)
+            .cloned()
+            .unwrap_or_else(|| closed.clone())
     });
 
-    let resolved = resolver.resolve("voice.example.com:4321", None).await.unwrap();
+    let resolved = resolver
+        .resolve("voice.example.com:4321", None)
+        .await
+        .unwrap();
     let pairs: Vec<(String, String)> = resolved.into_iter().map(|r| (r.addr, r.source)).collect();
     assert_eq!(
         pairs,
@@ -889,7 +927,10 @@ async fn resolver_uses_address_as_given_when_nothing_answers_and_caches_for_ten_
         }
     });
 
-    let first = resolver.resolve("voice.example.com:4000", None).await.unwrap();
+    let first = resolver
+        .resolve("voice.example.com:4000", None)
+        .await
+        .unwrap();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].addr, "voice.example.com:4000");
     assert_eq!(first[0].source, ResolveSource::Direct.as_str());
@@ -898,7 +939,10 @@ async fn resolver_uses_address_as_given_when_nothing_answers_and_caches_for_ten_
     let calls_after_first = srv_calls.load(Ordering::SeqCst);
     assert!(calls_after_first > 0);
 
-    let again = resolver.resolve("voice.example.com:4000", None).await.unwrap();
+    let again = resolver
+        .resolve("voice.example.com:4000", None)
+        .await
+        .unwrap();
     assert_eq!(again[0].addr, first[0].addr);
     assert_eq!(again[0].source, first[0].source);
     assert_eq!(srv_calls.load(Ordering::SeqCst), calls_after_first);
@@ -974,7 +1018,9 @@ async fn resolver_custom_resolve_srv_error_or_empty_falls_back_to_direct() {
     assert_eq!(a[0].source, ResolveSource::Direct.as_str());
 
     let empty = Resolver::with_options(ResolverOptions {
-        resolve_srv: Some(Arc::new(|_name, _signal| Box::pin(async { Ok(Vec::new()) }))),
+        resolve_srv: Some(Arc::new(|_name, _signal| {
+            Box::pin(async { Ok(Vec::new()) })
+        })),
         ..ResolverOptions::default()
     })
     .unwrap()
@@ -988,9 +1034,7 @@ async fn resolver_custom_resolve_srv_error_or_empty_falls_back_to_direct() {
 #[tokio::test]
 async fn resolver_aborts_promptly_when_custom_resolve_srv_ignores_signal() {
     let resolver = Resolver::with_options(ResolverOptions {
-        resolve_srv: Some(Arc::new(|_name, _signal| {
-            Box::pin(std::future::pending())
-        })),
+        resolve_srv: Some(Arc::new(|_name, _signal| Box::pin(std::future::pending()))),
         ..ResolverOptions::default()
     })
     .unwrap();

@@ -44,7 +44,10 @@ pub struct OpenProtocolEngine {
 impl OpenProtocolEngine {
     pub fn new(mut config: OpenProtocolConfig, now: Instant) -> Self {
         config.commands = config.commands.map(sanitize_bot_command_list);
-        config.web_panel = config.web_panel.as_ref().and_then(sanitize_sendable_web_panel);
+        config.web_panel = config
+            .web_panel
+            .as_ref()
+            .and_then(sanitize_sendable_web_panel);
         let query_cooldown = config.query_cooldown;
         let fetch_ttl = config.commands_fetch_ttl;
         let panel_fetch_ttl = config.panel_fetch_ttl;
@@ -404,8 +407,7 @@ impl OpenProtocolEngine {
                 if !peer_uid.is_empty() {
                     self.inflight_panels.complete(peer_uid);
                     if self.config.cache_peers {
-                        self.peer_panels
-                            .insert(peer_uid.to_string(), panel.clone());
+                        self.peer_panels.insert(peer_uid.to_string(), panel.clone());
                         self.track_cached_peer(peer_uid);
                     }
                 }
@@ -1164,7 +1166,12 @@ mod tests {
             invoker_name: "PanelBot".to_string(),
             invoker_uid: "self-uid".to_string(),
         };
-        assert!(engine.on_plugin_command(&self_req, None, t0).outbound.is_empty());
+        assert!(
+            engine
+                .on_plugin_command(&self_req, None, t0)
+                .outbound
+                .is_empty()
+        );
         let self_ack = PluginCommandEvent {
             name: PANEL_PLUGIN.to_string(),
             data: r#"{"v":1,"action":"get_ack","url":"https://panel.example.com/bot"}"#.to_string(),
@@ -1172,7 +1179,12 @@ mod tests {
             invoker_name: "PanelBot".to_string(),
             invoker_uid: "self-uid".to_string(),
         };
-        assert!(engine.on_plugin_command(&self_ack, None, t0).events.is_empty());
+        assert!(
+            engine
+                .on_plugin_command(&self_ack, None, t0)
+                .events
+                .is_empty()
+        );
 
         // Unsupported version or unknown action is ignored.
         for bad in [
@@ -1247,7 +1259,10 @@ mod tests {
                 invoker_uid: format!("peer-{i}"),
             };
             assert_eq!(
-                engine.on_plugin_command(&peer_req, None, t_burst).outbound.len(),
+                engine
+                    .on_plugin_command(&peer_req, None, t_burst)
+                    .outbound
+                    .len(),
                 1
             );
         }
@@ -1340,7 +1355,10 @@ mod tests {
             f2.outbound[0].receipt.clone(),
             SendOutcome::Failed { flood: true },
         );
-        assert_eq!(flood_eff.events, vec![OpenProtocolEvent::ProbeHaltedByFlood]);
+        assert_eq!(
+            flood_eff.events,
+            vec![OpenProtocolEvent::ProbeHaltedByFlood]
+        );
         let f3 = engine.request_fetch_web_panel(12, "bot-uid", t0 + Duration::from_secs(7));
         assert_eq!(f3.outbound.len(), 1);
 
@@ -1396,23 +1414,24 @@ mod tests {
         );
         engine.on_connected(3, 1, t0);
 
-        let make_identity_ev = |clid: i32, uid: &str, app_name: &str, app_ver: &str, caps: &[&str]| {
-            PluginCommandEvent {
-                name: IDENTITY_PLUGIN.to_string(),
-                data: serde_json::json!({
-                    "v": 1,
-                    "action": "announce_ack",
-                    "client_type": "bot",
-                    "app_name": app_name,
-                    "app_version": app_ver,
-                    "capabilities": caps
-                })
-                .to_string(),
-                invoker_id: clid,
-                invoker_name: app_name.to_string(),
-                invoker_uid: uid.to_string(),
-            }
-        };
+        let make_identity_ev =
+            |clid: i32, uid: &str, app_name: &str, app_ver: &str, caps: &[&str]| {
+                PluginCommandEvent {
+                    name: IDENTITY_PLUGIN.to_string(),
+                    data: serde_json::json!({
+                        "v": 1,
+                        "action": "announce_ack",
+                        "client_type": "bot",
+                        "app_name": app_name,
+                        "app_version": app_ver,
+                        "capabilities": caps
+                    })
+                    .to_string(),
+                    invoker_id: clid,
+                    invoker_name: app_name.to_string(),
+                    invoker_uid: uid.to_string(),
+                }
+            };
         let make_panel_ev = |clid: i32, uid: &str, url: &str| PluginCommandEvent {
             name: PANEL_PLUGIN.to_string(),
             data: serde_json::json!({
@@ -1505,10 +1524,15 @@ mod tests {
             );
         }
         assert!(engine.peer_web_panel("cached-0").is_none());
-        assert!(engine.peer_web_panel(&format!("cached-{MAX_CACHED_PEERS}")).is_some());
+        assert!(
+            engine
+                .peer_web_panel(&format!("cached-{MAX_CACHED_PEERS}"))
+                .is_some()
+        );
 
         // 7. Reset clears peer_panels and inflight_panels.
-        let inflight_req = engine.request_fetch_web_panel(999, "pending-uid", t0 + Duration::from_secs(11));
+        let inflight_req =
+            engine.request_fetch_web_panel(999, "pending-uid", t0 + Duration::from_secs(11));
         assert_eq!(inflight_req.outbound.len(), 1);
         engine.reset(t0 + Duration::from_secs(12));
         assert!(engine.peer_web_panels_map().is_empty());
