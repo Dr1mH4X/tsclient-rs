@@ -67,6 +67,11 @@ Run `cargo doc --all-features --no-deps --open` or read [`src/lib.rs`](../src/li
 - `notifyconnectioninforequest` triggers an automatic `setconnectioninfo` reply and still emits `Event::RawNotification`.
 - Classic wire framing matches `teamspeak-js` (`teamspeak-js/src/file/classic/transfer.ts` and `teamspeak-go/transfer.go`).
 
+## Rust-Side Extensions
+
+- **Own-permissions snapshot, clear & batching**: `client.own_permissions()` returns a snapshot of cached effective local permissions from `notifyclientneededpermissions`, and `client.clear_own_permissions()` clears the cache and emits `Event::OwnPermissionsChanged` when non-empty (releasing the inner lock before synchronous delivery). Contiguous `notifyclientneededpermissions` rows within a command line batch into one `Event::OwnPermissionsChanged` emitted before catch-all `Event::Notification` items only when net values change while the client is not `Disconnected`; moving channels preserves cached values, non-positive or malformed `permid` rows are ignored, absent or empty `permvalue` removes an entry, and malformed non-empty `permvalue` values are ignored without deleting cached entries.
+- **Batch permission ID lookup**: `get_permission_ids_by_name` rejects empty or whitespace-only names before sending; when parsing reply rows, it skips rows with empty/whitespace `permsid` (preserving non-empty names verbatim) or non-positive/malformed `permid`.
+
 ## Optional Modules
 
 - OpenProtocol (`open-protocol` feature): see [OpenProtocol Specification](open-protocol.md).

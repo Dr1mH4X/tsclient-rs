@@ -476,7 +476,7 @@ pub(crate) fn build_get_permission_ids_by_name_command<S: AsRef<str>>(
     let mut rows = Vec::with_capacity(names.len());
     for name in names {
         let s = name.as_ref();
-        if s.is_empty() {
+        if s.trim().is_empty() {
             return Err(Error::Teamspeak("a permission name cannot be empty".into()));
         }
         rows.push(vec![("permsid".into(), s.to_string())]);
@@ -489,10 +489,14 @@ pub(crate) fn parse_permission_id_mappings(
 ) -> Vec<PermissionIdMapping> {
     rows.iter()
         .filter_map(|row| {
-            let raw_id = row.get("permid").filter(|v| !v.is_empty())?;
+            let name = row.get("permsid").filter(|raw| !raw.trim().is_empty())?;
+            let id = row
+                .get("permid")
+                .map(|raw| parse_u32_id(raw))
+                .filter(|&id| id > 0)?;
             Some(PermissionIdMapping {
-                name: row.get("permsid").cloned().unwrap_or_default(),
-                id: parse_u32_id(raw_id),
+                name: name.clone(),
+                id,
             })
         })
         .collect()
@@ -1701,10 +1705,19 @@ mod tests {
             Some("permidgetbyname permsid=i_client_talk_power|permsid=i_client_poke_power")
         );
         assert!(build_get_permission_ids_by_name_command(&["ok", ""]).is_err());
+        assert!(build_get_permission_ids_by_name_command(&["ok", "   "]).is_err());
         assert_eq!(
             parse_permission_id_mappings(&[
                 row(&[("permsid", "i_client_talk_power"), ("permid", "204")]),
                 row(&[("permsid", "i_client_poke_power"), ("permid", "205")]),
+                row(&[("permsid", " untrimmed_perm "), ("permid", "209")]),
+                row(&[("permsid", ""), ("permid", "206")]),
+                row(&[("permsid", "   "), ("permid", "207")]),
+                row(&[("permsid", "zero_perm"), ("permid", "0")]),
+                row(&[("permsid", "plus_perm"), ("permid", "+5")]),
+                row(&[("permsid", "padded_perm"), ("permid", " 208 ")]),
+                row(&[("permsid", "bad_perm"), ("permid", "abc")]),
+                row(&[("permsid", "missing_perm")]),
             ]),
             vec![
                 PermissionIdMapping {
@@ -1714,6 +1727,10 @@ mod tests {
                 PermissionIdMapping {
                     name: "i_client_poke_power".into(),
                     id: 205,
+                },
+                PermissionIdMapping {
+                    name: " untrimmed_perm ".into(),
+                    id: 209,
                 },
             ]
         );

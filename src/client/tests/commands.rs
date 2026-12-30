@@ -444,6 +444,390 @@ async fn disconnected_permissions_stay_empty_and_clearing_notifies_subscribers()
 }
 
 #[tokio::test]
+async fn own_permissions_batch_events_accessors_and_channel_move_preservation() {
+    let mut client = Client::new(
+        crate::client::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "test".into(),
+        ClientOptions::default(),
+    );
+    client.reset_for_connect();
+    let client = Arc::new(client);
+    let sender = client.handler.lock().create_packet_sender();
+    {
+        let mut inner = client.inner.lock();
+        inner.crypt.crypto_init_complete = true;
+        inner.status = ClientStatus::Connected;
+        inner.clid = 7;
+        inner.view.write().set_self_id(7);
+        inner.view.write().finish();
+        inner.handle_command_str(
+            "notifycliententerview cfid=0 ctid=1 reasonid=0 clid=7 client_nickname=test",
+            &sender,
+        );
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let probe = Arc::clone(&client);
+    client.on_own_permissions_changed(Arc::new(move |_| {
+        let _ = tx.send(probe.own_permissions());
+    }));
+
+    // 1. Multi-row notifyclientneededpermissions emits OwnPermissionsChanged once.
+    {
+        let mut inner = client.inner.lock();
+        inner.defer_events = true;
+        inner.handle_command_str(
+            "notifyclientneededpermissions permid=10 permvalue=50|permid=20 permvalue=75|permid=30 permvalue=1",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+
+    let snap = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("batched event")
+        .unwrap();
+    assert_eq!(snap, HashMap::from([(10, 50), (20, 75), (30, 1)]));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "multi-row update must emit OwnPermissionsChanged only once"
+    );
+
+    // 2. Identical values emit 0 events.
+    {
+        let mut inner = client.inner.lock();
+        inner.defer_events = true;
+        inner.handle_command_str(
+            "notifyclientneededpermissions permid=10 permvalue=50|permid=20 permvalue=75",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "unchanged values must not emit OwnPermissionsChanged"
+    );
+
+    // 3. Removing an absent permission emits 0 events; empty permvalue removes an existing key and emits 1 event.
+    {
+        let mut inner = client.inner.lock();
+        inner.defer_events = true;
+        inner.handle_command_str(
+            "notifyclientneededpermissions permid=999 permvalue=",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(rx.try_recv().is_err());
+
+    {
+        let mut inner = client.inner.lock();
+        inner.defer_events = true;
+        // Put absent permvalue first so split_command_rows does not inherit permvalue= onto it.
+        inner.handle_command_str(
+            "notifyclientneededpermissions permid=30|permid=20 permvalue=",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    let after_revoke = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("revoke event")
+        .unwrap();
+    assert_eq!(after_revoke, HashMap::from([(10, 50)]));
+    assert_eq!(client.permission_value(20), None);
+    assert_eq!(client.permission_value(30), None);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(rx.try_recv().is_err());
+
+    // 4. Cross-channel move does NOT wipe own_permissions.
+    client
+        .inner
+        .lock()
+        .handle_command_str("notifyclientmoved clid=7 cfid=1 ctid=2 reasonid=0", &sender);
+    assert_eq!(client.own_permissions(), HashMap::from([(10, 50)]));
+    assert_eq!(client.permission_value(10), Some(50));
+
+    // 5. clear_own_permissions emits once when non-empty and never when already empty.
+    client.clear_own_permissions();
+    assert!(!client.inner.lock().defer_events);
+    let cleared = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("clear event")
+        .unwrap();
+    assert!(cleared.is_empty());
+    assert!(client.own_permissions().is_empty());
+
+    client.clear_own_permissions();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn own_permissions_ordering_net_zero_and_no_post_disconnect_duplicate() {
+    let mut client = Client::new(
+        crate::client::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "test".into(),
+        ClientOptions::default(),
+    );
+    client.reset_for_connect();
+    let client = Arc::new(client);
+    let sender = client.handler.lock().create_packet_sender();
+    {
+        let mut inner = client.inner.lock();
+        inner.crypt.crypto_init_complete = true;
+        inner.status = ClientStatus::Connected;
+        inner.clid = 7;
+        inner.view.write().set_self_id(7);
+        inner.view.write().finish();
+        inner.handle_command_str(
+            "notifycliententerview cfid=0 ctid=1 reasonid=0 clid=7 client_nickname=test",
+            &sender,
+        );
+    }
+
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let tx_perm = ev_tx.clone();
+    client.on_own_permissions_changed(Arc::new(move |_| {
+        let _ = tx_perm.send("own_permissions_changed".to_string());
+    }));
+    let tx_notif = ev_tx.clone();
+    client.on(
+        EventName::Notification,
+        Arc::new(move |ev| {
+            if let Event::Notification(n) = ev {
+                let permid = n.params.get("permid").cloned().unwrap_or_default();
+                let _ = tx_notif.send(format!("notification:{}:{permid}", n.name));
+            }
+        }),
+    );
+    let tx_disc = ev_tx.clone();
+    client.on_disconnected(Arc::new(move |_| {
+        let _ = tx_disc.send("disconnected".to_string());
+    }));
+
+    // (a) OwnPermissionsChanged fires BEFORE catch-all Event::Notification for the multi-row batch.
+    {
+        let mut inner = client.inner.lock();
+        inner.defer_events = true;
+        inner.handle_command_str(
+            "notifyclientneededpermissions permid=10 permvalue=50|permid=20 permvalue=75",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    let mut seq = Vec::new();
+    for _ in 0..3 {
+        seq.push(
+            tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+                .await
+                .expect("ordered event")
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        seq,
+        vec![
+            "own_permissions_changed",
+            "notification:notifyclientneededpermissions:10",
+            "notification:notifyclientneededpermissions:20",
+        ]
+    );
+
+    // (b) Net-zero 50 -> 99 -> 50 emits 0 OwnPermissionsChanged (still emits Notification rows).
+    {
+        let mut inner = client.inner.lock();
+        inner.defer_events = true;
+        inner.handle_command_str(
+            "notifyclientneededpermissions permid=10 permvalue=99|permid=10 permvalue=50",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    let mut net_zero_seq = Vec::new();
+    for _ in 0..2 {
+        net_zero_seq.push(
+            tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+                .await
+                .expect("net-zero notification")
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        net_zero_seq,
+        vec![
+            "notification:notifyclientneededpermissions:10",
+            "notification:notifyclientneededpermissions:10",
+        ]
+    );
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        ev_rx.try_recv().is_err(),
+        "net-zero permission change must emit 0 OwnPermissionsChanged"
+    );
+
+    // (c) Self-disconnect alongside notifyclientneededpermissions does not emit
+    // OwnPermissionsChanged after Disconnected.
+    {
+        let mut inner = client.inner.lock();
+        inner.defer_events = true;
+        inner.handle_command_lines(
+            "notifyclientneededpermissions permid=30 permvalue=1\n\
+             notifyclientleftview clid=7 reasonid=5\n\
+             notifyclientneededpermissions permid=40 permvalue=2",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    let mut disconnect_seq = Vec::new();
+    while let Ok(Some(item)) = tokio::time::timeout(Duration::from_millis(50), ev_rx.recv()).await {
+        disconnect_seq.push(item);
+    }
+    let disc_pos = disconnect_seq
+        .iter()
+        .position(|e| e == "disconnected")
+        .expect("disconnected event emitted");
+    assert!(
+        !disconnect_seq[disc_pos + 1..]
+            .iter()
+            .any(|e| e == "own_permissions_changed"),
+        "OwnPermissionsChanged must never fire after Disconnected: {disconnect_seq:?}"
+    );
+    assert!(client.own_permissions().is_empty());
+}
+
+#[test]
+fn clear_own_permissions_releases_lock_before_synchronous_listener() {
+    let client = Arc::new(Client::new(
+        crate::client::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "test".into(),
+        ClientOptions::default(),
+    ));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    let probe = Arc::clone(&client);
+    client.on_own_permissions_changed(Arc::new(move |_| {
+        seen_cb.lock().push(probe.own_permissions());
+    }));
+
+    client.clear_own_permissions();
+    assert!(seen.lock().is_empty());
+
+    client.inner.lock().own_permissions.insert(7, 100);
+    client.clear_own_permissions();
+    assert_eq!(seen.lock().len(), 1);
+    assert!(seen.lock()[0].is_empty());
+    assert!(client.own_permissions().is_empty());
+    assert!(!client.inner.lock().defer_events);
+}
+
+#[tokio::test]
+async fn own_permissions_strict_permid_and_malformed_permvalue_guard() {
+    let mut client = Client::new(
+        crate::client::crypto::generate_identity(0),
+        "127.0.0.1:9987".into(),
+        "test".into(),
+        ClientOptions::default(),
+    );
+    client.reset_for_connect();
+    let client = Arc::new(client);
+    let sender = client.handler.lock().create_packet_sender();
+    {
+        let mut inner = client.inner.lock();
+        inner.crypt.crypto_init_complete = true;
+        inner.status = ClientStatus::Connected;
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let probe = Arc::clone(&client);
+    client.on_own_permissions_changed(Arc::new(move |_| {
+        let _ = tx.send(probe.own_permissions());
+    }));
+
+    // Seed valid positive, negative, and zero permission values.
+    {
+        let mut inner = client.inner.lock();
+        inner.defer_events = true;
+        inner.handle_command_str(
+            "notifyclientneededpermissions permid=10 permvalue=50|permid=20 permvalue=-1|permid=30 permvalue=0",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    let seeded = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("seed event")
+        .unwrap();
+    assert_eq!(seeded, HashMap::from([(10, 50), (20, -1), (30, 0)]));
+
+    // Malformed non-empty permvalue (abc, +5, whitespace-padded, whitespace-only, --1, bare -, i32 overflow/underflow) must NOT delete existing cached values.
+    {
+        let mut inner = client.inner.lock();
+        inner.defer_events = true;
+        inner.handle_command_str(
+            "notifyclientneededpermissions permid=10 permvalue=abc|permid=10 permvalue=+5|permid=20 permvalue=\\s75\\s|permid=20 permvalue=\\s|permid=30 permvalue=--1|permid=30 permvalue=-|permid=10 permvalue=2147483648|permid=20 permvalue=-2147483649",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "malformed permvalue must not emit OwnPermissionsChanged"
+    );
+    assert_eq!(
+        client.own_permissions(),
+        HashMap::from([(10, 50), (20, -1), (30, 0)])
+    );
+
+    // Invalid permid (0, -1, +10, u32 overflow, whitespace-padded, non-digit) must be ignored without inserting 0 or mutating cached values.
+    {
+        let mut inner = client.inner.lock();
+        inner.defer_events = true;
+        inner.handle_command_str(
+            "notifyclientneededpermissions permid=0 permvalue=99|permid=-1 permvalue=99|permid=+10 permvalue=99|permid=4294967296 permvalue=99|permid=\\s10\\s permvalue=99|permid=abc permvalue=99",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "invalid permid rows must not emit OwnPermissionsChanged"
+    );
+    assert_eq!(client.permission_value(0), None);
+    assert_eq!(
+        client.own_permissions(),
+        HashMap::from([(10, 50), (20, -1), (30, 0)])
+    );
+
+    // Absent permvalue and empty permvalue="" DO remove existing cached permissions.
+    {
+        let mut inner = client.inner.lock();
+        inner.defer_events = true;
+        inner.handle_command_str(
+            "notifyclientneededpermissions permid=10|permid=20 permvalue=",
+            &sender,
+        );
+    }
+    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    let after_revoke = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("revoke event")
+        .unwrap();
+    assert_eq!(after_revoke, HashMap::from([(30, 0)]));
+    assert_eq!(client.permission_value(10), None);
+    assert_eq!(client.permission_value(20), None);
+    assert_eq!(client.permission_value(30), Some(0));
+}
+
+#[tokio::test]
 async fn get_channel_info_parses_nameless_row_and_fills_channel_id() {
     let client = Client::new(
         crate::client::crypto::generate_identity(0),

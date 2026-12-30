@@ -906,6 +906,32 @@ impl Client {
             .copied()
     }
 
+    /// Snapshot of all effective local permissions most recently pushed by the server.
+    pub fn own_permissions(&self) -> HashMap<u32, i32> {
+        self.inner.lock().own_permissions.clone()
+    }
+
+    /// Clear cached effective local permissions and emit [`Event::OwnPermissionsChanged`] if non-empty.
+    pub fn clear_own_permissions(&self) {
+        let sync_delivery = {
+            let mut inner = self.inner.lock();
+            if inner.own_permissions.is_empty() {
+                None
+            } else {
+                inner.own_permissions.clear();
+                if inner.defer_events {
+                    inner
+                        .deferred_events
+                        .push((Event::OwnPermissionsChanged, None));
+                    None
+                } else {
+                    inner.deliver_event(Event::OwnPermissionsChanged)
+                }
+            }
+        };
+        self::events::invoke_sync_delivery(sync_delivery);
+    }
+
     /// What this connection has carried so far, per direction and class.
     pub fn traffic_snapshot(&self) -> TrafficSnapshot {
         self.handler.lock().traffic_snapshot()

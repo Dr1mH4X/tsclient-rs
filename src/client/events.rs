@@ -92,6 +92,19 @@ impl ListenerEntry {
     }
 }
 
+pub(super) fn invoke_sync_delivery(
+    delivery: Option<(Vec<ListenerEntry>, Event, Option<watch::Sender<bool>>)>,
+) {
+    if let Some((handlers, event, done)) = delivery {
+        for entry in handlers {
+            entry.invoke(event.clone());
+        }
+        if let Some(tx) = done {
+            let _ = tx.send(true);
+        }
+    }
+}
+
 struct OrderedDelivery {
     handlers: Vec<ListenerEntry>,
     event: Event,
