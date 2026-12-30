@@ -28,27 +28,6 @@ use super::{Client, ClientInner};
 /// The only commands accepted before crypto init completes (when packets still use the public dummy key).
 const PRE_INIT_COMMANDS: &[&str] = &["clientinitiv", "initivexpand2", "error"];
 
-fn parse_strict_positive_u32(raw: &str) -> Option<u32> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse::<u32>().ok().filter(|&id| id > 0)
-}
-
-fn parse_strict_i32(raw: &str) -> Option<i32> {
-    let digits = raw.strip_prefix('-').unwrap_or(raw);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse::<i32>().ok()
-}
-
-#[derive(Default)]
-struct PendingOwnPermissionsBatch {
-    initial_values: HashMap<u32, Option<i32>>,
-    notifications: Vec<NotificationEvent>,
-}
-
 impl Client {
     /// Spawn the background inbound packet & connection-close processing task.
     pub(super) fn spawn_inbound_loop_parts(
@@ -285,7 +264,6 @@ impl ClientInner {
     pub(super) fn handle_command_str(&mut self, s: &str, sender: &PacketSender) {
         let mut raw_notification: Option<(String, Vec<HashMap<String, String>>)> = None;
         let mut group_line: Option<(&'static str, Vec<HashMap<String, String>>)> = None;
-        let mut pending_own_perms: Option<PendingOwnPermissionsBatch> = None;
         let parsed_cmds: Vec<_> = split_command_rows(s)
             .into_iter()
             .filter_map(|row| parse_command(&row))
@@ -317,12 +295,6 @@ impl ClientInner {
                     client_id: self.clid,
                     address: self.addr.clone(),
                 });
-            }
-
-            if cmd.name != "notifyclientneededpermissions"
-                && let Some(batch) = pending_own_perms.take()
-            {
-                self.flush_own_permissions_batch(batch);
             }
 
             // A nameless row carries data only (e.g., command response row).
@@ -364,35 +336,6 @@ impl ClientInner {
                         .1
                         .push(cmd.params.clone());
                 }
-                if cmd.name == "notifyclientneededpermissions" {
-                    let batch =
-                        pending_own_perms.get_or_insert_with(PendingOwnPermissionsBatch::default);
-                    if self.status != ClientStatus::Disconnected
-                        && let Some(id) = cmd
-                            .params
-                            .get("permid")
-                            .and_then(|v| parse_strict_positive_u32(v))
-                    {
-                        match cmd.params.get("permvalue").map(String::as_str) {
-                            None | Some("") => {
-                                batch
-                                    .initial_values
-                                    .entry(id)
-                                    .or_insert_with(|| self.own_permissions.get(&id).copied());
-                                self.own_permissions.remove(&id);
-                            }
-                            Some(raw) => {
-                                if let Some(value) = parse_strict_i32(raw) {
-                                    batch
-                                        .initial_values
-                                        .entry(id)
-                                        .or_insert_with(|| self.own_permissions.get(&id).copied());
-                                    self.own_permissions.insert(id, value);
-                                }
-                            }
-                        }
-                    }
-                }
 
                 // The write lock covers only the ViewStore state change and is released before the event queue, so a callback can read the view without deadlocking.
                 let result = {
@@ -414,15 +357,10 @@ impl ClientInner {
                 if self.event_handlers.has_notification_listeners()
                     || !self.event_middlewares.is_empty()
                 {
-                    let notif = NotificationEvent {
+                    self.dispatch_event(Event::Notification(NotificationEvent {
                         name: cmd.name.clone(),
                         params: cmd.params.clone(),
-                    };
-                    if let Some(batch) = pending_own_perms.as_mut() {
-                        batch.notifications.push(notif);
-                    } else {
-                        self.dispatch_event(Event::Notification(notif));
-                    }
+                    }));
                 }
                 continue;
             }
@@ -504,29 +442,11 @@ impl ClientInner {
         if let Some((name, rows)) = group_line {
             self.apply_group_line(name, &rows);
         }
-        if let Some(batch) = pending_own_perms {
-            self.flush_own_permissions_batch(batch);
-        }
         if let Some((name, items)) = raw_notification {
             self.process_notification_result(
                 NotificationResult::RawNotification { name, items },
                 sender,
             );
-        }
-    }
-
-    fn flush_own_permissions_batch(&mut self, batch: PendingOwnPermissionsBatch) {
-        if self.status != ClientStatus::Disconnected {
-            let changed = batch
-                .initial_values
-                .into_iter()
-                .any(|(id, before)| self.own_permissions.get(&id).copied() != before);
-            if changed {
-                self.dispatch_event(Event::OwnPermissionsChanged);
-            }
-        }
-        for notif in batch.notifications {
-            self.dispatch_event(Event::Notification(notif));
         }
     }
 

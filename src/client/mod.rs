@@ -111,7 +111,6 @@ pub(crate) struct ClientInner {
     pub(crate) reconnect_task: Option<tokio::task::JoinHandle<()>>,
     connect_ctx: Option<WeakConnectContext>,
     pub(crate) cmd_track: CommandTracker,
-    own_permissions: HashMap<u32, i32>,
     pub(crate) ft_track: FileTransferTracker,
     pub(crate) view: Arc<RwLock<ViewStore>>,
     server_properties: Option<HashMap<String, String>>,
@@ -196,7 +195,6 @@ impl ClientInner {
             reconnect_task: None,
             connect_ctx: None,
             cmd_track: CommandTracker::new(),
-            own_permissions: HashMap::new(),
             ft_track: FileTransferTracker::new(),
             view,
             server_properties: None,
@@ -481,10 +479,6 @@ impl ClientInner {
     pub(super) fn reset_session_metadata(&mut self) {
         self.connected_host = None;
         self.server_properties = None;
-        if !self.own_permissions.is_empty() {
-            self.own_permissions.clear();
-            self.dispatch_event(Event::OwnPermissionsChanged);
-        }
     }
 
     pub(crate) fn server_info(&self) -> Option<ServerInfo> {
@@ -895,41 +889,6 @@ impl Client {
     /// Cached virtual server snapshot; `None` when disconnected or before `initserver`.
     pub fn server_info(&self) -> Option<ServerInfo> {
         self.handle.server_info()
-    }
-
-    /// Effective local permissions most recently pushed by the server; `None` when unreported or revoked.
-    pub fn permission_value(&self, permission_id: u32) -> Option<i32> {
-        self.inner
-            .lock()
-            .own_permissions
-            .get(&permission_id)
-            .copied()
-    }
-
-    /// Snapshot of all effective local permissions most recently pushed by the server.
-    pub fn own_permissions(&self) -> HashMap<u32, i32> {
-        self.inner.lock().own_permissions.clone()
-    }
-
-    /// Clear cached effective local permissions and emit [`Event::OwnPermissionsChanged`] if non-empty.
-    pub fn clear_own_permissions(&self) {
-        let sync_delivery = {
-            let mut inner = self.inner.lock();
-            if inner.own_permissions.is_empty() {
-                None
-            } else {
-                inner.own_permissions.clear();
-                if inner.defer_events {
-                    inner
-                        .deferred_events
-                        .push((Event::OwnPermissionsChanged, None));
-                    None
-                } else {
-                    inner.deliver_event(Event::OwnPermissionsChanged)
-                }
-            }
-        };
-        self::events::invoke_sync_delivery(sync_delivery);
     }
 
     /// What this connection has carried so far, per direction and class.

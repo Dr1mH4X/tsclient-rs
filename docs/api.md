@@ -26,7 +26,7 @@ Run `cargo doc --all-features --no-deps --open` or read [`src/lib.rs`](../src/li
 
 - **Middleware routing**: every post-handshake command (`send`, `exec_with_options`, `exec_command`, `exec_command_with_response`, `exec_no_wait`, `core/api/*` helpers, classic and S3 file transfers, streams, OpenProtocol, and `setconnectioninfo`) passes through `ClientOptions.line_middleware` (outermost first), bounded end-to-end by `timeout_ms`, caller `AbortSignal`, and session close. Handshake lines (`clientinitiv`, `clientek`, `clientinit`) and `clientdisconnect` bypass `line_middleware`, matching `teamspeak-js`.
 - **Passwords**: non-empty channel/server passwords are hashed via `hash_password` (SHA-1 + Base64) on `clientMove`, `moveClients`, `verifyServerPassword`, `editServer`, `verifyChannelPassword`, `createChannel`, `editChannel`, and file/directory commands. `Some("")` clears fields on `update_client`, `edit_server`, and `edit_channel`. `update_client` (alias `updateClient`) is typed; `update_client_raw` (alias `updateClientRaw`) takes `&[(&str, &str)]`.
-- **Empty-slice no-ops**: `moveClients`, `kickClients`, `muteClients`, `unmuteClients`, `get_permission_ids_by_name`, and `get_file_infos` return immediately without sending on empty input.
+- **Empty-slice no-ops**: `moveClients`, `kickClients`, `muteClients`, `unmuteClients`, and `get_file_infos` return immediately without sending on empty input.
 - **Error-to-value mappings**: `1028` (`verifyServerPassword`) and `781` (`verifyChannelPassword`) return `Ok(false)`. `1281` (empty result set) returns empty collections for list/find/overview commands (`findChannels` also treats `768`, `findClients` and `get_custom_properties` also treat `512`). `subscribeChannel` returns errors verbatim.
 - **Other quirks**: `banClient` / `add_temp_password` round positive `duration_ms < 1000` up to `1s` (`None` / `Some(0)` ban is permanent). `banadd` requires at least one of `ip`/`name`/`uid`/`mytsid`. `create_channel` and group CRUD fall back to list lookup when the reply lacks the new ID. `send_whisper` rejects invalid IDs or datagrams over `MAX_DATAGRAM_SIZE` without advancing the packet counter.
 
@@ -51,10 +51,9 @@ Run `cargo doc --all-features --no-deps --open` or read [`src/lib.rs`](../src/li
 - `upload_s3_file_stream` / `upload_s3_file_data_stream` stream an `AsyncRead` source with strict exact-byte-count enforcement and no full-file buffering. `download_s3_file_data` sends `Range: bytes=<seek>-` and skips `seek` bytes manually if the server returns `200`. `s3ft_getpresignedurl` places the file entry on the second row (after the first `|`). `s3ft_list_files` decodes `b64_json` and drops invalid ISO timestamps to `None`. Single `delete_s3_file` uses `s3ft_deletefile`; multiple uses `s3ft_deletefiles` with `chid` per line. Icon/avatar HTTP `404` returns `Ok(None)`.
 - **TS6 `6.0.0-beta15+` behavior**: `x-amz-copy-source` is signed for SigV4 (e.g. RustFS). Overwriting without `i_ft_file_delete_power` fails with `2049`; listing without `i_ft_file_browse_power` (or missing channel) and renaming over an existing target without `i_ft_file_delete_power` fail with `2568`; self-rename or Windows-reserved chars (`? * : \ < > " |`) fail with `2054`. On channel 0, uploading an icon before `/icons/` exists alongside other files also requires `i_ft_directory_create_power` (`2049`).
 
-## Query Correlation & Effective Permissions
+## Query Correlation
 
 - `exec_command_with_response` collects inline notifications matching upstream `ResponseSpec` (`own_rows_only`, multi-key `echo_keys`, and generic `correlated` by echo key or `return_code`, including `ends_command` for `s3ft_*`) without swallowing state/group-cache updates.
-- `client.permission_value(permid)` reflects `notifyclientneededpermissions` (`None` if absent/revoked, cleared on disconnect). Never hardcode permission IDs across server versions; query `permissionlist`.
 - `notifystatusfiletransfer` failures during negotiation map to `Error::ServerError`.
 - Only `ErrorCode::ClientIsFlooding` (`524`) with an explicit wait is retried (max 3 retries within the original call deadline); timeouts and waitless rejections never resend.
 
@@ -66,11 +65,6 @@ Run `cargo doc --all-features --no-deps --open` or read [`src/lib.rs`](../src/li
 - `Client::round_trip()` returns `None` while disconnected. `Client::packet_loss()` estimates S2C loss over 60 one-second buckets (`Voice`/`VoiceWhisper`/server `Ping` use reorder grace; keepalives pair `Ping -> Pong`; `Command`/`CommandLow` use the reliable state machine so retransmits do not count as loss).
 - `notifyconnectioninforequest` triggers an automatic `setconnectioninfo` reply and still emits `Event::RawNotification`.
 - Classic wire framing matches `teamspeak-js` (`teamspeak-js/src/file/classic/transfer.ts` and `teamspeak-go/transfer.go`).
-
-## Rust-Side Extensions
-
-- **Own-permissions snapshot, clear & batching**: `client.own_permissions()` returns a snapshot of cached effective local permissions from `notifyclientneededpermissions`, and `client.clear_own_permissions()` clears the cache and emits `Event::OwnPermissionsChanged` when non-empty (releasing the inner lock before synchronous delivery). Contiguous `notifyclientneededpermissions` rows within a command line batch into one `Event::OwnPermissionsChanged` emitted before catch-all `Event::Notification` items only when net values change while the client is not `Disconnected`; moving channels preserves cached values, non-positive or malformed `permid` rows are ignored, absent or empty `permvalue` removes an entry, and malformed non-empty `permvalue` values are ignored without deleting cached entries.
-- **Batch permission ID lookup**: `get_permission_ids_by_name` rejects empty or whitespace-only names before sending; when parsing reply rows, it skips rows with empty/whitespace `permsid` (preserving non-empty names verbatim) or non-positive/malformed `permid`.
 
 ## Optional Modules
 

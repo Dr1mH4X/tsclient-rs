@@ -448,7 +448,6 @@ pub enum Event {
     ClientChatComposing(ClientChatComposingEvent),
     ClientChatClosed(ClientChatClosedEvent),
     Poked(PokeEvent),
-    OwnPermissionsChanged,
     VoiceData(VoiceData),
     Connected(ConnectedEvent),
     Disconnected(DisconnectedEvent),
@@ -499,7 +498,6 @@ impl Event {
             Self::Disconnected(_) => Some(EventName::Disconnected),
             Self::Kicked(_) => Some(EventName::Kicked),
             Self::ServerInfoUpdated(_)
-            | Self::OwnPermissionsChanged
             | Self::RawNotification { .. }
             | Self::NotificationOverflow { .. } => None,
         }

@@ -92,19 +92,6 @@ impl ListenerEntry {
     }
 }
 
-pub(super) fn invoke_sync_delivery(
-    delivery: Option<(Vec<ListenerEntry>, Event, Option<watch::Sender<bool>>)>,
-) {
-    if let Some((handlers, event, done)) = delivery {
-        for entry in handlers {
-            entry.invoke(event.clone());
-        }
-        if let Some(tx) = done {
-            let _ = tx.send(true);
-        }
-    }
-}
-
 struct OrderedDelivery {
     handlers: Vec<ListenerEntry>,
     event: Event,
@@ -573,7 +560,6 @@ pub(super) struct EventHandlers {
     pub(super) client_chat_composing: Vec<ListenerEntry>,
     pub(super) client_chat_closed: Vec<ListenerEntry>,
     pub(super) poked: Vec<ListenerEntry>,
-    pub(super) own_permissions_changed: Vec<ListenerEntry>,
     pub(super) voice_data: Vec<SerialEventHandler>,
     pub(super) voice_iterators: Vec<ListenerEntry>,
     pub(super) connected: Vec<ListenerEntry>,
@@ -611,7 +597,6 @@ impl EventHandlers {
             client_chat_composing: Vec::new(),
             client_chat_closed: Vec::new(),
             poked: Vec::new(),
-            own_permissions_changed: Vec::new(),
             voice_data: Vec::new(),
             voice_iterators: Vec::new(),
             connected: Vec::new(),
@@ -620,16 +605,6 @@ impl EventHandlers {
             plugin_command: Vec::new(),
             notification: Vec::new(),
             raw_notification: Vec::new(),
-        }
-    }
-
-    fn alloc_entry(&mut self, handler: EventHandler) -> ListenerEntry {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        ListenerEntry {
-            id,
-            removed: Arc::new(AtomicBool::new(false)),
-            handler,
         }
     }
 
@@ -873,11 +848,6 @@ impl ClientInner {
                 let handlers = self.event_handlers.client_chat_closed.clone();
                 self.ordered_events
                     .enqueue(handlers, Event::ClientChatClosed(evt), None)
-            }
-            Event::OwnPermissionsChanged => {
-                let handlers = self.event_handlers.own_permissions_changed.clone();
-                self.ordered_events
-                    .enqueue(handlers, Event::OwnPermissionsChanged, None)
             }
             Event::Poked(evt) => {
                 let handlers = self.event_handlers.poked.clone();
@@ -1240,13 +1210,6 @@ impl Client {
             signal: signal.cloned(),
             stops,
         }
-    }
-
-    pub fn on_own_permissions_changed(&self, handler: EventHandler) -> &Self {
-        let mut inner = self.inner.lock();
-        let entry = inner.event_handlers.alloc_entry(handler);
-        inner.event_handlers.own_permissions_changed.push(entry);
-        self
     }
 
     pub fn on_text_message(&self, handler: EventHandler) -> &Self {

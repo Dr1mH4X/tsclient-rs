@@ -190,17 +190,6 @@ pub struct PermissionInfo {
     pub description: String,
 }
 
-/// Permission name to numeric id mapping entry (`permidgetbyname`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    any(feature = "open-protocol", feature = "stream", feature = "s3"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
-pub struct PermissionIdMapping {
-    pub name: String,
-    pub id: u32,
-}
-
 /// Effective permission of the current connection (`permget`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
@@ -441,19 +430,13 @@ pub async fn list_permissions(client: &Client) -> Result<Vec<PermissionInfo>, Er
     Ok(parse_permission_list(&rows))
 }
 
-pub(crate) fn build_get_permission_id_by_name_command(name: &str) -> Result<String, Error> {
-    if name.is_empty() {
-        return Err(Error::Teamspeak("a permission name cannot be empty".into()));
-    }
-    Ok(build_command_owned(
-        "permidgetbyname",
-        &[("permsid".into(), name.to_string())],
-    ))
+pub(crate) fn build_get_permission_id_by_name_command(name: &str) -> String {
+    build_command_owned("permidgetbyname", &[("permsid".into(), name.to_string())])
 }
 
 /// Resolve one permission ID by symbolic name (`permidgetbyname`); returns `Ok(None)` when the server sends no row, and errors when the row lacks `permid`.
 pub async fn get_permission_id_by_name(client: &Client, name: &str) -> Result<Option<u32>, Error> {
-    let cmd = build_get_permission_id_by_name_command(name)?;
+    let cmd = build_get_permission_id_by_name_command(name);
     let rows = client
         .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
         .await?;
@@ -465,55 +448,6 @@ pub async fn get_permission_id_by_name(client: &Client, name: &str) -> Result<Op
         .filter(|v| !v.is_empty())
         .ok_or_else(|| Error::NoData(crate::core::errors::NoDataError::new("permidgetbyname")))?;
     Ok(Some(parse_u32_id(raw_id)))
-}
-
-pub(crate) fn build_get_permission_ids_by_name_command<S: AsRef<str>>(
-    names: &[S],
-) -> Result<Option<String>, Error> {
-    if names.is_empty() {
-        return Ok(None);
-    }
-    let mut rows = Vec::with_capacity(names.len());
-    for name in names {
-        let s = name.as_ref();
-        if s.trim().is_empty() {
-            return Err(Error::Teamspeak("a permission name cannot be empty".into()));
-        }
-        rows.push(vec![("permsid".into(), s.to_string())]);
-    }
-    Ok(build_command_rows("permidgetbyname", &[], &rows))
-}
-
-pub(crate) fn parse_permission_id_mappings(
-    rows: &[HashMap<String, String>],
-) -> Vec<PermissionIdMapping> {
-    rows.iter()
-        .filter_map(|row| {
-            let name = row.get("permsid").filter(|raw| !raw.trim().is_empty())?;
-            let id = row
-                .get("permid")
-                .map(|raw| parse_u32_id(raw))
-                .filter(|&id| id > 0)?;
-            Some(PermissionIdMapping {
-                name: name.clone(),
-                id,
-            })
-        })
-        .collect()
-}
-
-/// Resolve several permission IDs by symbolic name (`permidgetbyname` with multiple `|`-encoded rows); an empty list returns an empty list without sending.
-pub async fn get_permission_ids_by_name<S: AsRef<str>>(
-    client: &Client,
-    names: &[S],
-) -> Result<Vec<PermissionIdMapping>, Error> {
-    let Some(cmd) = build_get_permission_ids_by_name_command(names)? else {
-        return Ok(Vec::new());
-    };
-    let rows = client
-        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
-        .await?;
-    Ok(parse_permission_id_mappings(&rows))
 }
 
 pub(crate) fn build_find_permission_command(key: &PermissionKey) -> Result<String, Error> {
@@ -608,11 +542,7 @@ pub async fn get_own_permissions(
             return Err(Error::NoData(
                 crate::core::errors::NoDataError::with_message(
                     "permget",
-                    format!(
-                        "permget answered {} of {} permissions",
-                        rows.len(),
-                        indexes.len()
-                    ),
+                    format!("the server answered {} of {}", rows.len(), indexes.len()),
                 ),
             ));
         }
@@ -1600,8 +1530,16 @@ mod tests {
 
         // ServerQuery permissionlist carries explicit `permid`.
         let sq_list = parse_permission_list(&[
-            row(&[("permid", "1"), ("permname", "a"), ("permdesc", "")]),
-            row(&[("permid", "32769"), ("permname", "b"), ("permdesc", "")]),
+            row(&[
+                ("permid", "1"),
+                ("permname", "b_serverinstance_help_view"),
+                ("permdesc", ""),
+            ]),
+            row(&[
+                ("permid", "32769"),
+                ("permname", "i_needed_modify_power_serverinstance_help_view"),
+                ("permdesc", ""),
+            ]),
         ]);
         assert_eq!(
             sq_list.iter().map(|p| p.id).collect::<Vec<_>>(),
@@ -1686,53 +1624,12 @@ mod tests {
     #[test]
     fn permget_mixed_split_permidgetbyname_and_permreset_encoding() {
         assert_eq!(
-            build_get_permission_id_by_name_command("i_client_talk_power").unwrap(),
+            build_get_permission_id_by_name_command("i_client_talk_power"),
             "permidgetbyname permsid=i_client_talk_power"
         );
-        assert!(build_get_permission_id_by_name_command("").is_err());
-
         assert_eq!(
-            build_get_permission_ids_by_name_command::<&str>(&[]).unwrap(),
-            None
-        );
-        assert_eq!(
-            build_get_permission_ids_by_name_command(&[
-                "i_client_talk_power",
-                "i_client_poke_power",
-            ])
-            .unwrap()
-            .as_deref(),
-            Some("permidgetbyname permsid=i_client_talk_power|permsid=i_client_poke_power")
-        );
-        assert!(build_get_permission_ids_by_name_command(&["ok", ""]).is_err());
-        assert!(build_get_permission_ids_by_name_command(&["ok", "   "]).is_err());
-        assert_eq!(
-            parse_permission_id_mappings(&[
-                row(&[("permsid", "i_client_talk_power"), ("permid", "204")]),
-                row(&[("permsid", "i_client_poke_power"), ("permid", "205")]),
-                row(&[("permsid", " untrimmed_perm "), ("permid", "209")]),
-                row(&[("permsid", ""), ("permid", "206")]),
-                row(&[("permsid", "   "), ("permid", "207")]),
-                row(&[("permsid", "zero_perm"), ("permid", "0")]),
-                row(&[("permsid", "plus_perm"), ("permid", "+5")]),
-                row(&[("permsid", "padded_perm"), ("permid", " 208 ")]),
-                row(&[("permsid", "bad_perm"), ("permid", "abc")]),
-                row(&[("permsid", "missing_perm")]),
-            ]),
-            vec![
-                PermissionIdMapping {
-                    name: "i_client_talk_power".into(),
-                    id: 204,
-                },
-                PermissionIdMapping {
-                    name: "i_client_poke_power".into(),
-                    id: 205,
-                },
-                PermissionIdMapping {
-                    name: " untrimmed_perm ".into(),
-                    id: 209,
-                },
-            ]
+            build_get_permission_id_by_name_command(""),
+            "permidgetbyname permsid="
         );
 
         assert_eq!(
@@ -1756,7 +1653,27 @@ mod tests {
                 value: 75,
             }
         );
-        assert!(parse_own_permission(&row(&[("permid", "204")])).is_err());
+        assert_eq!(
+            parse_own_permission(&row(&[
+                ("permsid", "b_client_ban_list"),
+                ("permid", "9"),
+                ("permvalue", "0"),
+            ]))
+            .unwrap(),
+            OwnPermission {
+                id: 9,
+                name: "b_client_ban_list".into(),
+                value: 0,
+            }
+        );
+        assert!(matches!(
+            parse_own_permission(&row(&[("permid", "204")])),
+            Err(Error::NoData(_))
+        ));
+        assert!(matches!(
+            parse_own_permission(&row(&[("permid", "204"), ("permvalue", "")])),
+            Err(Error::NoData(_))
+        ));
 
         // Single kind -> 1 command; mixed ids and names -> 2 commands preserving indexes.
         assert!(build_get_own_permissions_batches(&[]).unwrap().is_empty());

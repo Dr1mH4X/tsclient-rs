@@ -18,12 +18,12 @@ use crate::core::api::{
     ClientDatabasePageOptions, ClientDatabasePager, ClientPermissionOptions, ClientPermissionValue,
     Complaint, ComplaintListOptions, CustomProperty, CustomPropertyMatch, InstanceSettings,
     LogPage, LogViewOptions, MessageFlags, OfflineMessage, OwnPermission, PagingOptions,
-    PermissionEntry, PermissionIdMapping, PermissionInfo, PermissionKey, PermissionListOptions,
-    PermissionLocation, PermissionOverviewEntry, PermissionValue, PrivilegeKey,
-    PrivilegeKeyOptions, ServerCreated, ServerDeleteOptions, ServerGroupPermissionOptions,
-    ServerGroupPermissionValue, ServerListOptions, ServerSettings, ServerSnapshot,
-    ServerSnapshotDeployOptions, ServerSnapshotOptions, ServerStopOptions, ServerVersion,
-    TempPassword, TempPasswordOptions, VirtualServer, WhoAmI,
+    PermissionEntry, PermissionInfo, PermissionKey, PermissionListOptions, PermissionLocation,
+    PermissionOverviewEntry, PermissionValue, PrivilegeKey, PrivilegeKeyOptions, ServerCreated,
+    ServerDeleteOptions, ServerGroupPermissionOptions, ServerGroupPermissionValue,
+    ServerListOptions, ServerSettings, ServerSnapshot, ServerSnapshotDeployOptions,
+    ServerSnapshotOptions, ServerStopOptions, ServerVersion, TempPassword, TempPasswordOptions,
+    VirtualServer, WhoAmI,
 };
 use crate::core::command::{
     CommandExecutor, CommandLine, CommandOptions, CommandRequest, LineOptions, OnSentCallback,
@@ -969,13 +969,6 @@ impl Client {
 
     pub async fn get_permission_id_by_name(&self, name: &str) -> Result<Option<u32>, Error> {
         crate::core::api::get_permission_id_by_name(self, name).await
-    }
-
-    pub async fn get_permission_ids_by_name<S: AsRef<str>>(
-        &self,
-        names: &[S],
-    ) -> Result<Vec<PermissionIdMapping>, Error> {
-        crate::core::api::get_permission_ids_by_name(self, names).await
     }
 
     pub async fn find_permission(
