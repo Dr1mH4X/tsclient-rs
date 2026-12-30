@@ -14,17 +14,8 @@ use crate::core::reconnect::PartialBackoffPolicy;
 
 use super::events::Event;
 
-/// Legacy raw-string command handler (kept for backward compatibility).
-pub type CommandHandler =
-    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send>> + Send + Sync>;
-
-/// Legacy raw-string command middleware (kept for backward compatibility).
-pub trait CommandMiddleware: Send + Sync {
-    fn wrap(&self, next: CommandHandler) -> CommandHandler;
-}
-
 /// Typed `CommandRequest` handler returning parsed response rows, matching JS `CommandExecutor["send"]`.
-pub type TypedCommandHandler = Arc<
+pub type CommandHandler = Arc<
     dyn Fn(
             CommandRequest,
             Option<CommandOptions>,
@@ -34,9 +25,9 @@ pub type TypedCommandHandler = Arc<
         + Sync,
 >;
 
-/// Typed command middleware wrapping [`TypedCommandHandler`], matching JS `CommandMiddleware`.
-pub trait TypedCommandMiddleware: Send + Sync {
-    fn wrap(&self, next: TypedCommandHandler) -> TypedCommandHandler;
+/// Typed command middleware wrapping [`CommandHandler`], matching JS `CommandMiddleware`.
+pub trait CommandMiddleware: Send + Sync {
+    fn wrap(&self, next: CommandHandler) -> CommandHandler;
 }
 
 /// Encoded wire-line sender returning parsed response rows, matching JS `LineSender`.
@@ -212,18 +203,36 @@ impl fmt::Display for ResolveSource {
     }
 }
 
-#[derive(Debug, Clone)]
+/// An address a server's name resolved to, mirroring JS `ResolvedAddr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedAddr {
     pub addr: String,
-    pub source: String,
-    pub expiry: std::time::Instant,
+    pub source: Option<String>,
+    pub expiry: Option<std::time::Instant>,
 }
 
-#[derive(Debug, Clone)]
+type AbortCallback = Box<dyn FnOnce() + Send + 'static>;
+
+struct AbortListeners {
+    next_id: u64,
+    callbacks: Vec<(u64, AbortCallback)>,
+}
+
+#[derive(Clone)]
 pub struct AbortSignal {
     tx: tokio::sync::watch::Sender<bool>,
     rx: tokio::sync::watch::Receiver<bool>,
     reason: Arc<Mutex<Option<String>>>,
+    listeners: Arc<Mutex<AbortListeners>>,
+}
+
+impl std::fmt::Debug for AbortSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AbortSignal")
+            .field("aborted", &self.is_aborted())
+            .field("reason", &self.reason())
+            .finish()
+    }
 }
 
 impl Default for AbortSignal {
@@ -239,6 +248,10 @@ impl AbortSignal {
             tx,
             rx,
             reason: Arc::new(Mutex::new(None)),
+            listeners: Arc::new(Mutex::new(AbortListeners {
+                next_id: 1,
+                callbacks: Vec::new(),
+            })),
         }
     }
 
@@ -259,18 +272,55 @@ impl AbortSignal {
         let _ = rx.changed().await;
     }
 
+    /// Register a one-shot callback invoked synchronously when this signal aborts.
+    ///
+    /// If already aborted, invokes `cb` immediately and returns `None`.
+    pub(crate) fn register_on_abort(&self, cb: impl FnOnce() + Send + 'static) -> Option<u64> {
+        let mut listeners = self.listeners.lock();
+        if self.is_aborted() {
+            drop(listeners);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
+            return None;
+        }
+        let id = listeners.next_id;
+        listeners.next_id = id.wrapping_add(1);
+        listeners.callbacks.push((id, Box::new(cb)));
+        Some(id)
+    }
+
+    /// Unregister a previously registered abort callback.
+    pub(crate) fn remove_on_abort(&self, id: u64) {
+        self.listeners
+            .lock()
+            .callbacks
+            .retain(|(cid, _)| *cid != id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listener_count(&self) -> usize {
+        self.listeners.lock().callbacks.len()
+    }
+
     pub fn abort(&self) {
-        let _ = self.tx.send(true);
+        let callbacks = {
+            let mut listeners = self.listeners.lock();
+            let _ = self.tx.send(true);
+            std::mem::take(&mut listeners.callbacks)
+        };
+        for (_, cb) in callbacks {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
+        }
     }
 
     /// Abort the signal and attach an explicit reason string.
     pub fn abort_with_reason(&self, reason: impl Into<String>) {
-        let mut guard = self.reason.lock();
-        if guard.is_none() {
-            *guard = Some(reason.into());
+        {
+            let mut guard = self.reason.lock();
+            if guard.is_none() {
+                *guard = Some(reason.into());
+            }
         }
-        drop(guard);
-        let _ = self.tx.send(true);
+        self.abort();
     }
 }
 
@@ -286,50 +336,23 @@ pub trait AddrResolver: Send + Sync {
 /// Custom reconnect retry predicate: `(error, attempt_1_based) -> should_retry`.
 pub type ShouldRetryFn = Arc<dyn Fn(&Error, u32) -> bool + Send + Sync>;
 
-/// Backoff and retry configuration for automatic reconnection after an established session drops.
+/// How a client reconnects after its connection drops.
 ///
-/// Mirrors `teamspeak-js`'s `ReconnectOptions` + `BackoffPolicy`:
-/// default is 1s initial delay, 2.0x factor, 60s max delay, 0.2 jitter, unlimited attempts (`0`).
-#[derive(Clone)]
+/// Mirrors `teamspeak-js`'s `ReconnectOptions`: supplying `Some(ReconnectOptions::default())`
+/// turns reconnecting on with [`crate::core::reconnect::DEFAULT_BACKOFF_POLICY`]; a deliberate
+/// `disconnect()` never reconnects.
+#[derive(Clone, Default)]
 pub struct ReconnectOptions {
-    /// Delay before the first retry attempt in milliseconds (must be > 0). Default: `1_000`.
-    pub initial_delay_ms: u64,
-    /// Ceiling for backoff delay in milliseconds (must be >= `initial_delay_ms`). Default: `60_000`.
-    pub max_delay_ms: u64,
-    /// Exponential backoff multiplier applied after each failed attempt (must be finite and >= 1.0). Default: `2.0`.
-    pub factor: f64,
-    /// Fraction of the computed delay to randomize (`<= 1.0`; `<= 0.0` disables jitter). Default: `0.2`.
-    pub jitter: f64,
-    /// Maximum consecutive reconnect attempts (`0` means never give up). Default: `0`.
-    pub max_attempts: u32,
-    /// Optional JS-style partial backoff policy; when `Some`, overrides the flat delay fields above.
+    /// Tuning for the retry delays; unset fields keep [`crate::core::reconnect::DEFAULT_BACKOFF_POLICY`]'s.
     pub backoff: Option<PartialBackoffPolicy>,
-    /// Optional custom retry predicate `(error, attempt_1_based) -> bool`; defaults to [`crate::default_client_should_retry`].
+    /// Decide whether a given failure is worth retrying `(error, attempt_1_based) -> bool`;
+    /// defaults to [`crate::core::reconnect::default_client_should_retry`].
     pub should_retry: Option<ShouldRetryFn>,
-}
-
-impl Default for ReconnectOptions {
-    fn default() -> Self {
-        Self {
-            initial_delay_ms: crate::core::reconnect::DEFAULT_RECONNECT_INITIAL_DELAY_MS,
-            max_delay_ms: crate::core::reconnect::DEFAULT_RECONNECT_MAX_DELAY_MS,
-            factor: crate::core::reconnect::DEFAULT_RECONNECT_FACTOR,
-            jitter: crate::core::reconnect::DEFAULT_RECONNECT_JITTER,
-            max_attempts: crate::core::reconnect::DEFAULT_RECONNECT_MAX_ATTEMPTS,
-            backoff: None,
-            should_retry: None,
-        }
-    }
 }
 
 impl std::fmt::Debug for ReconnectOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReconnectOptions")
-            .field("initial_delay_ms", &self.initial_delay_ms)
-            .field("max_delay_ms", &self.max_delay_ms)
-            .field("factor", &self.factor)
-            .field("jitter", &self.jitter)
-            .field("max_attempts", &self.max_attempts)
             .field("backoff", &self.backoff)
             .field("should_retry", &self.should_retry.as_ref().map(|_| "<fn>"))
             .finish()
@@ -345,6 +368,12 @@ pub struct DisconnectOptions {
     pub signal: Option<AbortSignal>,
 }
 
+/// Options for `send_voice`, `send_whisper`, and `send_group_whisper` (mirrors JS `VoiceOptions`).
+///
+/// Reserved: has no fields yet.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceOptions {}
+
 pub struct ClientOptions {
     pub logger: Arc<dyn Logger>,
     /// Optional custom UDP socket factory (mirrors JS `ClientOptions.socketFactory`).
@@ -354,10 +383,8 @@ pub struct ClientOptions {
     pub reconnect: Option<ReconnectOptions>,
     /// Optional lifecycle trace hooks (mirrors JS `ClientOptions.trace`).
     pub trace: Option<crate::client::trace::ClientTrace>,
-    /// Legacy raw-string command middlewares.
-    pub command_middleware: Vec<Box<dyn CommandMiddleware>>,
     /// Typed `CommandRequest` middlewares, matching JS `ClientOptions.commandMiddleware`.
-    pub typed_command_middleware: Vec<Box<dyn TypedCommandMiddleware>>,
+    pub command_middleware: Vec<Box<dyn CommandMiddleware>>,
     /// Encoded-line middlewares, matching JS `ClientOptions.lineMiddleware`.
     pub line_middleware: Vec<Box<dyn LineMiddleware>>,
     pub event_middleware: Vec<Box<dyn EventMiddleware>>,
@@ -370,12 +397,6 @@ pub struct ClientOptions {
     pub meta_data: Option<String>,
     /// Structured client version identity (`platform`, `version`, `sign`), matching JS `ClientOptions.version`.
     pub client_version: Option<OwnedClientVersion>,
-    /// Overrides `client_version` in `clientinit`; `None` or empty uses the built-in default.
-    pub version: Option<String>,
-    /// Overrides `client_platform` in `clientinit`; `None` or empty uses the built-in default.
-    pub platform: Option<String>,
-    /// Overrides `client_version_sign` in `clientinit`; `None` or empty uses the built-in default.
-    pub version_sign: Option<String>,
     /// Opt-in TeamSpeak Server Nickname resolution (`named.myteamspeak.com`); defaults to `false`.
     pub nickname_lookup: bool,
 }
@@ -389,7 +410,6 @@ impl Default for ClientOptions {
             reconnect: None,
             trace: None,
             command_middleware: Vec::new(),
-            typed_command_middleware: Vec::new(),
             line_middleware: Vec::new(),
             event_middleware: Vec::new(),
             server_password: None,
@@ -398,9 +418,6 @@ impl Default for ClientOptions {
             privilege_key: None,
             meta_data: None,
             client_version: None,
-            version: None,
-            platform: None,
-            version_sign: None,
             nickname_lookup: false,
         }
     }

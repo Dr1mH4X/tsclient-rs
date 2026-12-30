@@ -52,10 +52,21 @@ pub struct Packet {
     pub received_at: std::time::Instant,
 }
 
+/// Extract the raw 4-bit wire packet type nibble (`0..=15`), including undefined
+/// values `9..=15` read off the wire (mirrors JS `packetTypeOfByte`).
+pub const fn packet_type_raw_of_byte(type_byte: u8) -> u8 {
+    type_byte & 0x0f
+}
+
+/// Extract the raw 4-bit wire packet type nibble from a packet's `type_flagged` byte.
+pub const fn packet_type_raw(p: &Packet) -> u8 {
+    packet_type_raw_of_byte(p.type_flagged)
+}
+
 /// Extract the [`PacketType`] from the low nibble of a wire type byte.
 /// Returns `None` for undefined nibble values `9..=15`.
 pub const fn packet_type_of_byte(type_byte: u8) -> Option<PacketType> {
-    PacketType::from_u8(type_byte & 0x0f)
+    PacketType::from_u8(packet_type_raw_of_byte(type_byte))
 }
 
 /// Extract the [`PacketType`] from a packet's `type_flagged` byte.
@@ -124,6 +135,8 @@ mod tests {
         for (nibble, expected) in valid {
             for flags in [0x00u8, 0x10, 0x20, 0x40, 0x80, 0xf0] {
                 let b = flags | nibble;
+                assert_eq!(packet_type_raw_of_byte(b), nibble);
+                assert_eq!(packet_type_raw(&make_packet(b)), nibble);
                 assert_eq!(packet_type_of_byte(b), Some(expected));
                 assert_eq!(packet_type(&make_packet(b)), Some(expected));
             }
@@ -131,6 +144,8 @@ mod tests {
         for invalid_nibble in 9u8..=15 {
             for flags in [0x00u8, 0x20, 0x80, 0xf0] {
                 let b = flags | invalid_nibble;
+                assert_eq!(packet_type_raw_of_byte(b), invalid_nibble);
+                assert_eq!(packet_type_raw(&make_packet(b)), invalid_nibble);
                 assert_eq!(packet_type_of_byte(b), None);
                 assert_eq!(packet_type(&make_packet(b)), None);
             }

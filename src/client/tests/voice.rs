@@ -11,21 +11,27 @@ use super::harness::make_voice_packet;
 
 #[tokio::test]
 async fn voice_packet_parses_seq_whisper_received_at_and_empty_tail_frame() {
-    let client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "bot".to_string(),
-        ClientOptions::default(),
-    ));
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        )
+        .expect("valid client options"),
+    );
     let sender = client.handler.lock().create_packet_sender();
     client.inner.lock().clid = 99;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    client.on_voice_data(Arc::new(move |ev| {
-        if let Event::VoiceData(vd) = ev {
-            let _ = tx.send(vd);
-        }
-    }));
+    let _ = client.on(
+        EventName::VoiceData,
+        Arc::new(move |ev| {
+            if let Event::VoiceData(vd) = ev {
+                let _ = tx.send(vd);
+            }
+        }),
+    );
 
     let base = std::time::Instant::now();
     let t1 = base + Duration::from_millis(10);
@@ -101,102 +107,145 @@ async fn voice_packet_parses_seq_whisper_received_at_and_empty_tail_frame() {
 }
 
 #[tokio::test]
-async fn voice_data_passes_through_event_middleware() {
-    struct VoiceFilterMiddleware {
-        seen: Arc<Mutex<Vec<u16>>>,
-        client_probe: Arc<Mutex<Option<ClientStatus>>>,
-        client_ref: Arc<Mutex<Option<Arc<Client>>>>,
+async fn voice_data_bypasses_event_middleware_and_skips_when_unlistened() {
+    struct RecordMiddleware {
+        seen: Arc<Mutex<Vec<EventName>>>,
     }
-    impl EventMiddleware for VoiceFilterMiddleware {
+    impl EventMiddleware for RecordMiddleware {
         fn wrap(&self, next: EventHandler) -> EventHandler {
             let seen = Arc::clone(&self.seen);
-            let client_probe = Arc::clone(&self.client_probe);
-            let client_ref = Arc::clone(&self.client_ref);
-            Arc::new(move |ev| match ev {
-                Event::VoiceData(mut vd) => {
-                    if let Some(client) = client_ref.lock().as_ref() {
-                        // Synchronous client APIs lock ClientInner; this must not deadlock.
-                        let _ = client.client_id();
-                        let _ = client.channel_id();
-                        let _ = client.clients();
-                        let _ = client.channels();
-                        *client_probe.lock() = Some(client.status());
-                    }
-                    seen.lock().push(vd.seq);
-                    if vd.seq == 1 {
-                        return;
-                    }
-                    vd.codec = 99;
-                    next(Event::VoiceData(vd));
-                }
-                other => next(other),
+            Arc::new(move |ev| {
+                seen.lock().push(ev.event_name());
+                next(ev);
             })
         }
     }
 
     let mw_seen = Arc::new(Mutex::new(Vec::new()));
-    let client_probe = Arc::new(Mutex::new(None));
-    let client_ref = Arc::new(Mutex::new(None));
     let mut opts = ClientOptions::default();
-    opts.event_middleware.push(Box::new(VoiceFilterMiddleware {
+    opts.event_middleware.push(Box::new(RecordMiddleware {
         seen: Arc::clone(&mw_seen),
-        client_probe: Arc::clone(&client_probe),
-        client_ref: Arc::clone(&client_ref),
     }));
-    let client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "bot".to_string(),
-        opts,
-    ));
-    *client_ref.lock() = Some(Arc::clone(&client));
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            opts,
+        )
+        .expect("valid client options"),
+    );
+    client.inner.lock().crypt.crypto_init_complete = true;
     let sender = client.handler.lock().create_packet_sender();
     let now = std::time::Instant::now();
 
-    // Even before any on_voice_data listener is registered, middleware observes voiceData.
+    // 1. With no VoiceData listener or iterator, even with event_middleware installed, nothing runs.
     client.process_packet_for_test(
         &sender,
         make_voice_packet(PacketType::Voice, 10, 7, 4, &[1], now),
     );
-    assert_eq!(*mw_seen.lock(), vec![10]);
-    assert_eq!(*client_probe.lock(), Some(ClientStatus::Disconnected));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(mw_seen.lock().is_empty());
 
+    // 2. With both on(VoiceData) and events(VoiceData), VoiceData is delivered directly and
+    //    completely bypasses event_middleware.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    client.on_voice_data(Arc::new(move |ev| {
-        if let Event::VoiceData(vd) = ev {
-            let _ = tx.send(vd);
-        }
-    }));
+    let _unsub = client.on(
+        EventName::VoiceData,
+        Arc::new(move |ev| {
+            if let Event::VoiceData(vd) = ev {
+                let _ = tx.send(vd);
+            }
+        }),
+    );
+    let mut iter = client.events(EventName::VoiceData, None);
 
     client.process_packet_for_test(
         &sender,
-        make_voice_packet(PacketType::Voice, 1, 7, 4, &[1], now),
-    );
-    client.process_packet_for_test(
-        &sender,
-        make_voice_packet(PacketType::Voice, 2, 7, 4, &[2], now),
+        make_voice_packet(PacketType::Voice, 2, 7, 4, &[0xaa, 0xbb], now),
     );
 
     let delivered = tokio::time::timeout(Duration::from_secs(1), rx.recv())
         .await
-        .expect("middleware voice event timeout")
+        .expect("voice listener timeout")
         .expect("channel open");
-    tokio::task::yield_now().await;
-    assert!(rx.try_recv().is_err());
     assert_eq!(delivered.seq, 2);
-    assert_eq!(delivered.codec, 99);
-    assert_eq!(*mw_seen.lock(), vec![10, 1, 2]);
-    *client_ref.lock() = None;
+    assert_eq!(delivered.codec, 4);
+    assert_eq!(delivered.data.as_ref(), &[0xaa, 0xbb]);
+
+    let iter_ev = tokio::time::timeout(Duration::from_secs(1), iter.next())
+        .await
+        .expect("voice iterator timeout")
+        .expect("iterator ok")
+        .expect("voice event");
+    assert!(matches!(iter_ev, Event::VoiceData(vd) if vd.seq == 2));
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        mw_seen.lock().is_empty(),
+        "VoiceData must bypass event_middleware completely"
+    );
+
+    // 3. Server events still flow through event_middleware.
+    let (poke_tx, mut poke_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _ = client.on(
+        EventName::Poked,
+        Arc::new(move |ev| {
+            if let Event::Poked(p) = ev {
+                let _ = poke_tx.send(p.message);
+            }
+        }),
+    );
+    client
+        .inner
+        .lock()
+        .handle_command_lines("notifyclientpoke invokerid=3 msg=hi", &sender);
+    let msg = tokio::time::timeout(Duration::from_secs(1), poke_rx.recv())
+        .await
+        .expect("poke timeout")
+        .expect("poke open");
+    assert_eq!(msg, "hi");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        *mw_seen.lock(),
+        vec![EventName::Poked, EventName::Notification]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn voice_data_handlers_run_serially_in_arrival_order_and_drop_oldest_above_256() {
-    let client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "bot".to_string(),
-        ClientOptions::default(),
-    ));
+async fn voice_data_handlers_run_serially_in_arrival_order_and_drop_newest_above_256() {
+    struct CountingWarnLogger {
+        warnings: Arc<Mutex<Vec<String>>>,
+    }
+    impl Logger for CountingWarnLogger {
+        fn debug(&self, _msg: &str, _args: &[&dyn std::fmt::Display]) {}
+        fn info(&self, _msg: &str, _args: &[&dyn std::fmt::Display]) {}
+        fn warn(&self, msg: &str, args: &[&dyn std::fmt::Display]) {
+            let rendered = if args.is_empty() {
+                msg.to_string()
+            } else {
+                format!("{msg}:{}", args[0])
+            };
+            self.warnings.lock().push(rendered);
+        }
+        fn error(&self, _msg: &str, _args: &[&dyn std::fmt::Display]) {}
+    }
+
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions {
+                logger: Arc::new(CountingWarnLogger {
+                    warnings: Arc::clone(&warnings),
+                }),
+                ..ClientOptions::default()
+            },
+        )
+        .expect("valid client options"),
+    );
     let sender = client.handler.lock().create_packet_sender();
     let now = std::time::Instant::now();
 
@@ -215,33 +264,38 @@ async fn voice_data_handlers_run_serially_in_arrival_order_and_drop_oldest_above
     let entered_tx_cb = Arc::clone(&entered_tx);
     let gate_cb = Arc::clone(&gate);
     let done_tx_cb = Arc::clone(&done_tx);
+    // Queue holds up to 257 waiting items (JS drops when `queue.length > 256`).
+    let expected_queued = MAX_QUEUED_SERIAL_EVENTS + 1;
     let total = MAX_QUEUED_SERIAL_EVENTS as u16 + 44;
 
-    client.on_voice_data(Arc::new(move |ev| {
-        if active_cb.swap(true, Ordering::SeqCst) {
-            overlapped_cb.store(true, Ordering::SeqCst);
-        }
-        if let Event::VoiceData(vd) = ev {
-            if vd.seq == 0 {
-                if let Some(tx) = entered_tx_cb.lock().take() {
-                    let _ = tx.send(());
+    let _ = client.on(
+        EventName::VoiceData,
+        Arc::new(move |ev| {
+            if active_cb.swap(true, Ordering::SeqCst) {
+                overlapped_cb.store(true, Ordering::SeqCst);
+            }
+            if let Event::VoiceData(vd) = ev {
+                if vd.seq == 0 {
+                    if let Some(tx) = entered_tx_cb.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    let (lock, cvar) = &*gate_cb;
+                    let mut open = lock.lock();
+                    while !*open {
+                        cvar.wait(&mut open);
+                    }
                 }
-                let (lock, cvar) = &*gate_cb;
-                let mut open = lock.lock();
-                while !*open {
-                    cvar.wait(&mut open);
+                let mut guard = seen_cb.lock();
+                guard.push(vd.seq);
+                if guard.len() == 1 + expected_queued {
+                    if let Some(tx) = done_tx_cb.lock().take() {
+                        let _ = tx.send(());
+                    }
                 }
             }
-            let mut guard = seen_cb.lock();
-            guard.push(vd.seq);
-            if guard.len() == 1 + MAX_QUEUED_SERIAL_EVENTS {
-                if let Some(tx) = done_tx_cb.lock().take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
-        active_cb.store(false, Ordering::SeqCst);
-    }));
+            active_cb.store(false, Ordering::SeqCst);
+        }),
+    );
 
     client.process_packet_for_test(
         &sender,
@@ -276,31 +330,37 @@ async fn voice_data_handlers_run_serially_in_arrival_order_and_drop_oldest_above
 
     assert!(!overlapped.load(Ordering::SeqCst));
     let got = seen.lock();
-    assert_eq!(got.len(), 1 + MAX_QUEUED_SERIAL_EVENTS);
+    assert_eq!(got.len(), 1 + expected_queued);
     assert_eq!(got[0], 0);
-    assert_eq!(got[1], 45);
-    assert_eq!(*got.last().unwrap(), total);
+    assert_eq!(got[1], 1);
+    assert_eq!(*got.last().unwrap(), expected_queued as u16);
     assert!(got[1..].windows(2).all(|w| w[0] + 1 == w[1]));
+    // First drop warned immediately (count 1); remaining drops buffered for the 10s flush timer.
+    assert_eq!(
+        *warnings.lock(),
+        vec!["voice dropped: listeners are not keeping up:1".to_string()]
+    );
 }
 
 #[tokio::test]
 async fn send_voice_validates_connected_state_and_484_byte_frame_limit() {
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
 
     assert!(matches!(
         client.send_voice(vec![1, 2, 3], 4),
-        Err(Error::NotConnected)
+        Err(Error::NotConnected(_))
     ));
 
     client.inner.lock().status = ClientStatus::Connecting;
     assert!(matches!(
         client.send_voice(vec![1, 2, 3], 4),
-        Err(Error::NotConnected)
+        Err(Error::NotConnected(_))
     ));
 
     // Bind a real loopback UDP socket so PacketHandler has a live send_tx.
@@ -320,7 +380,11 @@ async fn send_voice_validates_connected_state_and_484_byte_frame_limit() {
     ));
     assert!(client.send_voice(Vec::new(), 4).is_ok());
     let max_frame = vec![0xcdu8; crate::client::transport::MAX_VOICE_FRAME_SIZE];
-    assert!(client.send_voice(max_frame, 4).is_ok());
+    assert!(
+        client
+            .send_voice_with_options(max_frame, 4, VoiceOptions::default())
+            .is_ok()
+    );
 
     client.handler.lock().close();
 }
@@ -328,20 +392,25 @@ async fn send_voice_validates_connected_state_and_484_byte_frame_limit() {
 #[tokio::test]
 async fn voice_data_session_increments_across_reconnects() {
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     assert_eq!(client.session(), 0);
     let sender = client.handler.lock().create_packet_sender();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    client.on_voice_data(Arc::new(move |ev| {
-        if let Event::VoiceData(vd) = ev {
-            let _ = tx.send((vd.session, vd.client_id, vd.seq));
-        }
-    }));
+    let _ = client.on(
+        EventName::VoiceData,
+        Arc::new(move |ev| {
+            if let Event::VoiceData(vd) = ev {
+                let _ = tx.send((vd.session, vd.client_id, vd.seq));
+            }
+        }),
+    );
 
+    client.enter_connecting_for_test();
     client.mark_connected();
     assert_eq!(client.session(), 1);
     client.process_packet_for_test(
@@ -362,6 +431,7 @@ async fn voice_data_session_increments_across_reconnects() {
     assert_eq!(first, (1, 7, 10));
 
     client.inner.lock().handle_connection_closed(None);
+    client.enter_connecting_for_test();
     client.mark_connected();
     assert_eq!(client.session(), 2);
     client.process_packet_for_test(
@@ -388,16 +458,17 @@ async fn client_and_handle_send_whisper_and_group_whisper_enforce_state_and_targ
     let sink_addr = sink.local_addr().unwrap().to_string();
 
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         sink_addr.clone(),
         "Bot".to_string(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
 
     // 1. Disconnected client/handle rejects whisper and group whisper with NotConnected (even for empty targets).
     assert!(matches!(
         client.send_whisper(&[1, 2, 3], &WhisperTargets::default(), 5),
-        Err(Error::NotConnected)
+        Err(Error::NotConnected(_))
     ));
     assert!(matches!(
         client.send_group_whisper(
@@ -405,19 +476,20 @@ async fn client_and_handle_send_whisper_and_group_whisper_enforce_state_and_targ
             GroupWhisperTarget::all_clients(GroupWhisperScope::AllChannels),
             5
         ),
-        Err(Error::NotConnected)
+        Err(Error::NotConnected(_))
     ));
     assert!(matches!(
         client
             .handle
             .send_whisper(&[1], &WhisperTargets::clients(vec![7]), 5),
-        Err(Error::NotConnected)
+        Err(Error::NotConnected(_))
     ));
 
     // 2. Connect UDP socket and mark connected to inspect transmitted wire datagrams on loopback.
     let socket = PacketHandler::bind_socket(&sink_addr).await.unwrap();
     client.handler.lock().start_with_socket(socket);
     client.handler.lock().set_client_id(0x0042);
+    client.enter_connecting_for_test();
     client.mark_connected();
 
     // Discard initial Init1 packet emitted by start_with_socket.
@@ -427,15 +499,16 @@ async fn client_and_handle_send_whisper_and_group_whisper_enforce_state_and_targ
         .expect("init1 packet timeout")
         .unwrap();
 
-    // Direct whisper via Client (channels + clients).
+    // Direct whisper via Client (channels + clients) with VoiceOptions.
     client
-        .send_whisper(
+        .send_whisper_with_options(
             &[0xde, 0xad],
             &WhisperTargets {
                 clients: vec![7],
                 channels: vec![12],
             },
             4,
+            VoiceOptions::default(),
         )
         .unwrap();
     let (n1, _) = tokio::time::timeout(Duration::from_secs(1), sink.recv_from(&mut buf))
@@ -469,7 +542,7 @@ async fn client_and_handle_send_whisper_and_group_whisper_enforce_state_and_targ
     );
     assert!(
         client
-            .send_group_whisper(
+            .send_group_whisper_with_options(
                 &[1],
                 GroupWhisperTarget {
                     target_type: GroupWhisperType::AllClients,
@@ -477,6 +550,7 @@ async fn client_and_handle_send_whisper_and_group_whisper_enforce_state_and_targ
                     target_id: Some(9),
                 },
                 5,
+                VoiceOptions::default(),
             )
             .is_err()
     );

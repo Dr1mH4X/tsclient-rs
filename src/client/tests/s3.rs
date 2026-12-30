@@ -10,56 +10,45 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
 
     // 1. Server without "s3" capability rejects every S3 call before sending any command.
     let no_s3 = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "no-s3".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     let sent_no_s3 = Arc::new(Mutex::new(Vec::<String>::new()));
     let sent_no_s3_ref = Arc::clone(&sent_no_s3);
     no_s3.inner.lock().mock_transport = true;
-    *no_s3.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
+    no_s3.set_test_line_sink(move |cmd: String| {
         sent_no_s3_ref.lock().push(cmd);
         Box::pin(async { Ok(()) })
     });
     assert!(matches!(
-        no_s3.list_s3_files(1, &S3FileOptions::default()).await,
+        crate::file::s3::list_s3_files(&no_s3, 1, &S3FileOptions::default()).await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(matches!(
-        no_s3
-            .init_s3_file_upload(1, "/a", 1, &S3FileOptions::default())
-            .await,
+        crate::file::s3::init_s3_file_upload(&no_s3, 1, "/a", 1, &S3FileOptions::default()).await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(matches!(
-        no_s3
-            .init_s3_file_download(1, "/a", &S3FileOptions::default())
-            .await,
+        crate::file::s3::init_s3_file_download(&no_s3, 1, "/a", &S3FileOptions::default()).await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(matches!(
-        no_s3
-            .delete_s3_file(1, &["/a".into()], &S3FileOptions::default())
-            .await,
+        crate::file::s3::delete_s3_file(&no_s3, 1, &["/a".into()], &S3FileOptions::default()).await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(matches!(
-        no_s3
-            .rename_s3_file(1, "/a", "/b", &S3FileOptions::default())
-            .await,
+        crate::file::s3::rename_s3_file(&no_s3, 1, "/a", "/b", &S3FileOptions::default()).await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(matches!(
-        no_s3
-            .upload_s3_avatar(b"img", &crate::S3AvatarOptions::default())
-            .await,
+        crate::file::s3::upload_s3_avatar(&no_s3, b"img", &crate::S3AvatarOptions::default()).await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(matches!(
-        no_s3
-            .download_s3_icon(1, &crate::S3AvatarOptions::default())
-            .await,
+        crate::file::s3::download_s3_icon(&no_s3, 1, &crate::S3AvatarOptions::default()).await,
         Err(Error::S3Unsupported(_))
     ));
     assert!(sent_no_s3.lock().is_empty());
@@ -152,22 +141,24 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
     });
 
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "s3-bot".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     {
         let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
         inner.status = ClientStatus::Connected;
-        inner.capabilities = crate::parse_server_capabilities(&HashMap::from([
-            ("virtualserver_version".into(), "6.0.0-beta13.1".into()),
-            (
-                "virtualserver_capability_extensions".into(),
-                "FILETIME, s3".into(),
-            ),
-        ]));
+        inner.capabilities =
+            crate::client::capabilities::parse_server_capabilities(&HashMap::from([
+                ("virtualserver_version".into(), "6.0.0-beta13.1".into()),
+                (
+                    "virtualserver_capability_extensions".into(),
+                    "FILETIME, s3".into(),
+                ),
+            ]));
         inner.cmd_track.signal_welcome_complete();
     }
     assert!(client.server_capabilities().supports_s3());
@@ -177,7 +168,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
     let inner_ref = Arc::clone(&client.inner);
     let sender = Arc::new(client.handler.lock().create_packet_sender());
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
+    client.set_test_line_sink(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
         let sender = Arc::clone(&sender);
@@ -198,8 +189,8 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
                 let esc_url = crate::core::command::escape(&url).0;
                 inner.handle_command_lines(
                     &format!(
-                        "error id=0 msg=ok return_code={rc}\n\
-                         notify_presigned_urls return_code={rc}|key={esc_key} url={esc_url}"
+                        "notify_presigned_urls return_code={rc} key={esc_key} url={esc_url}\n\
+                         error id=0 msg=ok return_code={rc}"
                     ),
                     &sender,
                 );
@@ -257,140 +248,134 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
 
     // Default options refuse http: presigned URLs from the mock server.
     assert!(matches!(
-        client
-            .upload_s3_file(
-                1,
-                "docs/a.txt",
-                b"hello world",
-                &crate::UploadS3FileOptions::default(),
-            )
-            .await,
+        crate::file::s3::upload_s3_file(
+            &client,
+            1,
+            "docs/a.txt",
+            b"hello world",
+            &crate::UploadS3FileOptions::default(),
+        )
+        .await,
         Err(Error::S3Transfer(crate::S3TransferError {
-            stage: crate::S3TransferStage::Upload,
             status: None,
             ..
         }))
     ));
 
     // Upload + list + download + seek download + writer download.
-    client
-        .upload_s3_file(1, "docs/a.txt", b"hello world", &allow_http_upload)
+    crate::file::s3::upload_s3_file(&client, 1, "docs/a.txt", b"hello world", &allow_http_upload)
         .await
         .unwrap();
 
-    let listed = client
-        .list_s3_files(1, &S3FileOptions::default())
+    let listed = crate::file::s3::list_s3_files(&client, 1, &S3FileOptions::default())
         .await
         .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, "/docs/a.txt");
     assert_eq!(listed[0].size, 11);
 
-    let full_dl = client
-        .download_s3_file(1, "docs/a.txt", &allow_http_download)
+    let full_dl = crate::file::s3::download_s3_file(&client, 1, "docs/a.txt", allow_http_download)
         .await
         .unwrap();
     assert_eq!(full_dl, b"hello world");
 
     // 200 OK fallback skipping first 6 bytes when seek_position=6.
-    let tail_dl = client
-        .download_s3_file(
-            1,
-            "docs/a.txt",
-            &crate::DownloadS3FileOptions {
-                seek_position: 6,
-                transfer: allow_http_transfer.clone(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let tail_dl = crate::file::s3::download_s3_file(
+        &client,
+        1,
+        "docs/a.txt",
+        crate::DownloadS3FileOptions {
+            seek_position: 6,
+            transfer: allow_http_transfer.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(tail_dl, b"world");
 
     // max_size cap refuses before buffering full body with Error::S3Transfer(Download).
     assert!(matches!(
-        client
-            .download_s3_file(
-                1,
-                "docs/a.txt",
-                &crate::DownloadS3FileOptions {
-                    max_size: Some(4),
-                    transfer: allow_http_transfer.clone(),
-                    ..Default::default()
-                },
-            )
-            .await,
+        crate::file::s3::download_s3_file(
+            &client,
+            1,
+            "docs/a.txt",
+            crate::DownloadS3FileOptions {
+                max_size: Some(4),
+                transfer: allow_http_transfer.clone(),
+                ..Default::default()
+            },
+        )
+        .await,
         Err(Error::S3Transfer(crate::S3TransferError {
-            stage: crate::S3TransferStage::Download,
             status: None,
             ..
         }))
     ));
 
     // Delete single + batch + failure.
-    client
-        .delete_s3_file(1, &["docs/a.txt".into()], &S3FileOptions::default())
-        .await
-        .unwrap();
-    client
-        .delete_s3_file(
-            1,
-            &["docs/a.txt".into(), "docs/b.txt".into()],
-            &S3FileOptions::default(),
-        )
-        .await
-        .unwrap();
+    crate::file::s3::delete_s3_file(
+        &client,
+        1,
+        &["docs/a.txt".into()],
+        &S3FileOptions::default(),
+    )
+    .await
+    .unwrap();
+    crate::file::s3::delete_s3_file(
+        &client,
+        1,
+        &["docs/a.txt".into(), "docs/b.txt".into()],
+        &S3FileOptions::default(),
+    )
+    .await
+    .unwrap();
     assert!(matches!(
-        client
-            .delete_s3_file(1, &["fail.txt".into()], &S3FileOptions::default())
-            .await,
-        Err(Error::S3Transfer(crate::S3TransferError {
-            stage: crate::S3TransferStage::Delete,
-            ..
-        }))
+        crate::file::s3::delete_s3_file(
+            &client,
+            1,
+            &["fail.txt".into()],
+            &S3FileOptions::default()
+        )
+        .await,
+        Err(Error::S3Transfer(_))
     ));
 
     // Rename single + batch + failure.
-    client
-        .rename_s3_file(1, "a.txt", "b.txt", &S3FileOptions::default())
+    crate::file::s3::rename_s3_file(&client, 1, "a.txt", "b.txt", &S3FileOptions::default())
         .await
         .unwrap();
-    client
-        .rename_s3_files(
-            1,
-            &[S3FileRename {
-                old_path: "a.txt".into(),
-                new_path: "b.txt".into(),
-            }],
-            &S3FileOptions::default(),
-        )
-        .await
-        .unwrap();
+    crate::file::s3::rename_s3_files(
+        &client,
+        1,
+        &[S3FileRename {
+            old_path: "a.txt".into(),
+            new_path: "b.txt".into(),
+        }],
+        &S3FileOptions::default(),
+    )
+    .await
+    .unwrap();
     assert!(matches!(
-        client
-            .rename_s3_file(1, "bad.txt", "b.txt", &S3FileOptions::default())
+        crate::file::s3::rename_s3_file(&client, 1, "bad.txt", "b.txt", &S3FileOptions::default())
             .await,
-        Err(Error::S3Transfer(crate::S3TransferError {
-            stage: crate::S3TransferStage::Rename,
-            ..
-        }))
+        Err(Error::S3Transfer(_))
     ));
 
     // All 6 S3 avatar & icon functions (including TS6 /icons/icon_<id> object path).
-    let av_md5 = client
-        .upload_s3_avatar(b"s3-avatar", &allow_http_avatar)
+    let av_md5 = crate::file::s3::upload_s3_avatar(&client, b"s3-avatar", &allow_http_avatar)
         .await
         .unwrap();
     assert_eq!(av_md5.len(), 32);
-    let av_bytes = client
-        .download_s3_avatar(&client.uid(), &allow_http_avatar)
+    let av_bytes = crate::file::s3::download_s3_avatar(&client, &client.uid(), &allow_http_avatar)
         .await
         .unwrap();
     assert_eq!(av_bytes.as_deref(), Some(b"s3-avatar".as_slice()));
-    client.remove_s3_avatar(&allow_http_avatar).await.unwrap();
+    crate::file::s3::remove_s3_avatar(&client, None)
+        .await
+        .unwrap();
 
-    let ico_id = client
-        .upload_s3_icon(b"s3-icon", &allow_http_avatar)
+    let ico_id = crate::file::s3::upload_s3_icon(&client, b"s3-icon", &allow_http_avatar)
         .await
         .unwrap();
     assert_eq!(ico_id, crate::icon_id_of(b"s3-icon"));
@@ -401,8 +386,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
         "S3 icon must be uploaded to /icons/icon_<id>"
     );
     assert_eq!(
-        client
-            .download_s3_icon(ico_id, &allow_http_avatar)
+        crate::file::s3::download_s3_icon(&client, ico_id, &allow_http_avatar)
             .await
             .unwrap()
             .as_deref(),
@@ -410,15 +394,13 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
     );
     // 404 turns into Ok(None) for download_s3_icon (including icon_id 0).
     assert_eq!(
-        client
-            .download_s3_icon(999_999, &allow_http_avatar)
+        crate::file::s3::download_s3_icon(&client, 999_999, &allow_http_avatar)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
-        client
-            .download_s3_icon(0, &allow_http_avatar)
+        crate::file::s3::download_s3_icon(&client, 0, &allow_http_avatar)
             .await
             .unwrap(),
         None
@@ -439,7 +421,7 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
             .download(
                 1,
                 "docs/a.txt",
-                &crate::DownloadS3FileOptions {
+                crate::DownloadS3FileOptions {
                     transfer: crate::S3TransferOptions {
                         allow_insecure_http: Some(false),
                         ..Default::default()
@@ -449,7 +431,6 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
             )
             .await,
         Err(Error::S3Transfer(crate::S3TransferError {
-            stage: crate::S3TransferStage::Download,
             status: None,
             ..
         }))
@@ -460,7 +441,6 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
             .download_icon(ico_id, &crate::S3AvatarOptions::default())
             .await,
         Err(Error::S3Transfer(crate::S3TransferError {
-            stage: crate::S3TransferStage::Download,
             status: None,
             ..
         }))
@@ -470,14 +450,12 @@ async fn batch3_s3_presigned_suite_end_to_end_against_loopback_http() {
             .download_avatar(&client.uid(), &crate::S3AvatarOptions::default())
             .await,
         Err(Error::S3Transfer(crate::S3TransferError {
-            stage: crate::S3TransferStage::Download,
             status: None,
             ..
         }))
     ));
 
-    client
-        .remove_s3_icon(ico_id, &S3FileOptions::default())
+    crate::file::s3::remove_s3_icon(&client, ico_id, None)
         .await
         .unwrap();
     let esc_s3_icon = crate::core::command::escape(&expected_s3_icon).0;

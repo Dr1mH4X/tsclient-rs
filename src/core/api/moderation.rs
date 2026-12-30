@@ -1,36 +1,36 @@
-//! Ban & moderation APIs — mirrors `teamspeak-js/src/core/api/moderation.ts`.
+//! Ban, complaint, offline/text message, and server log APIs
+//! — mirrors `teamspeak-js/src/core/api/moderation.ts`.
 
 use std::collections::HashMap;
 
-use crate::Client;
-use crate::Error;
-use crate::ErrorCode;
-use crate::core::command::{build_command_ordered, build_command_owned, build_command_rows};
+use super::send_list;
+use crate::core::command::request::{CommandExecutor, CommandOptions, CommandRequest, ParamValue};
+use crate::core::command_name::CommandName;
+use crate::core::errors::{Error, NoDataError};
 use crate::core::helpers;
 use crate::core::types::{
     BanAddOptions, BanClientOptions, BanClientsOptions, BanCriteria, BanEntry, BanListOptions,
-    LogLevel,
+    LogLevel, TextMessageTarget,
 };
-
-use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS};
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
     value.filter(|s| !s.is_empty())
 }
 
-fn push_ban_time_and_reason(
-    params: &mut Vec<(String, String)>,
+fn with_ban_time_and_reason(
+    mut req: CommandRequest,
     duration_ms: Option<u64>,
     reason: Option<&str>,
-) {
+) -> CommandRequest {
     if let Some(ms) = duration_ms
         && ms > 0
     {
-        params.push(("time".into(), helpers::to_wire_seconds(ms).to_string()));
+        req = req.param("time", helpers::to_wire_seconds(ms));
     }
     if let Some(r) = non_empty(reason) {
-        params.push(("banreason".into(), r.to_string()));
+        req = req.param("banreason", r);
     }
+    req
 }
 
 pub(crate) fn parse_ban_ids(rows: &[HashMap<String, String>]) -> Vec<u64> {
@@ -55,91 +55,77 @@ pub(crate) fn parse_ban_entry(row: &HashMap<String, String>) -> BanEntry {
         invoker_name: get("invokername").to_string(),
         invoker_uid: get("invokeruid").to_string(),
         reason: get("reason").to_string(),
-        enforcements: helpers::parse_u64_num(get("enforcements")),
+        enforcements: helpers::parse_js_u64_num(get("enforcements")),
     }
 }
 
-pub(crate) fn build_ban_client_command(clid: i32, options: &BanClientOptions) -> String {
-    let mut params: Vec<(String, String)> = vec![("clid".into(), clid.to_string())];
-    push_ban_time_and_reason(&mut params, options.duration_ms, options.reason.as_deref());
-    build_command_owned("banclient", &params)
-}
+// ---- Bans ------------------------------------------------------------------
 
 /// Ban one online client (`banclient`); returns every `banid` the server reports (usually empty on the voice protocol).
-pub async fn ban_client(
-    client: &Client,
+pub async fn ban_client<C: CommandExecutor + ?Sized>(
+    client: &C,
     clid: i32,
     options: &BanClientOptions,
+    cmd_options: Option<&CommandOptions>,
 ) -> Result<Vec<u64>, Error> {
-    let cmd = build_ban_client_command(clid, options);
-    let rows = client
-        .exec_command_with_response(&cmd, CMD_TIMEOUT_MS)
-        .await?;
+    let req = with_ban_time_and_reason(
+        CommandRequest::named(CommandName::BanClient).param("clid", clid),
+        options.duration_ms,
+        options.reason.as_deref(),
+    );
+    let rows = client.send(req, cmd_options.cloned()).await?;
     Ok(parse_ban_ids(&rows))
-}
-
-pub(crate) fn build_ban_clients_command(
-    client_ids: &[i32],
-    options: &BanClientsOptions,
-) -> Option<String> {
-    if client_ids.is_empty() {
-        return None;
-    }
-    let mut common: Vec<(String, String)> = Vec::new();
-    if options.continue_on_error {
-        common.push(("-continueonerror".into(), String::new()));
-    }
-    push_ban_time_and_reason(&mut common, options.duration_ms, options.reason.as_deref());
-    let rows: Vec<Vec<(String, String)>> = client_ids
-        .iter()
-        .map(|clid| vec![("clid".into(), clid.to_string())])
-        .collect();
-    build_command_rows("banclient", &common, &rows)
 }
 
 /// Ban several online clients (`banclient`); an empty list returns an empty list without sending.
-pub async fn ban_clients(
-    client: &Client,
+pub async fn ban_clients<C: CommandExecutor + ?Sized>(
+    client: &C,
     client_ids: &[i32],
     options: &BanClientsOptions,
+    cmd_options: Option<&CommandOptions>,
 ) -> Result<Vec<u64>, Error> {
-    let Some(cmd) = build_ban_clients_command(client_ids, options) else {
+    if client_ids.is_empty() {
         return Ok(Vec::new());
-    };
-    let rows = client
-        .exec_command_with_response(&cmd, CMD_TIMEOUT_MS)
-        .await?;
+    }
+    let req = with_ban_time_and_reason(
+        CommandRequest::named(CommandName::BanClient)
+            .flag("-continueonerror", options.continue_on_error),
+        options.duration_ms,
+        options.reason.as_deref(),
+    )
+    .with_rows(
+        client_ids
+            .iter()
+            .map(|&clid| vec![("clid".into(), ParamValue::from(clid))])
+            .collect(),
+    );
+    let rows = client.send(req, cmd_options.cloned()).await?;
     Ok(parse_ban_ids(&rows))
 }
 
-pub(crate) fn build_list_bans_command(options: BanListOptions) -> String {
-    let mut params: Vec<(String, String)> = Vec::new();
+/// List server ban entries (`banlist`) with paging via `start` / `limit`; an empty result (1281) returns an empty list.
+pub async fn list_bans<C: CommandExecutor + ?Sized>(
+    client: &C,
+    options: BanListOptions,
+    cmd_options: Option<&CommandOptions>,
+) -> Result<Vec<BanEntry>, Error> {
+    let mut req = CommandRequest::named(CommandName::BanList);
     if let Some(start) = options.start {
-        params.push(("start".into(), start.to_string()));
+        req = req.param("start", start);
     }
     if let Some(limit) = options.limit {
-        params.push(("duration".into(), limit.to_string()));
+        req = req.param("duration", limit);
     }
-    build_command_owned("banlist", &params)
-}
-
-/// List server ban entries (`banlist`) with paging via `start` / `limit`; an empty result (1281) returns an empty list.
-pub async fn list_bans(client: &Client, options: BanListOptions) -> Result<Vec<BanEntry>, Error> {
-    let cmd = build_list_bans_command(options);
-    let data = match client
-        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
-            return Ok(Vec::new());
-        }
-        Err(err) => return Err(err),
-    };
+    let data = send_list(client, req, cmd_options.cloned()).await?;
     Ok(data.iter().map(parse_ban_entry).collect())
 }
 
-pub(crate) fn build_find_bans_command(criteria: &BanCriteria) -> Result<String, Error> {
+/// Find matching ban rules by `ip` / `name` / `uid` / `mytsid` (`banfind`, TS6); at least one non-empty criterion is required, 1281 returns an empty list.
+pub async fn find_bans<C: CommandExecutor + ?Sized>(
+    client: &C,
+    criteria: &BanCriteria,
+    cmd_options: Option<&CommandOptions>,
+) -> Result<Vec<BanEntry>, Error> {
     let ip = non_empty(criteria.ip.as_deref());
     let name = non_empty(criteria.name.as_deref());
     let uid = non_empty(criteria.uid.as_deref());
@@ -149,39 +135,32 @@ pub(crate) fn build_find_bans_command(criteria: &BanCriteria) -> Result<String, 
             "finding a ban needs an ip, a name, a uid or a mytsid".into(),
         ));
     }
-    let mut params: Vec<(String, String)> = Vec::new();
+    let mut req = CommandRequest::named(CommandName::BanFind);
     if let Some(v) = ip {
-        params.push(("ip".into(), v.to_string()));
+        req = req.param("ip", v);
     }
     if let Some(v) = name {
-        params.push(("name".into(), v.to_string()));
+        req = req.param("name", v);
     }
     if let Some(v) = uid {
-        params.push(("uid".into(), v.to_string()));
+        req = req.param("uid", v);
     }
     if let Some(v) = mytsid {
-        params.push(("mytsid".into(), v.to_string()));
+        req = req.param("mytsid", v);
     }
-    Ok(build_command_owned("banfind", &params))
-}
-
-/// Find matching ban rules by `ip` / `name` / `uid` / `mytsid` (`banfind`, TS6); at least one non-empty criterion is required, 1281 returns an empty list.
-pub async fn find_bans(client: &Client, criteria: &BanCriteria) -> Result<Vec<BanEntry>, Error> {
-    let cmd = build_find_bans_command(criteria)?;
-    let data = match client
-        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
-            return Ok(Vec::new());
-        }
-        Err(err) => return Err(err),
-    };
+    let data = send_list(client, req, cmd_options.cloned()).await?;
     Ok(data.iter().map(parse_ban_entry).collect())
 }
 
-pub(crate) fn build_add_ban_command(ban: &BanAddOptions) -> Result<String, Error> {
+/// Add a ban rule (`banadd`), requiring at least one of `ip` / `name` / `uid` / `mytsid`.
+///
+/// Inspects `rows[0].get("banid")` strictly (aligned with `teamspeak-js`): returns `Ok(None)`
+/// when the first row is absent or lacks `banid`, and `Ok(Some(parse_u64(raw)))` when present.
+pub async fn add_ban<C: CommandExecutor + ?Sized>(
+    client: &C,
+    ban: &BanAddOptions,
+    cmd_options: Option<&CommandOptions>,
+) -> Result<Option<u64>, Error> {
     let ip = non_empty(ban.ip.as_deref());
     let name = non_empty(ban.name.as_deref());
     let uid = non_empty(ban.uid.as_deref());
@@ -191,56 +170,56 @@ pub(crate) fn build_add_ban_command(ban: &BanAddOptions) -> Result<String, Error
             "a ban needs an ip, a name, a uid or a mytsid to match".into(),
         ));
     }
-    let mut params: Vec<(String, String)> = Vec::new();
+    let mut req = CommandRequest::named(CommandName::BanAdd);
     if let Some(v) = ip {
-        params.push(("ip".into(), v.to_string()));
+        req = req.param("ip", v);
     }
     if let Some(v) = name {
-        params.push(("name".into(), v.to_string()));
+        req = req.param("name", v);
     }
     if let Some(v) = uid {
-        params.push(("uid".into(), v.to_string()));
+        req = req.param("uid", v);
     }
     if let Some(v) = mytsid {
-        params.push(("mytsid".into(), v.to_string()));
+        req = req.param("mytsid", v);
     }
     if let Some(v) = non_empty(ban.last_nickname.as_deref()) {
-        params.push(("lastnickname".into(), v.to_string()));
+        req = req.param("lastnickname", v);
     }
     if let Some(v) = non_empty(ban.reason.as_deref()) {
-        params.push(("banreason".into(), v.to_string()));
+        req = req.param("banreason", v);
     }
     if let Some(ms) = ban.duration_ms
         && ms > 0
     {
-        params.push(("time".into(), helpers::to_wire_seconds(ms).to_string()));
+        req = req.param("time", helpers::to_wire_seconds(ms));
     }
-    Ok(build_command_owned("banadd", &params))
-}
-
-/// Add a ban rule (`banadd`), requiring at least one of `ip` / `name` / `uid` / `mytsid`;
-/// returns `Ok(Some(id))` when the server reports a `banid`, and `Ok(None)` when the voice protocol sends no reply (aligned with `teamspeak-js`).
-pub async fn add_ban(client: &Client, ban: &BanAddOptions) -> Result<Option<u64>, Error> {
-    let cmd = build_add_ban_command(ban)?;
-    let rows = client
-        .exec_command_with_response(&cmd, CMD_TIMEOUT_MS)
-        .await?;
-    Ok(parse_ban_ids(&rows).into_iter().next())
-}
-
-pub(crate) fn build_delete_ban_command(ban_id: u64) -> String {
-    build_command_ordered("bandel", &[("banid", &ban_id.to_string())])
+    let rows = client.send(req, cmd_options.cloned()).await?;
+    Ok(rows
+        .first()
+        .and_then(|row| row.get("banid"))
+        .map(|raw| helpers::parse_u64(raw)))
 }
 
 /// Delete one ban rule (`bandel`).
-pub async fn delete_ban(client: &Client, ban_id: u64) -> Result<(), Error> {
-    let cmd = build_delete_ban_command(ban_id);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+pub async fn delete_ban<C: CommandExecutor + ?Sized>(
+    client: &C,
+    ban_id: u64,
+    options: Option<&CommandOptions>,
+) -> Result<(), Error> {
+    let req = CommandRequest::named(CommandName::BanDel).param("banid", ban_id);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 /// Delete every ban rule on the server (`bandelall`).
-pub async fn delete_all_bans(client: &Client) -> Result<(), Error> {
-    client.exec_command("bandelall", CMD_TIMEOUT_MS).await
+pub async fn delete_all_bans<C: CommandExecutor + ?Sized>(
+    client: &C,
+    options: Option<&CommandOptions>,
+) -> Result<(), Error> {
+    let req = CommandRequest::named(CommandName::BanDelAll);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 // ---- Complaints ------------------------------------------------------------
@@ -283,89 +262,60 @@ pub(crate) fn parse_complaint(row: &HashMap<String, String>) -> Complaint {
     }
 }
 
-pub(crate) fn build_list_complaints_command(options: ComplaintListOptions) -> String {
-    let mut params: Vec<(String, String)> = Vec::new();
+/// List server complaint records (`complainlist`) with optional `target_client_db_id` filtering; 1281 returns an empty list.
+pub async fn list_complaints<C: CommandExecutor + ?Sized>(
+    client: &C,
+    options: ComplaintListOptions,
+    cmd_options: Option<&CommandOptions>,
+) -> Result<Vec<Complaint>, Error> {
+    let mut req = CommandRequest::named(CommandName::ComplainList);
     if let Some(target) = options.target_client_db_id
         && target > 0
     {
-        params.push(("tcldbid".into(), target.to_string()));
+        req = req.param("tcldbid", target);
     }
-    build_command_owned("complainlist", &params)
-}
-
-/// List server complaint records (`complainlist`) with optional `target_client_db_id` filtering; 1281 returns an empty list.
-pub async fn list_complaints(
-    client: &Client,
-    options: ComplaintListOptions,
-) -> Result<Vec<Complaint>, Error> {
-    let cmd = build_list_complaints_command(options);
-    let rows = match client
-        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
-            return Ok(Vec::new());
-        }
-        Err(err) => return Err(err),
-    };
+    let rows = send_list(client, req, cmd_options.cloned()).await?;
     Ok(rows.iter().map(parse_complaint).collect())
 }
 
-pub(crate) fn build_add_complaint_command(target_client_db_id: u64, message: &str) -> String {
-    build_command_ordered(
-        "complainadd",
-        &[
-            ("tcldbid", &target_client_db_id.to_string()),
-            ("message", message),
-        ],
-    )
-}
-
 /// File a complaint against a client (`complainadd`).
-pub async fn add_complaint(
-    client: &Client,
+pub async fn add_complaint<C: CommandExecutor + ?Sized>(
+    client: &C,
     target_client_db_id: u64,
     message: &str,
+    options: Option<&CommandOptions>,
 ) -> Result<(), Error> {
-    let cmd = build_add_complaint_command(target_client_db_id, message);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
-}
-
-pub(crate) fn build_delete_complaint_command(
-    target_client_db_id: u64,
-    from_client_db_id: u64,
-) -> String {
-    build_command_ordered(
-        "complaindel",
-        &[
-            ("tcldbid", &target_client_db_id.to_string()),
-            ("fcldbid", &from_client_db_id.to_string()),
-        ],
-    )
+    let req = CommandRequest::named(CommandName::ComplainAdd)
+        .param("tcldbid", target_client_db_id)
+        .param("message", message);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 /// Withdraw one complaint (`complaindel`).
-pub async fn delete_complaint(
-    client: &Client,
+pub async fn delete_complaint<C: CommandExecutor + ?Sized>(
+    client: &C,
     target_client_db_id: u64,
     from_client_db_id: u64,
+    options: Option<&CommandOptions>,
 ) -> Result<(), Error> {
-    let cmd = build_delete_complaint_command(target_client_db_id, from_client_db_id);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
-}
-
-pub(crate) fn build_delete_all_complaints_command(target_client_db_id: u64) -> String {
-    build_command_ordered(
-        "complaindelall",
-        &[("tcldbid", &target_client_db_id.to_string())],
-    )
+    let req = CommandRequest::named(CommandName::ComplainDel)
+        .param("tcldbid", target_client_db_id)
+        .param("fcldbid", from_client_db_id);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 /// Clear every complaint against a client (`complaindelall`).
-pub async fn delete_all_complaints(client: &Client, target_client_db_id: u64) -> Result<(), Error> {
-    let cmd = build_delete_all_complaints_command(target_client_db_id);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+pub async fn delete_all_complaints<C: CommandExecutor + ?Sized>(
+    client: &C,
+    target_client_db_id: u64,
+    options: Option<&CommandOptions>,
+) -> Result<(), Error> {
+    let req =
+        CommandRequest::named(CommandName::ComplainDelAll).param("tcldbid", target_client_db_id);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 // ---- Offline messages ------------------------------------------------------
@@ -404,93 +354,118 @@ pub(crate) fn parse_offline_message(row: &HashMap<String, String>) -> OfflineMes
         subject: get("subject").to_string(),
         message: get("message").to_string(),
         sent_at_ms: crate::client::view::parse_timestamp_ms(get("timestamp")),
-        is_read: helpers::parse_i10(get("flag_read")) != 0,
+        is_read: helpers::parse_js_bool(get("flag_read")),
     }
 }
 
 /// List message summaries in the current client's offline mailbox (`messagelist`); 1281 returns an empty list.
-pub async fn list_messages(client: &Client) -> Result<Vec<OfflineMessage>, Error> {
-    let rows = match client
-        .exec_command_with_response("messagelist", QUERY_TIMEOUT_MS)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
-            return Ok(Vec::new());
-        }
-        Err(err) => return Err(err),
-    };
+pub async fn list_messages<C: CommandExecutor + ?Sized>(
+    client: &C,
+    options: Option<&CommandOptions>,
+) -> Result<Vec<OfflineMessage>, Error> {
+    let req = CommandRequest::named(CommandName::MessageList);
+    let rows = send_list(client, req, options.cloned()).await?;
     Ok(rows.iter().map(parse_offline_message).collect())
 }
 
-pub(crate) fn build_get_message_command(message_id: u64) -> String {
-    build_command_ordered("messageget", &[("msgid", &message_id.to_string())])
-}
-
 /// Read one offline message and its body (`messageget`).
-pub async fn get_message(client: &Client, message_id: u64) -> Result<OfflineMessage, Error> {
-    let cmd = build_get_message_command(message_id);
-    let rows = client
-        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
-        .await?;
+pub async fn get_message<C: CommandExecutor + ?Sized>(
+    client: &C,
+    message_id: u64,
+    options: Option<&CommandOptions>,
+) -> Result<OfflineMessage, Error> {
+    let req = CommandRequest::named(CommandName::MessageGet).param("msgid", message_id);
+    let rows = client.send(req, options.cloned()).await?;
     let first = rows
         .first()
-        .ok_or_else(|| Error::NoData(crate::core::errors::NoDataError::new("messageget")))?;
+        .ok_or_else(|| Error::NoData(NoDataError::new("messageget")))?;
     let mut msg = parse_offline_message(first);
     msg.id = message_id;
     Ok(msg)
 }
 
-pub(crate) fn build_send_offline_message_command(
-    uid: &str,
-    subject: &str,
-    message: &str,
-) -> String {
-    build_command_ordered(
-        "messageadd",
-        &[("cluid", uid), ("subject", subject), ("message", message)],
-    )
-}
-
 /// Deliver an offline message by recipient UID (`messageadd`).
-pub async fn send_offline_message(
-    client: &Client,
+pub async fn send_offline_message<C: CommandExecutor + ?Sized>(
+    client: &C,
     uid: &str,
     subject: &str,
     message: &str,
+    options: Option<&CommandOptions>,
 ) -> Result<(), Error> {
-    let cmd = build_send_offline_message_command(uid, subject, message);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
-}
-
-pub(crate) fn build_delete_message_command(message_id: u64) -> String {
-    build_command_ordered("messagedel", &[("msgid", &message_id.to_string())])
+    let req = CommandRequest::named(CommandName::MessageAdd)
+        .param("cluid", uid)
+        .param("subject", subject)
+        .param("message", message);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 /// Delete one offline message (`messagedel`).
-pub async fn delete_message(client: &Client, message_id: u64) -> Result<(), Error> {
-    let cmd = build_delete_message_command(message_id);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
-}
-
-pub(crate) fn build_update_message_flag_command(message_id: u64, flags: MessageFlags) -> String {
-    build_command_ordered(
-        "messageupdateflag",
-        &[
-            ("msgid", &message_id.to_string()),
-            ("flag", if flags.read { "1" } else { "0" }),
-        ],
-    )
+pub async fn delete_message<C: CommandExecutor + ?Sized>(
+    client: &C,
+    message_id: u64,
+    options: Option<&CommandOptions>,
+) -> Result<(), Error> {
+    let req = CommandRequest::named(CommandName::MessageDel).param("msgid", message_id);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 /// Update an offline message's read state (`messageupdateflag`).
-pub async fn update_message_flag(
-    client: &Client,
+pub async fn update_message_flag<C: CommandExecutor + ?Sized>(
+    client: &C,
     message_id: u64,
     flags: MessageFlags,
+    options: Option<&CommandOptions>,
 ) -> Result<(), Error> {
-    let cmd = build_update_message_flag_command(message_id, flags);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+    let req = CommandRequest::named(CommandName::MessageUpdateFlag)
+        .param("msgid", message_id)
+        .param("flag", flags.read);
+    client.send(req, options.cloned()).await?;
+    Ok(())
+}
+
+// ---- Text messages ---------------------------------------------------------
+
+/// Send a private text message (`sendtextmessage targetmode=1 target=<clid> msg=...`).
+pub async fn send_private_message<C: CommandExecutor + ?Sized>(
+    client: &C,
+    clid: i32,
+    message: &str,
+    options: Option<&CommandOptions>,
+) -> Result<(), Error> {
+    let req = CommandRequest::named(CommandName::SendTextMessage)
+        .param("targetmode", TextMessageTarget::Client as i32)
+        .param("target", clid)
+        .param("msg", message);
+    client.send(req, options.cloned()).await?;
+    Ok(())
+}
+
+/// Send a channel text message (`sendtextmessage targetmode=2 msg=...`, no `target`).
+pub async fn send_channel_message<C: CommandExecutor + ?Sized>(
+    client: &C,
+    message: &str,
+    options: Option<&CommandOptions>,
+) -> Result<(), Error> {
+    let req = CommandRequest::named(CommandName::SendTextMessage)
+        .param("targetmode", TextMessageTarget::Channel as i32)
+        .param("msg", message);
+    client.send(req, options.cloned()).await?;
+    Ok(())
+}
+
+/// Send a server-wide text message (`sendtextmessage targetmode=3 msg=...`, no `target`).
+pub async fn send_server_message<C: CommandExecutor + ?Sized>(
+    client: &C,
+    message: &str,
+    options: Option<&CommandOptions>,
+) -> Result<(), Error> {
+    let req = CommandRequest::named(CommandName::SendTextMessage)
+        .param("targetmode", TextMessageTarget::Server as i32)
+        .param("msg", message);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 // ---- Server log ------------------------------------------------------------
@@ -524,31 +499,10 @@ pub struct LogViewOptions {
     pub begin_pos: Option<u64>,
 }
 
-pub(crate) fn build_view_log_command(options: LogViewOptions) -> String {
-    let mut params: Vec<(String, String)> = Vec::new();
-    if let Some(lines) = options.lines
-        && lines > 0
-    {
-        params.push(("lines".into(), lines.to_string()));
-    }
-    params.push((
-        "reverse".into(),
-        if options.reverse { "1" } else { "0" }.to_string(),
-    ));
-    params.push((
-        "instance".into(),
-        if options.instance { "1" } else { "0" }.to_string(),
-    ));
-    if let Some(begin_pos) = options.begin_pos {
-        params.push(("begin_pos".into(), begin_pos.to_string()));
-    }
-    build_command_owned("logview", &params)
-}
-
 pub(crate) fn parse_log_page(rows: &[HashMap<String, String>]) -> Result<LogPage, Error> {
     let first = rows
         .first()
-        .ok_or_else(|| Error::NoData(crate::core::errors::NoDataError::new("logview")))?;
+        .ok_or_else(|| Error::NoData(NoDataError::new("logview")))?;
     let mut lines: Vec<String> = rows.iter().filter_map(|r| r.get("l").cloned()).collect();
     if lines.is_empty()
         && let Some(joined) = first.get("log").filter(|s| !s.is_empty())
@@ -557,176 +511,224 @@ pub(crate) fn parse_log_page(rows: &[HashMap<String, String>]) -> Result<LogPage
     }
     Ok(LogPage {
         lines,
-        last_position: helpers::parse_u64_num(
+        last_position: helpers::parse_js_u64_num(
             first.get("last_pos").map(String::as_str).unwrap_or(""),
         ),
-        file_size: helpers::parse_u64_num(first.get("file_size").map(String::as_str).unwrap_or("")),
+        file_size: helpers::parse_js_u64_num(
+            first.get("file_size").map(String::as_str).unwrap_or(""),
+        ),
     })
 }
 
-/// Read one page of the server log (`logview`); 1281 returns an empty [`LogPage`].
-pub async fn view_log(client: &Client, options: LogViewOptions) -> Result<LogPage, Error> {
-    let cmd = build_view_log_command(options);
-    let rows = match client
-        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
-        .await
+/// Read one page of the server log (`logview`). Server errors (including `1281`) propagate directly.
+pub async fn view_log<C: CommandExecutor + ?Sized>(
+    client: &C,
+    options: LogViewOptions,
+    cmd_options: Option<&CommandOptions>,
+) -> Result<LogPage, Error> {
+    let mut req = CommandRequest::named(CommandName::LogView);
+    if let Some(lines) = options.lines
+        && lines > 0
     {
-        Ok(rows) => rows,
-        Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
-            return Ok(LogPage::default());
-        }
-        Err(err) => return Err(err),
-    };
+        req = req.param("lines", lines);
+    }
+    req = req
+        .param("reverse", options.reverse)
+        .param("instance", options.instance);
+    if let Some(begin_pos) = options.begin_pos {
+        req = req.param("begin_pos", begin_pos);
+    }
+    let rows = client.send(req, cmd_options.cloned()).await?;
     parse_log_page(&rows)
 }
 
-pub(crate) fn build_add_log_command(level: LogLevel, message: &str) -> String {
-    let lvl = (level as i32).to_string();
-    build_command_ordered("logadd", &[("loglevel", lvl.as_str()), ("logmsg", message)])
-}
-
 /// Append a custom entry to the server log (`logadd`).
-pub async fn add_log(client: &Client, level: LogLevel, message: &str) -> Result<(), Error> {
-    let cmd = build_add_log_command(level, message);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+pub async fn add_log<C: CommandExecutor + ?Sized>(
+    client: &C,
+    level: LogLevel,
+    message: &str,
+    options: Option<&CommandOptions>,
+) -> Result<(), Error> {
+    let req = CommandRequest::named(CommandName::LogAdd)
+        .param("loglevel", level as i32)
+        .param("logmsg", message);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use crate::core::errors::ErrorCode;
+
     use super::*;
+    use crate::core::command::encode_request;
 
-    #[test]
-    fn ban_client_and_ban_clients_encode_duration_reason_and_continue_on_error() {
-        assert_eq!(
-            build_ban_client_command(5, &BanClientOptions::default()),
-            "banclient clid=5"
-        );
-        assert_eq!(
-            build_ban_client_command(
-                5,
-                &BanClientOptions {
-                    duration_ms: Some(200),
-                    reason: Some(String::new()),
-                }
-            ),
-            "banclient clid=5 time=1"
-        );
-        assert_eq!(
-            build_ban_client_command(
-                5,
-                &BanClientOptions {
-                    duration_ms: Some(0), // permanent omits time
-                    reason: Some("bad actor".into()),
-                }
-            ),
-            "banclient clid=5 banreason=bad\\sactor"
+    type MockReply = Result<Vec<HashMap<String, String>>, Error>;
+
+    struct RecordingExec {
+        lines: Mutex<Vec<String>>,
+        seen_options: Mutex<Vec<Option<CommandOptions>>>,
+        responses: Mutex<VecDeque<MockReply>>,
+    }
+
+    impl RecordingExec {
+        fn new(responses: Vec<Result<Vec<HashMap<String, String>>, Error>>) -> Self {
+            Self {
+                lines: Mutex::new(Vec::new()),
+                seen_options: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses.into()),
+            }
+        }
+
+        fn empty() -> Self {
+            Self::new(Vec::new())
+        }
+
+        fn refusing(code: u32) -> Self {
+            Self::new(vec![Err(Error::ServerError {
+                code,
+                server_message: "refused".into(),
+                extra_message: None,
+                failed_permission_id: None,
+                failed_permission: None,
+            })])
+        }
+
+        fn sent(&self) -> Vec<String> {
+            self.lines.lock().unwrap().clone()
+        }
+
+        fn last_options(&self) -> Option<CommandOptions> {
+            self.seen_options.lock().unwrap().last().cloned().flatten()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CommandExecutor for RecordingExec {
+        async fn send(
+            &self,
+            request: CommandRequest,
+            options: Option<CommandOptions>,
+        ) -> Result<Vec<HashMap<String, String>>, Error> {
+            let line = encode_request(&request, |s| s.to_string())?;
+            self.lines.lock().unwrap().push(line);
+            self.seen_options.lock().unwrap().push(options);
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        }
+    }
+
+    fn row(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn ban_client_and_ban_clients_encode_wire_and_parse_ids() {
+        let exec = RecordingExec::new(vec![
+            Ok(vec![
+                row(&[("banid", "11")]),
+                row(&[("other", "x")]),
+                row(&[("banid", "12")]),
+            ]),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(vec![row(&[("banid", "20")]), row(&[("banid", "")])]),
+            Ok(Vec::new()),
+        ]);
+
+        let ids = ban_client(&exec, 5, &BanClientOptions::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(ids, vec![11, 12]);
+
+        let opts = CommandOptions {
+            timeout_ms: Some(4321),
+            ..CommandOptions::default()
+        };
+        ban_client(
+            &exec,
+            5,
+            &BanClientOptions {
+                duration_ms: Some(200),
+                reason: Some(String::new()),
+            },
+            Some(&opts),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exec.last_options().and_then(|o| o.timeout_ms), Some(4321));
+
+        ban_client(
+            &exec,
+            5,
+            &BanClientOptions {
+                duration_ms: Some(0),
+                reason: Some("bad actor".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Empty client_ids sends nothing.
+        assert!(
+            ban_clients(&exec, &[], &BanClientsOptions::default(), None)
+                .await
+                .unwrap()
+                .is_empty()
         );
 
+        let batch_ids = ban_clients(
+            &exec,
+            &[5, 6, 7],
+            &BanClientsOptions {
+                duration_ms: Some(30_000),
+                reason: Some("x".into()),
+                continue_on_error: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch_ids, vec![20]);
+
+        ban_clients(
+            &exec,
+            &[5],
+            &BanClientsOptions {
+                duration_ms: None,
+                reason: None,
+                continue_on_error: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
         assert_eq!(
-            build_ban_clients_command(&[], &BanClientsOptions::default()),
-            None
-        );
-        assert_eq!(
-            build_ban_clients_command(
-                &[5, 6, 7],
-                &BanClientsOptions {
-                    duration_ms: Some(30_000),
-                    reason: Some("x".into()),
-                    continue_on_error: false,
-                }
-            )
-            .as_deref(),
-            Some("banclient time=30 banreason=x clid=5|clid=6|clid=7")
-        );
-        assert_eq!(
-            build_ban_clients_command(
-                &[5],
-                &BanClientsOptions {
-                    duration_ms: None,
-                    reason: None,
-                    continue_on_error: true,
-                }
-            )
-            .as_deref(),
-            Some("banclient -continueonerror clid=5")
+            exec.sent(),
+            vec![
+                "banclient clid=5",
+                "banclient clid=5 time=1",
+                "banclient clid=5 banreason=bad\\sactor",
+                "banclient time=30 banreason=x clid=5|clid=6|clid=7",
+                "banclient -continueonerror clid=5",
+            ]
         );
     }
 
-    #[test]
-    fn list_find_add_and_delete_ban_validation_and_encoding() {
-        assert_eq!(
-            build_list_bans_command(BanListOptions::default()),
-            "banlist"
-        );
-        assert_eq!(
-            build_list_bans_command(BanListOptions {
-                start: Some(1),
-                limit: Some(25),
-            }),
-            "banlist start=1 duration=25"
-        );
-
-        assert!(build_find_bans_command(&BanCriteria::default()).is_err());
-        assert!(
-            build_find_bans_command(&BanCriteria {
-                ip: Some(String::new()),
-                ..BanCriteria::default()
-            })
-            .is_err()
-        );
-        assert_eq!(
-            build_find_bans_command(&BanCriteria {
-                ip: Some("1.2.3.4".into()),
-                name: Some(String::new()),
-                ..BanCriteria::default()
-            })
-            .unwrap(),
-            "banfind ip=1.2.3.4"
-        );
-        assert_eq!(
-            build_find_bans_command(&BanCriteria {
-                mytsid: Some("AAA=".into()),
-                ..BanCriteria::default()
-            })
-            .unwrap(),
-            "banfind mytsid=AAA="
-        );
-
-        assert!(build_add_ban_command(&BanAddOptions::default()).is_err());
-        assert!(
-            build_add_ban_command(&BanAddOptions {
-                last_nickname: Some("ln".into()),
-                reason: Some("spam".into()),
-                ..BanAddOptions::default()
-            })
-            .is_err()
-        );
-        assert_eq!(
-            build_add_ban_command(&BanAddOptions {
-                name: Some("troll".into()),
-                ip: Some(String::new()),
-                uid: Some(String::new()),
-                duration_ms: Some(60_000),
-                ..BanAddOptions::default()
-            })
-            .unwrap(),
-            "banadd name=troll time=60"
-        );
-        assert_eq!(
-            build_add_ban_command(&BanAddOptions {
-                uid: Some("zzz".into()),
-                last_nickname: Some("ln".into()),
-                ..BanAddOptions::default()
-            })
-            .unwrap(),
-            "banadd uid=zzz lastnickname=ln"
-        );
-        assert_eq!(build_delete_ban_command(42), "bandel banid=42");
-    }
-
-    #[test]
-    fn parse_ban_entry_and_ban_ids() {
-        let row: HashMap<String, String> = [
+    #[tokio::test]
+    async fn list_find_delete_bans_handle_empty_and_validation() {
+        let ban_row = row(&[
             ("banid", "3"),
             ("ip", "1.2.3.4"),
             ("name", ""),
@@ -740,15 +742,30 @@ mod tests {
             ("invokeruid", "serveradmin"),
             ("reason", "spam"),
             ("enforcements", "2"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+        ]);
 
-        let entry = parse_ban_entry(&row);
+        let exec = RecordingExec::new(vec![
+            Ok(vec![ban_row.clone()]),
+            Ok(Vec::new()),
+            Ok(vec![ban_row]),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+        ]);
+
+        let bans = list_bans(
+            &exec,
+            BanListOptions {
+                start: Some(1),
+                limit: Some(25),
+            },
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            entry,
-            BanEntry {
+            bans,
+            vec![BanEntry {
                 id: 3,
                 ip: "1.2.3.4".into(),
                 name: String::new(),
@@ -762,150 +779,390 @@ mod tests {
                 invoker_uid: "serveradmin".into(),
                 reason: "spam".into(),
                 enforcements: 2,
-            }
+            }]
         );
 
+        list_bans(&exec, BanListOptions::default(), None)
+            .await
+            .unwrap();
+
+        assert!(
+            find_bans(&exec, &BanCriteria::default(), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            find_bans(
+                &exec,
+                &BanCriteria {
+                    ip: Some(String::new()),
+                    ..BanCriteria::default()
+                },
+                None,
+            )
+            .await
+            .is_err()
+        );
+
+        let found = find_bans(
+            &exec,
+            &BanCriteria {
+                ip: Some("1.2.3.4".into()),
+                name: Some(String::new()),
+                ..BanCriteria::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, 3);
+
+        find_bans(
+            &exec,
+            &BanCriteria {
+                mytsid: Some("AAA=".into()),
+                ..BanCriteria::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        delete_ban(&exec, 42, None).await.unwrap();
+        delete_all_bans(&exec, None).await.unwrap();
+
         assert_eq!(
-            parse_ban_ids(&[
-                HashMap::from([("banid".to_string(), "11".to_string())]),
-                HashMap::from([("other".to_string(), "x".to_string())]),
-                HashMap::from([("banid".to_string(), "12".to_string())]),
-            ]),
-            vec![11, 12]
+            exec.sent(),
+            vec![
+                "banlist start=1 duration=25",
+                "banlist",
+                "banfind ip=1.2.3.4",
+                "banfind mytsid=AAA=",
+                "bandel banid=42",
+                "bandelall",
+            ]
+        );
+
+        // 1281 maps to empty list for list_bans and find_bans; other errors propagate.
+        assert!(
+            list_bans(
+                &RecordingExec::refusing(ErrorCode::DatabaseEmptyResult.code()),
+                BanListOptions::default(),
+                None,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            find_bans(
+                &RecordingExec::refusing(ErrorCode::DatabaseEmptyResult.code()),
+                &BanCriteria {
+                    ip: Some("1.2.3.4".into()),
+                    ..BanCriteria::default()
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            list_bans(
+                &RecordingExec::refusing(ErrorCode::PermissionsClientInsufficient.code()),
+                BanListOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .is_server_error_code(ErrorCode::PermissionsClientInsufficient)
         );
     }
 
-    #[test]
-    fn offline_messages_complaints_and_log_encoding_and_parsing() {
-        // Offline messages
-        assert_eq!(build_get_message_command(9), "messageget msgid=9");
-        assert_eq!(
-            build_send_offline_message_command("IsrCF7/88rjdAJVDF1E5cqlQRDY=", "hi", "hello there"),
-            "messageadd cluid=IsrCF7\\/88rjdAJVDF1E5cqlQRDY= subject=hi message=hello\\sthere"
+    #[tokio::test]
+    async fn add_ban_reads_rows_zero_strictly_matching_js() {
+        let exec = RecordingExec::new(vec![
+            // Row 0 has banid="42" -> Some(42)
+            Ok(vec![row(&[("banid", "42")])]),
+            // Row 0 has banid="" -> Some(0) (key present, matching JS big({ banid: "" }, "banid") === 0n)
+            Ok(vec![row(&[("banid", "")])]),
+            // Row 0 lacks banid even though row 1 has it -> None (never scans past rows[0])
+            Ok(vec![row(&[("other", "1")]), row(&[("banid", "99")])]),
+            // Empty rows (voice protocol) -> None
+            Ok(Vec::new()),
+        ]);
+
+        assert!(
+            add_ban(&exec, &BanAddOptions::default(), None)
+                .await
+                .is_err()
         );
-        assert_eq!(build_delete_message_command(9), "messagedel msgid=9");
-        assert_eq!(
-            build_update_message_flag_command(3, MessageFlags { read: true }),
-            "messageupdateflag msgid=3 flag=1"
-        );
-        assert_eq!(
-            build_update_message_flag_command(3, MessageFlags { read: false }),
-            "messageupdateflag msgid=3 flag=0"
+        assert!(
+            add_ban(
+                &exec,
+                &BanAddOptions {
+                    last_nickname: Some("ln".into()),
+                    reason: Some("spam".into()),
+                    ..BanAddOptions::default()
+                },
+                None,
+            )
+            .await
+            .is_err()
         );
 
-        let msg_row: HashMap<String, String> = [
-            ("msgid", "12"),
-            ("cluid", "sender="),
-            ("subject", "Hello"),
-            ("message", "Body text"),
-            ("timestamp", "1700000000"),
-            ("flag_read", "1"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-        assert_eq!(
-            parse_offline_message(&msg_row),
-            OfflineMessage {
-                id: 12,
-                uid: "sender=".into(),
-                subject: "Hello".into(),
-                message: "Body text".into(),
-                sent_at_ms: Some(1_700_000_000_000),
-                is_read: true,
-            }
-        );
+        let id1 = add_ban(
+            &exec,
+            &BanAddOptions {
+                name: Some("troll".into()),
+                ip: Some(String::new()),
+                uid: Some(String::new()),
+                duration_ms: Some(60_000),
+                ..BanAddOptions::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(id1, Some(42));
 
-        // Complaints
-        assert_eq!(
-            build_list_complaints_command(ComplaintListOptions::default()),
-            "complainlist"
-        );
-        assert_eq!(
-            build_list_complaints_command(ComplaintListOptions {
-                target_client_db_id: Some(0),
-            }),
-            "complainlist"
-        );
-        assert_eq!(
-            build_list_complaints_command(ComplaintListOptions {
-                target_client_db_id: Some(7),
-            }),
-            "complainlist tcldbid=7"
-        );
-        assert_eq!(
-            build_add_complaint_command(7, "rude behavior"),
-            "complainadd tcldbid=7 message=rude\\sbehavior"
-        );
-        assert_eq!(
-            build_delete_complaint_command(7, 3),
-            "complaindel tcldbid=7 fcldbid=3"
-        );
-        assert_eq!(
-            build_delete_all_complaints_command(7),
-            "complaindelall tcldbid=7"
-        );
+        let id2 = add_ban(
+            &exec,
+            &BanAddOptions {
+                uid: Some("zzz".into()),
+                last_nickname: Some("ln".into()),
+                ..BanAddOptions::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(id2, Some(0));
 
-        let complain_row: HashMap<String, String> = [
+        let id3 = add_ban(
+            &exec,
+            &BanAddOptions {
+                ip: Some("1.2.3.4".into()),
+                ..BanAddOptions::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(id3, None);
+
+        let id4 = add_ban(
+            &exec,
+            &BanAddOptions {
+                mytsid: Some("AAA=".into()),
+                ..BanAddOptions::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(id4, None);
+
+        assert_eq!(
+            exec.sent(),
+            vec![
+                "banadd name=troll time=60",
+                "banadd uid=zzz lastnickname=ln",
+                "banadd ip=1.2.3.4",
+                "banadd mytsid=AAA=",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn complaints_offline_messages_and_text_messages_encode_and_parse() {
+        let complain_row = row(&[
             ("tcldbid", "7"),
             ("tname", "Target"),
             ("fcldbid", "3"),
             ("fname", "Reporter"),
             ("message", "spam"),
             ("timestamp", "1700001234"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+        ]);
+        let msg_row = row(&[
+            ("msgid", "12"),
+            ("cluid", "sender="),
+            ("subject", "Hello"),
+            ("message", "Body text"),
+            ("timestamp", "1700000000"),
+            ("flag_read", "0.5"),
+        ]);
+
+        let exec = RecordingExec::new(vec![
+            Ok(vec![complain_row]),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(vec![msg_row.clone()]),
+            Ok(vec![msg_row]),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+        ]);
+
+        let comps = list_complaints(&exec, ComplaintListOptions::default(), None)
+            .await
+            .unwrap();
         assert_eq!(
-            parse_complaint(&complain_row),
-            Complaint {
+            comps,
+            vec![Complaint {
                 target_database_id: 7,
                 target_name: "Target".into(),
                 from_database_id: 3,
                 from_name: "Reporter".into(),
                 message: "spam".into(),
                 created_at_ms: Some(1_700_001_234_000),
-            }
+            }]
         );
-
-        // Server log
-        assert_eq!(
-            build_view_log_command(LogViewOptions::default()),
-            "logview reverse=0 instance=0"
-        );
-        assert_eq!(
-            build_view_log_command(LogViewOptions {
-                lines: Some(0),
-                reverse: false,
-                instance: true,
-                begin_pos: None,
-            }),
-            "logview reverse=0 instance=1"
-        );
-        assert_eq!(
-            build_view_log_command(LogViewOptions {
-                lines: Some(2),
-                reverse: true,
-                instance: false,
-                begin_pos: Some(0),
-            }),
-            "logview lines=2 reverse=1 instance=0 begin_pos=0"
-        );
-        assert_eq!(
-            build_add_log_command(LogLevel::Warning, "disk low"),
-            "logadd loglevel=2 logmsg=disk\\slow"
-        );
-
-        let page = parse_log_page(&[
-            HashMap::from([
-                ("last_pos".to_string(), "14982".to_string()),
-                ("file_size".to_string(), "15302".to_string()),
-                ("l".to_string(), "first".to_string()),
-            ]),
-            HashMap::from([("l".to_string(), "second".to_string())]),
-        ])
+        list_complaints(
+            &exec,
+            ComplaintListOptions {
+                target_client_db_id: Some(0),
+            },
+            None,
+        )
+        .await
         .unwrap();
+        list_complaints(
+            &exec,
+            ComplaintListOptions {
+                target_client_db_id: Some(7),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        add_complaint(&exec, 7, "rude behavior", None)
+            .await
+            .unwrap();
+        delete_complaint(&exec, 7, 3, None).await.unwrap();
+        delete_all_complaints(&exec, 7, None).await.unwrap();
+
+        let listed = list_messages(&exec, None).await.unwrap();
+        assert_eq!(
+            listed,
+            vec![OfflineMessage {
+                id: 12,
+                uid: "sender=".into(),
+                subject: "Hello".into(),
+                message: "Body text".into(),
+                sent_at_ms: Some(1_700_000_000_000),
+                is_read: true,
+            }]
+        );
+        // get_message overrides id with the requested message_id.
+        let got = get_message(&exec, 9, None).await.unwrap();
+        assert_eq!(got.id, 9);
+        assert_eq!(got.message, "Body text");
+
+        send_offline_message(
+            &exec,
+            "IsrCF7/88rjdAJVDF1E5cqlQRDY=",
+            "hi",
+            "hello there",
+            None,
+        )
+        .await
+        .unwrap();
+        delete_message(&exec, 9, None).await.unwrap();
+        update_message_flag(&exec, 3, MessageFlags { read: true }, None)
+            .await
+            .unwrap();
+        update_message_flag(&exec, 3, MessageFlags { read: false }, None)
+            .await
+            .unwrap();
+
+        send_private_message(&exec, 7, "hi there", None)
+            .await
+            .unwrap();
+        send_channel_message(&exec, "hello room", None)
+            .await
+            .unwrap();
+        send_server_message(&exec, "hello all", None).await.unwrap();
+
+        assert_eq!(
+            exec.sent(),
+            vec![
+                "complainlist",
+                "complainlist",
+                "complainlist tcldbid=7",
+                "complainadd tcldbid=7 message=rude\\sbehavior",
+                "complaindel tcldbid=7 fcldbid=3",
+                "complaindelall tcldbid=7",
+                "messagelist",
+                "messageget msgid=9",
+                "messageadd cluid=IsrCF7\\/88rjdAJVDF1E5cqlQRDY= subject=hi message=hello\\sthere",
+                "messagedel msgid=9",
+                "messageupdateflag msgid=3 flag=1",
+                "messageupdateflag msgid=3 flag=0",
+                "sendtextmessage targetmode=1 target=7 msg=hi\\sthere",
+                "sendtextmessage targetmode=2 msg=hello\\sroom",
+                "sendtextmessage targetmode=3 msg=hello\\sall",
+            ]
+        );
+
+        // 1281 maps to empty list for list_complaints and list_messages.
+        assert!(
+            list_complaints(
+                &RecordingExec::refusing(ErrorCode::DatabaseEmptyResult.code()),
+                ComplaintListOptions::default(),
+                None,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            list_messages(
+                &RecordingExec::refusing(ErrorCode::DatabaseEmptyResult.code()),
+                None,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        // get_message with empty rows returns NoDataError.
+        assert!(matches!(
+            get_message(&RecordingExec::empty(), 9, None).await,
+            Err(Error::NoData(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn view_log_rethrows_1281_and_parses_rows_and_add_log() {
+        let exec = RecordingExec::new(vec![
+            Ok(vec![
+                row(&[
+                    ("last_pos", "14982"),
+                    ("file_size", "15302"),
+                    ("l", "first"),
+                ]),
+                row(&[("l", "second")]),
+            ]),
+            Ok(vec![row(&[
+                ("last_pos", "10"),
+                ("file_size", "20"),
+                ("log", "a\nb"),
+            ])]),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+        ]);
+
+        let page = view_log(&exec, LogViewOptions::default(), None)
+            .await
+            .unwrap();
         assert_eq!(
             page,
             LogPage {
@@ -915,14 +1172,57 @@ mod tests {
             }
         );
 
-        // Fallback for `log` newline-joined field and empty row error.
-        let fallback_page = parse_log_page(&[HashMap::from([
-            ("last_pos".to_string(), "10".to_string()),
-            ("file_size".to_string(), "20".to_string()),
-            ("log".to_string(), "a\nb".to_string()),
-        ])])
+        let fallback = view_log(
+            &exec,
+            LogViewOptions {
+                lines: Some(0),
+                reverse: false,
+                instance: true,
+                begin_pos: None,
+            },
+            None,
+        )
+        .await
         .unwrap();
-        assert_eq!(fallback_page.lines, vec!["a", "b"]);
-        assert!(parse_log_page(&[]).is_err());
+        assert_eq!(fallback.lines, vec!["a", "b"]);
+
+        assert!(matches!(
+            view_log(
+                &exec,
+                LogViewOptions {
+                    lines: Some(2),
+                    reverse: true,
+                    instance: false,
+                    begin_pos: Some(0),
+                },
+                None,
+            )
+            .await,
+            Err(Error::NoData(_))
+        ));
+
+        add_log(&exec, LogLevel::Warning, "disk low", None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            exec.sent(),
+            vec![
+                "logview reverse=0 instance=0",
+                "logview reverse=0 instance=1",
+                "logview lines=2 reverse=1 instance=0 begin_pos=0",
+                "logadd loglevel=2 logmsg=disk\\slow",
+            ]
+        );
+
+        // view_log MUST NOT swallow ErrorCode::DatabaseEmptyResult (1281).
+        let err = view_log(
+            &RecordingExec::refusing(ErrorCode::DatabaseEmptyResult.code()),
+            LogViewOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is_server_error_code(ErrorCode::DatabaseEmptyResult));
     }
 }

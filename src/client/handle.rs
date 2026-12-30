@@ -8,13 +8,14 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::Error;
 use crate::client::transport::PacketHandler;
+#[cfg(feature = "open-protocol")]
+use crate::client::view::ServerView;
 use crate::client::view::ViewStore;
+#[cfg(feature = "stream")]
+use crate::core::types::ClientInfo;
 #[cfg(feature = "open-protocol")]
 use crate::core::types::PluginCommandTarget;
-use crate::core::types::{
-    ChannelGroup, ClientInfo, ClientStatus, GroupWhisperTarget, GroupWhisperType, ServerGroup,
-    ServerInfo, ViewStatus, WhisperTargets,
-};
+use crate::core::types::{ClientStatus, GroupWhisperTarget, GroupWhisperType, WhisperTargets};
 
 use super::ClientInner;
 #[cfg(any(feature = "open-protocol", feature = "stream"))]
@@ -90,36 +91,14 @@ impl ClientHandle {
             .unwrap_or(0)
     }
 
-    pub(crate) fn view_status(&self) -> ViewStatus {
-        self.view.read().status()
+    #[cfg(feature = "open-protocol")]
+    pub(crate) fn view(&self) -> ServerView {
+        ServerView::new(Arc::clone(&self.view))
     }
 
-    pub(crate) fn clients(&self) -> Vec<ClientInfo> {
-        self.view.read().clients()
-    }
-
+    #[cfg(feature = "stream")]
     pub(crate) fn client(&self, clid: i32) -> Option<ClientInfo> {
         self.view.read().client(clid)
-    }
-
-    pub(crate) fn server_groups(&self) -> Vec<ServerGroup> {
-        self.view.read().server_groups()
-    }
-
-    pub(crate) fn server_group(&self, id: u64) -> Option<ServerGroup> {
-        self.view.read().server_group(id)
-    }
-
-    pub(crate) fn channel_groups(&self) -> Vec<ChannelGroup> {
-        self.view.read().channel_groups()
-    }
-
-    pub(crate) fn channel_group(&self, id: u64) -> Option<ChannelGroup> {
-        self.view.read().channel_group(id)
-    }
-
-    pub(crate) fn groups_loaded(&self) -> bool {
-        self.view.read().groups_loaded()
     }
 
     #[cfg(feature = "stream")]
@@ -127,13 +106,9 @@ impl ClientHandle {
         self.inner.lock().capabilities.clone()
     }
 
-    pub(crate) fn server_info(&self) -> Option<ServerInfo> {
-        self.inner.lock().server_info()
-    }
-
     pub(crate) fn send_voice(&self, data: Vec<u8>, codec: i32) -> Result<(), Error> {
-        if self.inner.lock().status != ClientStatus::Connected {
-            return Err(Error::NotConnected);
+        if !self.inner.lock().can_send(&self.handler, false) {
+            return Err(Error::not_connected());
         }
         self.handler.lock().send_voice_packet(data, codec)
     }
@@ -144,8 +119,8 @@ impl ClientHandle {
         targets: &WhisperTargets,
         codec: i32,
     ) -> Result<(), Error> {
-        if self.inner.lock().status != ClientStatus::Connected {
-            return Err(Error::NotConnected);
+        if !self.inner.lock().can_send(&self.handler, false) {
+            return Err(Error::not_connected());
         }
         self.handler
             .lock()
@@ -158,8 +133,8 @@ impl ClientHandle {
         target: GroupWhisperTarget,
         codec: i32,
     ) -> Result<(), Error> {
-        if self.inner.lock().status != ClientStatus::Connected {
-            return Err(Error::NotConnected);
+        if !self.inner.lock().can_send(&self.handler, false) {
+            return Err(Error::not_connected());
         }
         let target_id = match target.target_type {
             GroupWhisperType::ServerGroup | GroupWhisperType::ChannelGroup => {
@@ -195,12 +170,11 @@ impl ClientHandle {
         name: &str,
         data: &str,
         target: PluginCommandTarget,
-        target_id: Option<i32>,
         expected_epoch: u64,
     ) -> Result<(), Error> {
-        let cmd = crate::core::api::build_plugin_command_line(name, data, target, target_id)?;
-        let Some(line_sender) = self.inner.lock().final_line_sender.clone() else {
-            return Err(Error::NotConnected);
+        let cmd = crate::core::api::build_plugin_command_line(name, data, target);
+        let Some(line_sender) = self.inner.lock().line_sender.clone() else {
+            return Err(Error::not_connected());
         };
         send_through_line_chain(
             &line_sender,
@@ -223,6 +197,7 @@ impl ClientHandle {
         default_timeout_ms: u64,
         sent_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
         options: Option<&crate::core::command::CommandOptions>,
+        voice_response: Option<crate::core::command::ResponseSpec>,
     ) -> Result<Vec<HashMap<String, String>>, Error> {
         let timeout_ms = options
             .and_then(|o| o.timeout_ms)
@@ -241,8 +216,8 @@ impl ClientHandle {
             (None, None) => None,
         };
         let signal = options.and_then(|o| o.signal.clone());
-        let Some(line_sender) = self.inner.lock().final_line_sender.clone() else {
-            return Err(Error::NotConnected);
+        let Some(line_sender) = self.inner.lock().line_sender.clone() else {
+            return Err(Error::not_connected());
         };
         send_through_line_chain(
             &line_sender,
@@ -252,7 +227,7 @@ impl ClientHandle {
                 timeout_ms: Some(timeout_ms),
                 on_sent,
             }),
-            None,
+            voice_response,
             None,
         )
         .await

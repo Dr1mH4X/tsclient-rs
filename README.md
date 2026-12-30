@@ -31,7 +31,7 @@ Excludes ServerQuery; adds optional extras such as OpenProtocol and network tele
 
 ```toml
 [dependencies]
-tsclient-rs = "0.4.0"
+tsclient-rs = "0.5.4"
 ```
 
 The default build has no optional dependencies. Features: `open-protocol` (typed identity and slash-command discovery), `stream` (TS6 screen-share control plane, SDP/ICE pass-through), `s3` (TS6 presigned file transfer), `stream-example` (enables `stream`; the runnable examples' `webrtc` / `rtc` deps live in `[dev-dependencies]`).
@@ -39,7 +39,7 @@ The default build has no optional dependencies. Features: `open-protocol` (typed
 ## What it does
 
 - Handshake: ECDH key exchange, RSA puzzle, EAX transport; SRV, TSDNS, and direct addresses; 1,536 `ClientVersion` presets
-- Commands and events, middleware chains, token-bucket throttling, `ClientTrace` and diagnostics channels
+- Commands and events, typed/line/event middleware chains, `ClientTrace`, and diagnostics channels
 - Live channel/client/server view, groups, permissions, instance/server APIs, moderation, classic and S3 file transfer, icons, avatars
 - Voice packets and whisper targets; TS6 screen-share signaling without bundling WebRTC
 - Async on `tokio`, graceful shutdown, zero `unsafe`

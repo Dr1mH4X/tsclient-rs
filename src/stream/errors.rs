@@ -4,7 +4,7 @@ use crate::{Error, ErrorCode, ServerError, ServerFamily};
 
 /// Maximum bytes of one stream command line the TeamSpeak 6 server accepts (excluding the
 /// trailing ` return_code=<N>` suffix; measured in escaped UTF-8 bytes).
-pub const MAX_COMMAND_LINE_BYTES: usize = 9_150;
+pub(crate) const MAX_COMMAND_LINE_BYTES: usize = 9_150;
 
 /// The current server does not declare `STREAM_P2P` in `virtualserver_capability_extensions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,8 +149,8 @@ pub enum StreamError {
     #[error("these Streams were disposed")]
     Disposed,
 
-    #[error("operation aborted")]
-    Aborted,
+    #[error("{}", format_abort_reason(.0.as_deref()))]
+    Aborted(Option<String>),
 
     #[error("{0}")]
     InvalidOption(String),
@@ -168,7 +168,7 @@ impl StreamError {
     /// Parse the numeric server error code when the error came from the server.
     pub fn server_error_code(&self) -> Option<u32> {
         match self {
-            Self::Ended(e) => e.cause.as_deref().and_then(ServerError::code),
+            Self::Ended(e) => e.cause.as_deref().map(|err| err.code),
             Self::Client(err) => err.server_error_code(),
             _ => None,
         }
@@ -180,9 +180,16 @@ impl StreamError {
     }
 }
 
+fn format_abort_reason(reason: Option<&str>) -> &str {
+    match reason {
+        Some(r) if !r.is_empty() => r,
+        _ => "operation aborted",
+    }
+}
+
 pub(crate) fn is_not_connected_client_error(err: &Error) -> bool {
     match err {
-        Error::NotConnected => true,
+        Error::NotConnected(_) => true,
         Error::Teamspeak(msg) => {
             msg == "not connected"
                 || msg == "command channel closed"

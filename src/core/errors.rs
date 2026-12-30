@@ -21,12 +21,11 @@ pub fn parse_error_code(raw: Option<&str>) -> u32 {
     parse_uint32_strict(raw).unwrap_or(ErrorCode::Undefined.code())
 }
 
-fn format_server_error(id: &str, server_message: &str, extra_message: &Option<String>) -> String {
+fn format_server_error(code: u32, server_message: &str, extra_message: &Option<String>) -> String {
     let extra = match extra_message.as_deref() {
         Some(m) if !m.is_empty() => format!(" ({m})"),
         _ => String::new(),
     };
-    let code = parse_error_code(Some(id));
     format!("TeamSpeak server error: {server_message}{extra} (code {code})")
 }
 
@@ -45,7 +44,7 @@ impl std::error::Error for TeamspeakError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerError {
-    pub id: String,
+    pub code: u32,
     pub server_message: String,
     pub extra_message: Option<String>,
     pub failed_permission_id: Option<u32>,
@@ -55,7 +54,7 @@ pub struct ServerError {
 impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&format_server_error(
-            &self.id,
+            self.code,
             &self.server_message,
             &self.extra_message,
         ))
@@ -68,7 +67,7 @@ impl ServerError {
     /// Construct a [`ServerError`] from a numeric code and server message.
     pub fn new(code: u32, server_message: impl Into<String>) -> Self {
         Self {
-            id: code.to_string(),
+            code,
             server_message: server_message.into(),
             extra_message: None,
             failed_permission_id: None,
@@ -76,24 +75,14 @@ impl ServerError {
         }
     }
 
-    /// Parse `id` into its numeric server error code when present and valid.
-    pub fn code(&self) -> Option<u32> {
-        parse_uint32_strict(Some(&self.id))
-    }
-
-    /// Numeric code with missing/invalid values falling back to `ErrorCode::Undefined` (`1`).
-    pub fn numeric_code(&self) -> u32 {
-        parse_error_code(Some(&self.id))
-    }
-
-    /// Match `id` against [`ErrorCode`].
+    /// Match `code` against [`ErrorCode`].
     pub fn error_code(&self) -> Option<ErrorCode> {
-        self.code().and_then(ErrorCode::from_code)
+        ErrorCode::from_code(self.code)
     }
 
     /// Return the flood backoff wait duration in milliseconds, if this is a flooding error (`524`).
     pub fn flood_wait_ms(&self) -> Option<u64> {
-        if self.error_code() != Some(ErrorCode::ClientIsFlooding) {
+        if self.code != ErrorCode::ClientIsFlooding.code() {
             return None;
         }
         parse_flood_wait_ms(self.extra_message.as_deref()?)
@@ -108,7 +97,7 @@ pub fn parse_server_error_details(
     let code = parse_error_code(params.get("id").map(String::as_str));
     let err = if code != ErrorCode::OK.code() {
         Some(ServerError {
-            id: code.to_string(),
+            code,
             server_message: params.get("msg").cloned().unwrap_or_default(),
             extra_message: params.get("extra_msg").filter(|s| !s.is_empty()).cloned(),
             failed_permission_id: parse_uint32_strict(
@@ -202,8 +191,22 @@ impl fmt::Display for AlreadyConnectedError {
 
 impl std::error::Error for AlreadyConnectedError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NotConnectedError;
+#[derive(Debug, Clone, Default)]
+pub struct NotConnectedError {
+    pub cause: Option<Box<Error>>,
+}
+
+impl NotConnectedError {
+    pub fn new() -> Self {
+        Self { cause: None }
+    }
+
+    pub fn with_cause(cause: Error) -> Self {
+        Self {
+            cause: Some(Box::new(cause)),
+        }
+    }
+}
 
 impl fmt::Display for NotConnectedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -211,7 +214,13 @@ impl fmt::Display for NotConnectedError {
     }
 }
 
-impl std::error::Error for NotConnectedError {}
+impl std::error::Error for NotConnectedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
 
 /// The server ended the session (kick, ban, or shutdown).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,58 +302,38 @@ impl fmt::Display for FakeSignatureMismatchError {
 
 impl std::error::Error for FakeSignatureMismatchError {}
 
-#[derive(Debug, Clone)]
-pub struct FileTransferError(pub String);
+/// A file transfer connection failed: it could not be opened, or broke during the transfer.
+///
+/// Mirrors `teamspeak-js/src/file/classic/errors.ts` `FileTransferError`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTransferError {
+    pub message: String,
+    pub cause: Option<String>,
+}
+
+impl FileTransferError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            cause: None,
+        }
+    }
+
+    pub fn with_cause(message: impl Into<String>, cause: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            cause: Some(cause.into()),
+        }
+    }
+}
 
 impl fmt::Display for FileTransferError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for FileTransferError {}
-
-#[derive(Debug, Clone)]
-pub struct FileTransferTimeoutError;
-
-impl fmt::Display for FileTransferTimeoutError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "timeout waiting for file transfer notification")
-    }
-}
-
-impl std::error::Error for FileTransferTimeoutError {}
-
-/// Stage of a TeamSpeak 6 S3 file transfer operation where a failure occurred.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    any(feature = "open-protocol", feature = "stream", feature = "s3"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
-pub enum S3TransferStage {
-    Presign,
-    Upload,
-    Download,
-    Complete,
-    List,
-    Delete,
-    Rename,
-}
-
-impl fmt::Display for S3TransferStage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let label = match self {
-            Self::Presign => "presign",
-            Self::Upload => "upload",
-            Self::Download => "download",
-            Self::Complete => "complete",
-            Self::List => "list",
-            Self::Delete => "delete",
-            Self::Rename => "rename",
-        };
-        f.write_str(label)
-    }
-}
 
 /// The connected server does not advertise `"s3"` in `virtualserver_capability_extensions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,9 +390,11 @@ impl fmt::Display for S3UnsupportedError {
 
 impl std::error::Error for S3UnsupportedError {}
 
-/// An S3 file transfer failed on the storage HTTP request or server confirmation.
+/// An S3 file transfer failed on the storage HTTP request, egress validation,
+/// stream length/size check, or server confirmation.
 ///
-/// The error message and summary never expose the presigned URL.
+/// Mirrors `teamspeak-js/src/file/s3/errors.ts` `S3TransferError`.
+/// The error message never exposes the presigned URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -411,26 +402,23 @@ impl std::error::Error for S3UnsupportedError {}
 )]
 pub struct S3TransferError {
     pub message: String,
-    pub stage: S3TransferStage,
     pub status: Option<u16>,
     pub code: Option<String>,
-    pub body_summary: Option<String>,
+    pub cause: Option<String>,
 }
 
 impl S3TransferError {
     pub fn new(
-        stage: S3TransferStage,
         message: impl Into<String>,
         status: Option<u16>,
         code: Option<String>,
-        body_summary: Option<String>,
+        cause: Option<String>,
     ) -> Self {
         Self {
             message: message.into(),
-            stage,
             status,
             code,
-            body_summary,
+            cause,
         }
     }
 }
@@ -442,17 +430,6 @@ impl fmt::Display for S3TransferError {
 }
 
 impl std::error::Error for S3TransferError {}
-
-#[derive(Debug, Clone)]
-pub struct CryptoInitError(pub String);
-
-impl fmt::Display for CryptoInitError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl std::error::Error for CryptoInitError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidAddressError {
@@ -573,9 +550,9 @@ pub enum Error {
     #[error("{0}")]
     Teamspeak(String),
 
-    #[error("{}", format_server_error(id, server_message, extra_message))]
+    #[error("{}", format_server_error(*code, server_message, extra_message))]
     ServerError {
-        id: String,
+        code: u32,
         server_message: String,
         extra_message: Option<String>,
         failed_permission_id: Option<u32>,
@@ -594,8 +571,8 @@ pub enum Error {
     #[error("already connecting or connected")]
     AlreadyConnected,
 
-    #[error("not connected")]
-    NotConnected,
+    #[error(transparent)]
+    NotConnected(NotConnectedError),
 
     #[error("{0}")]
     Removed(RemovedError),
@@ -607,19 +584,13 @@ pub enum Error {
     FakeSignatureMismatch,
 
     #[error("{0}")]
-    FileTransfer(String),
-
-    #[error("timeout waiting for file transfer notification")]
-    FileTransferTimeout,
+    FileTransfer(FileTransferError),
 
     #[error("{0}")]
     S3Unsupported(S3UnsupportedError),
 
     #[error("{0}")]
     S3Transfer(S3TransferError),
-
-    #[error("{0}")]
-    CryptoInit(String),
 
     #[error("{0}")]
     InvalidIdentity(String),
@@ -647,6 +618,14 @@ impl Error {
     pub fn invalid_identity() -> Self {
         Error::InvalidIdentity("invalid identity format".to_string())
     }
+
+    pub fn not_connected() -> Self {
+        Error::NotConnected(NotConnectedError::new())
+    }
+
+    pub fn not_connected_with_cause(cause: Error) -> Self {
+        Error::NotConnected(NotConnectedError::with_cause(cause))
+    }
 }
 
 impl From<String> for Error {
@@ -672,7 +651,7 @@ impl From<TeamspeakError> for Error {
 impl From<ServerError> for Error {
     fn from(e: ServerError) -> Self {
         Error::ServerError {
-            id: e.id,
+            code: e.code,
             server_message: e.server_message,
             extra_message: e.extra_message,
             failed_permission_id: e.failed_permission_id,
@@ -706,8 +685,8 @@ impl From<AlreadyConnectedError> for Error {
 }
 
 impl From<NotConnectedError> for Error {
-    fn from(_: NotConnectedError) -> Self {
-        Error::NotConnected
+    fn from(e: NotConnectedError) -> Self {
+        Error::NotConnected(e)
     }
 }
 
@@ -731,13 +710,7 @@ impl From<FakeSignatureMismatchError> for Error {
 
 impl From<FileTransferError> for Error {
     fn from(e: FileTransferError) -> Self {
-        Error::FileTransfer(e.0)
-    }
-}
-
-impl From<FileTransferTimeoutError> for Error {
-    fn from(_: FileTransferTimeoutError) -> Self {
-        Error::FileTransferTimeout
+        Error::FileTransfer(e)
     }
 }
 
@@ -750,12 +723,6 @@ impl From<S3UnsupportedError> for Error {
 impl From<S3TransferError> for Error {
     fn from(e: S3TransferError) -> Self {
         Error::S3Transfer(e)
-    }
-}
-
-impl From<CryptoInitError> for Error {
-    fn from(e: CryptoInitError) -> Self {
-        Error::CryptoInit(e.0)
     }
 }
 
@@ -823,21 +790,15 @@ fn parse_flood_wait_ms(extra: &str) -> Option<u64> {
 
 impl Error {
     pub fn is_flood_error(&self) -> bool {
-        self.error_code() == Some(ErrorCode::ClientIsFlooding)
+        self.server_error_code() == Some(ErrorCode::ClientIsFlooding.code())
     }
 
-    /// Return the server error `id` string when this is [`Error::ServerError`].
-    pub fn server_error_id(&self) -> Option<&str> {
+    /// Return the numeric server error code when this is [`Error::ServerError`].
+    pub fn server_error_code(&self) -> Option<u32> {
         match self {
-            Self::ServerError { id, .. } => Some(id.as_str()),
+            Self::ServerError { code, .. } => Some(*code),
             _ => None,
         }
-    }
-
-    /// Return the parsed numeric server error code when this is [`Error::ServerError`].
-    pub fn server_error_code(&self) -> Option<u32> {
-        self.server_error_id()
-            .and_then(|id| parse_uint32_strict(Some(id)))
     }
 
     /// Match this error's server code against [`ErrorCode`].
@@ -847,20 +808,21 @@ impl Error {
 
     /// Check whether this error carries the given [`ErrorCode`].
     pub fn is_server_error_code(&self, code: ErrorCode) -> bool {
-        self.error_code() == Some(code)
+        self.server_error_code() == Some(code.code())
     }
 
     pub(crate) fn flood_retry_delay(&self) -> Option<std::time::Duration> {
-        if !self.is_flood_error() {
-            return None;
-        }
         let Error::ServerError {
+            code,
             extra_message: Some(extra),
             ..
         } = self
         else {
             return None;
         };
+        if *code != ErrorCode::ClientIsFlooding.code() {
+            return None;
+        }
         parse_flood_wait_ms(extra).map(std::time::Duration::from_millis)
     }
 }
@@ -899,7 +861,7 @@ mod tests {
         );
 
         let err = Error::ServerError {
-            id: "5635".to_string(),
+            code: 5635,
             server_message: "not found".to_string(),
             extra_message: None,
             failed_permission_id: None,
@@ -917,7 +879,7 @@ mod tests {
             (ErrorCode::FileAlreadyExists, 0x0802, "2050"),
             (ErrorCode::FileNotFound, 0x0803, "2051"),
             (ErrorCode::FileIOError, 0x0804, "2052"),
-            (ErrorCode::FileInvalidTransferId, 0x0805, "2053"),
+            (ErrorCode::FileInvalidTransferID, 0x0805, "2053"),
             (ErrorCode::FileInvalidPath, 0x0806, "2054"),
             (ErrorCode::FileNoFilesAvailable, 0x0807, "2055"),
             (ErrorCode::FileInvalidSize, 0x0809, "2057"),
@@ -932,7 +894,7 @@ mod tests {
             assert_eq!(variant.code(), hex_code);
             assert_eq!(ErrorCode::from_id(wire_id), Some(variant));
             let err = Error::ServerError {
-                id: wire_id.to_string(),
+                code: hex_code,
                 server_message: "refused".to_string(),
                 extra_message: None,
                 failed_permission_id: None,
@@ -991,7 +953,13 @@ mod tests {
             perm_ban.to_string(),
             "removed from the server: banned from server permanently"
         );
-        assert_eq!(NotConnectedError.to_string(), "not connected");
+        assert_eq!(NotConnectedError::new().to_string(), "not connected");
+        let with_cause = NotConnectedError::with_cause(Error::ConnectionTimeout);
+        assert_eq!(with_cause.to_string(), "not connected");
+        assert!(std::error::Error::source(&with_cause).is_some());
+        let wrapped: Error = with_cause.into();
+        assert_eq!(wrapped.to_string(), "not connected");
+        assert!(std::error::Error::source(&wrapped).is_some());
     }
 
     #[test]
@@ -1112,23 +1080,21 @@ mod tests {
         );
 
         let transfer_err: Error = S3TransferError::new(
-            S3TransferStage::Download,
             "the storage refused the download of /a.txt: HTTP 404 NoSuchKey",
             Some(404),
             Some("NoSuchKey".to_string()),
-            Some("<Error><Code>NoSuchKey</Code></Error>".to_string()),
+            Some("connection reset".to_string()),
         )
         .into();
         assert!(matches!(
             transfer_err,
             Error::S3Transfer(S3TransferError {
-                stage: S3TransferStage::Download,
                 status: Some(404),
+                code: Some(ref code),
+                cause: Some(ref cause),
                 ..
-            })
+            }) if code == "NoSuchKey" && cause == "connection reset"
         ));
-        assert_eq!(S3TransferStage::Presign.to_string(), "presign");
-        assert_eq!(S3TransferStage::Complete.to_string(), "complete");
     }
 
     #[test]
@@ -1163,7 +1129,6 @@ mod tests {
             (ErrorCode::PrivilegeKeyInvalid, 0x0f00, "3840"),
             (ErrorCode::APIKeyOutOfScope, 0x1400, "5120"),
             (ErrorCode::APIKeyInvalid, 0x1402, "5122"),
-            (ErrorCode::APIKeyInvalidID, 0x1403, "5123"),
             (ErrorCode::APIKeyMissing, 0x1404, "5124"),
         ];
         for (variant, hex_code, wire_id) in cases {
@@ -1172,7 +1137,7 @@ mod tests {
         }
 
         let flood_ms = Error::ServerError {
-            id: "524".into(),
+            code: 524,
             server_message: "client is flooding".into(),
             extra_message: Some("retry in 1985ms".into()),
             failed_permission_id: None,
@@ -1181,13 +1146,227 @@ mod tests {
         assert_eq!(flood_wait_ms(&flood_ms), Some(1985));
 
         let flood_secs = Error::ServerError {
-            id: "524".into(),
+            code: 524,
             server_message: "client is flooding".into(),
             extra_message: Some("please wait 4 seconds".into()),
             failed_permission_id: None,
             failed_permission: None,
         };
         assert_eq!(flood_wait_ms(&flood_secs), Some(4_000));
-        assert_eq!(flood_wait_ms(&Error::NotConnected), None);
+        assert_eq!(flood_wait_ms(&Error::not_connected()), None);
+    }
+
+    fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn parse_server_error_matches_teamspeak_js_contract() {
+        // WebQuery permission name apart from numeric id.
+        let (err, rc) = parse_server_error_details(&params(&[
+            ("id", "2568"),
+            ("msg", "insufficient client permissions"),
+            ("failed_permission", "b_serverinstance_info_view"),
+        ]));
+        let err = err.expect("expected ServerError");
+        assert_eq!(
+            err.failed_permission.as_deref(),
+            Some("b_serverinstance_info_view")
+        );
+        assert_eq!(err.failed_permission_id, None);
+        assert_eq!(rc, None);
+
+        // Numeric failed_permid leaves failed_permission unset.
+        let (err, _) = parse_server_error_details(&params(&[
+            ("id", "2568"),
+            ("msg", "x"),
+            ("failed_permid", "236"),
+        ]));
+        let err = err.expect("expected ServerError");
+        assert_eq!(err.failed_permission, None);
+        assert_eq!(err.failed_permission_id, Some(236));
+
+        let (err, _) = parse_server_error_details(&params(&[("id", "1"), ("msg", "x")]));
+        assert_eq!(err.expect("expected ServerError").failed_permission, None);
+
+        // Reads code and refusal details together with return_code.
+        let (err, rc) = parse_server_error_details(&params(&[
+            ("id", "2568"),
+            ("msg", "insufficient client permissions"),
+            ("failed_permid", "236"),
+            ("extra_msg", "detail"),
+            ("return_code", "7"),
+        ]));
+        let err = err.expect("expected ServerError");
+        assert_eq!(err.code, ErrorCode::PermissionsClientInsufficient.code());
+        assert_eq!(
+            err.error_code(),
+            Some(ErrorCode::PermissionsClientInsufficient)
+        );
+        assert_eq!(err.failed_permission_id, Some(236));
+        assert_eq!(err.extra_message.as_deref(), Some("detail"));
+        assert_eq!(rc, Some(7));
+
+        // id=0 is success.
+        let (ok_err, _) = parse_server_error_details(&params(&[("id", "0"), ("msg", "ok")]));
+        assert!(ok_err.is_none());
+
+        // Missing id defaults to Undefined (1).
+        let (missing_id, _) = parse_server_error_details(&params(&[("msg", "no id")]));
+        let missing_id = missing_id.expect("missing id must still report an error");
+        assert_eq!(missing_id.code, ErrorCode::Undefined.code());
+        assert_eq!(missing_id.error_code(), Some(ErrorCode::Undefined));
+
+        // Display format matches JS ServerError message.
+        let server = ServerError::new(1, "bad");
+        assert_eq!(server.to_string(), "TeamSpeak server error: bad (code 1)");
+        assert_eq!(
+            Error::from(server).to_string(),
+            "TeamSpeak server error: bad (code 1)"
+        );
+        assert_eq!(
+            err.to_string(),
+            "TeamSpeak server error: insufficient client permissions (detail) (code 2568)"
+        );
+    }
+
+    #[test]
+    fn parse_error_code_and_server_error_numbers_are_strict_uint32() {
+        for raw in [
+            "12abc",
+            "",
+            " 7",
+            "7 ",
+            "-1",
+            "+5",
+            "1.5",
+            "0x10",
+            "4294967296",
+            "99999999999999999999",
+        ] {
+            assert_eq!(parse_error_code(Some(raw)), ErrorCode::Undefined.code());
+            let (err, _) = parse_server_error_details(&params(&[("id", raw), ("msg", "x")]));
+            assert_eq!(err.expect("refusal").code, ErrorCode::Undefined.code());
+        }
+
+        // Valid edges, leading zeros included.
+        assert_eq!(parse_error_code(Some("2568")), 2568);
+        assert_eq!(parse_error_code(Some("4294967295")), u32::MAX);
+        assert_eq!(parse_error_code(Some("0000000000000000000012")), 12);
+        assert_eq!(parse_error_code(None), ErrorCode::Undefined.code());
+
+        // return_code strict u32 parsing.
+        for bad_rc in ["12abc", "", "-3", "1e3", "4294967296", " 4", "0x1"] {
+            let (_, rc) =
+                parse_server_error_details(&params(&[("id", "0"), ("return_code", bad_rc)]));
+            assert_eq!(rc, None);
+        }
+        assert_eq!(parse_server_error_details(&params(&[("id", "0")])).1, None);
+        assert_eq!(
+            parse_server_error_details(&params(&[("id", "0"), ("return_code", "0")])).1,
+            Some(0)
+        );
+        assert_eq!(
+            parse_server_error_details(&params(&[("id", "0"), ("return_code", "4294967295")])).1,
+            Some(u32::MAX)
+        );
+
+        // failed_permid strict u32 parsing.
+        let failed = |id: &str| {
+            parse_server_error_details(&params(&[("id", "2568"), ("failed_permid", id)]))
+                .0
+                .expect("refusal")
+                .failed_permission_id
+        };
+        assert_eq!(failed("12abc"), None);
+        assert_eq!(failed("4294967296"), None);
+        assert_eq!(failed("00000000236"), Some(236));
+    }
+
+    #[test]
+    fn flood_wait_ms_matches_teamspeak_js_for_server_error_and_error_enum() {
+        let refusal = |id: &str, extra: Option<&str>| {
+            let mut map = params(&[("id", id), ("msg", "client is flooding")]);
+            if let Some(extra_msg) = extra {
+                map.insert("extra_msg".to_string(), extra_msg.to_string());
+            }
+            parse_server_error_details(&map).0.expect("refusal")
+        };
+
+        // Voice millisecond format.
+        let ms_wait = refusal("524", Some("retry in 1985ms"));
+        assert_eq!(ms_wait.flood_wait_ms(), Some(1985));
+        assert_eq!(flood_wait_ms(&Error::from(ms_wait)), Some(1985));
+
+        let ms_zero = refusal("524", Some("retry in 0ms"));
+        assert_eq!(ms_zero.flood_wait_ms(), Some(0));
+        assert_eq!(flood_wait_ms(&Error::from(ms_zero)), Some(0));
+
+        // ServerQuery whole-second format.
+        for (extra, expected) in [
+            ("please wait 1 seconds", 1_000),
+            ("please wait 600 seconds", 600_000),
+            ("please wait 0 seconds", 0),
+        ] {
+            let sec_wait = refusal("524", Some(extra));
+            assert_eq!(sec_wait.flood_wait_ms(), Some(expected));
+            assert_eq!(flood_wait_ms(&Error::from(sec_wait)), Some(expected));
+        }
+
+        // Everything else returns None.
+        let non_matching = [
+            ("524", None),
+            ("524", Some("retry in 5 seconds")),
+            ("524", Some("retry in 99999999999ms")),
+            ("524", Some("please wait 1.5 seconds")),
+            ("524", Some("please wait seconds")),
+            ("524", Some("please wait 1 seconds now")),
+            ("3329", Some("please wait 5 seconds")),
+            ("1024", Some("retry in 10ms")),
+        ];
+        for (id, extra) in non_matching {
+            let err = refusal(id, extra);
+            assert_eq!(err.flood_wait_ms(), None);
+            assert_eq!(flood_wait_ms(&Error::from(err)), None);
+        }
+        assert_eq!(
+            flood_wait_ms(&Error::Teamspeak("retry in 10ms".into())),
+            None
+        );
+        assert_eq!(flood_wait_ms(&Error::not_connected()), None);
+    }
+
+    #[test]
+    fn file_transfer_and_s3_transfer_errors_preserve_fields_and_causes() {
+        let ft = FileTransferError::with_cause("broken", "reset");
+        assert_eq!(ft.message, "broken");
+        assert_eq!(ft.cause.as_deref(), Some("reset"));
+        assert_eq!(ft.to_string(), "broken");
+
+        let ft_err: Error = ft.clone().into();
+        assert!(matches!(ft_err, Error::FileTransfer(ref inner) if inner == &ft));
+        assert_eq!(ft_err.to_string(), "broken");
+
+        let ft_plain = FileTransferError::new("stalled");
+        assert_eq!(ft_plain.cause, None);
+        assert_eq!(ft_plain.to_string(), "stalled");
+
+        let s3 = S3TransferError::new(
+            "failed",
+            Some(403),
+            Some("AccessDenied".to_string()),
+            Some("boom".to_string()),
+        );
+        assert_eq!(s3.status, Some(403));
+        assert_eq!(s3.code.as_deref(), Some("AccessDenied"));
+        assert_eq!(s3.cause.as_deref(), Some("boom"));
+        assert_eq!(s3.to_string(), "failed");
+
+        let s3_err: Error = s3.clone().into();
+        assert!(matches!(s3_err, Error::S3Transfer(ref inner) if inner == &s3));
+        assert_eq!(s3_err.to_string(), "failed");
     }
 }

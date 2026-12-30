@@ -5,33 +5,52 @@ mod commands;
 mod connection;
 mod events;
 mod files;
+mod fuzz_parity;
 mod harness;
+mod lifecycle;
+mod line_middleware;
 mod permissions;
 mod reconnect;
 #[cfg(feature = "s3")]
 mod s3;
+mod trace;
+mod value_constants;
 mod view;
 mod voice;
 
-#[cfg(feature = "stream")]
 use std::future::Future;
-#[cfg(feature = "stream")]
 use std::pin::Pin;
 
 use super::*;
 
 impl Client {
+    pub(crate) fn set_test_line_sink<F>(&self, handler: F)
+    where
+        F: Fn(String) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.inner.lock().test_line_sink = Some(Arc::new(handler));
+    }
+
     pub(crate) fn process_packet_for_test(&self, sender: &PacketSender, p: Packet) {
         {
             let mut inner = self.inner.lock();
             inner.defer_events = true;
-            inner.process_packet(sender, p);
+            ClientInner::process_packet_locked(&mut LockRef::Guarded(&mut inner), sender, p);
         }
-        Self::flush_deferred_events(&self.inner, &self.final_event_handler);
+        Self::flush_deferred_events(&self.inner);
     }
 
-    #[cfg(any(feature = "open-protocol", feature = "stream"))]
-    fn inject_test_command_line(&self, clid: i32, line: &str) {
+    pub(crate) fn enter_connecting_for_test(&self) {
+        let mut inner = self.inner.lock();
+        inner.status = ClientStatus::Connecting;
+        inner.attempt_settled = false;
+    }
+
+    #[cfg(any(feature = "open-protocol", feature = "stream", feature = "s3"))]
+    pub(crate) fn inject_test_command_line(&self, clid: i32, line: &str) {
         let sender = self.handler.lock().create_packet_sender();
         {
             let mut inner = self.inner.lock();
@@ -49,14 +68,14 @@ impl Client {
             inner.defer_events = true;
             inner.handle_command_lines(line, &sender);
         }
-        Self::flush_deferred_events(&self.inner, &self.final_event_handler);
+        Self::flush_deferred_events(&self.inner);
     }
 
     #[cfg(feature = "open-protocol")]
     pub(crate) fn install_open_protocol_test_transport(&self, seen_cmds: Arc<Mutex<Vec<String>>>) {
         self.inner.lock().mock_transport = true;
         let inner = Arc::downgrade(&self.inner);
-        *self.final_cmd_handler.lock() = Arc::new(move |line: String| {
+        self.set_test_line_sink(move |line: String| {
             seen_cmds.lock().push(line.clone());
             let rc = line.split("return_code=").last().unwrap().parse().unwrap();
             if let Some(inner) = inner.upgrade() {
@@ -80,7 +99,7 @@ impl Client {
             + 'static,
     {
         self.inner.lock().mock_transport = true;
-        *self.final_cmd_handler.lock() = Arc::new(handler);
+        self.set_test_line_sink(handler);
     }
 
     #[cfg(feature = "stream")]
@@ -96,13 +115,15 @@ impl Client {
                 inner.view.write().reset();
             }
             inner.crypt.crypto_init_complete = true;
+            inner.status = ClientStatus::Connecting;
+            inner.attempt_settled = false;
             inner.clid = clid;
             inner.view.write().set_self_id(clid);
             inner.cmd_track.signal_welcome_complete();
             inner.defer_events = true;
-            inner.mark_connected();
+            ClientInner::mark_connected_locked(&mut LockRef::Guarded(&mut inner));
         }
-        Self::flush_deferred_events(&self.inner, &self.final_event_handler);
+        Self::flush_deferred_events(&self.inner);
     }
 
     #[cfg(feature = "stream")]
@@ -111,23 +132,11 @@ impl Client {
             let mut inner = self.inner.lock();
             inner
                 .cmd_track
-                .reset(err.clone().unwrap_or(Error::NotConnected));
+                .reset(err.clone().unwrap_or(Error::not_connected()));
             inner.defer_events = true;
             inner.handle_connection_closed(err);
         }
-        Self::flush_deferred_events(&self.inner, &self.final_event_handler);
-    }
-
-    #[cfg(feature = "stream")]
-    pub(crate) fn trigger_stream_test_overflow(&self) {
-        {
-            let mut inner = self.inner.lock();
-            inner.defer_events = true;
-            inner.dispatch_event(Event::NotificationOverflow {
-                queue: "raw_notification".to_string(),
-            });
-        }
-        Self::flush_deferred_events(&self.inner, &self.final_event_handler);
+        Self::flush_deferred_events(&self.inner);
     }
 
     #[cfg(feature = "stream")]

@@ -292,38 +292,24 @@ pub fn sanitize_bot_command_list(list: BotCommandList) -> BotCommandList {
 }
 
 /// Wire byte count when the payload is encoded as a full TS3 escaped `plugincmd` command.
-pub fn wire_command_len(
-    plugin: &str,
-    data: &str,
-    target: PluginCommandTarget,
-    target_id: Option<i32>,
-) -> Option<usize> {
-    build_plugin_command_line(plugin, data, target, target_id)
-        .ok()
-        .map(|line| line.len())
+pub fn wire_command_len(plugin: &str, data: &str, target: PluginCommandTarget) -> usize {
+    build_plugin_command_line(plugin, data, target).len()
 }
 
 /// Whether both the raw JSON and the TS3 escaped command with the appended `return_code` stay strictly under `MAX_PAYLOAD_BYTES` (1024).
-pub fn fits_wire_budget(
-    plugin: &str,
-    data: &str,
-    target: PluginCommandTarget,
-    target_id: Option<i32>,
-) -> bool {
+pub fn fits_wire_budget(plugin: &str, data: &str, target: PluginCommandTarget) -> bool {
     if data.len() >= MAX_PAYLOAD_BYTES {
         return false;
     }
-    wire_command_len(plugin, data, target, target_id)
-        .is_some_and(|len| len + MAX_RETURN_CODE_SUFFIX_BYTES < MAX_PAYLOAD_BYTES)
+    wire_command_len(plugin, data, target) + MAX_RETURN_CODE_SUFFIX_BYTES < MAX_PAYLOAD_BYTES
 }
 
 pub(crate) fn encode_identity_announce(
     identity: &PeerIdentity,
     noreply: bool,
     target: PluginCommandTarget,
-    target_id: Option<i32>,
 ) -> Option<String> {
-    encode_identity_payload("announce", identity, noreply, target, target_id)
+    encode_identity_payload("announce", identity, noreply, target)
 }
 
 pub(crate) fn encode_identity_ack(identity: &PeerIdentity, target_id: i32) -> Option<String> {
@@ -332,8 +318,7 @@ pub(crate) fn encode_identity_ack(identity: &PeerIdentity, target_id: i32) -> Op
         "announce_ack",
         identity,
         false,
-        PluginCommandTarget::Client,
-        Some(target_id),
+        PluginCommandTarget::Client(target_id),
     )
 }
 
@@ -361,7 +346,6 @@ fn encode_identity_payload(
     identity: &PeerIdentity,
     noreply: bool,
     target: PluginCommandTarget,
-    target_id: Option<i32>,
 ) -> Option<String> {
     let sanitized = sanitize_identity(identity);
     let mut payload = IdentityWirePayload {
@@ -376,7 +360,7 @@ fn encode_identity_payload(
 
     loop {
         let json = serde_json::to_string(&payload).ok()?;
-        if fits_wire_budget(IDENTITY_PLUGIN, &json, target, target_id) {
+        if fits_wire_budget(IDENTITY_PLUGIN, &json, target) {
             return Some(json);
         }
         if drop_excess_capability(&mut payload.capabilities)
@@ -432,8 +416,7 @@ pub(crate) fn encode_commands_ack(list: &BotCommandList, target_id: i32) -> Opti
         if fits_wire_budget(
             COMMANDS_PLUGIN,
             &json,
-            PluginCommandTarget::Client,
-            Some(target_id),
+            PluginCommandTarget::Client(target_id),
         ) {
             return Some(json);
         }
@@ -461,12 +444,7 @@ pub fn encode_panel_ack(panel: &WebPanelInfo, target_id: i32) -> Option<String> 
     };
     loop {
         let json = serde_json::to_string(&payload).ok()?;
-        if fits_wire_budget(
-            PANEL_PLUGIN,
-            &json,
-            PluginCommandTarget::Client,
-            Some(target_id),
-        ) {
+        if fits_wire_budget(PANEL_PLUGIN, &json, PluginCommandTarget::Client(target_id)) {
             return Some(json);
         }
         if payload.title.take().is_none() {
@@ -566,9 +544,8 @@ mod tests {
     #[test]
     fn identity_omits_empty_capabilities_and_false_noreply_and_roundtrips() {
         let id = PeerIdentity::new(ClientKind::FlSpeak, "FlSpeak", "0.1.14");
-        let normal_json =
-            encode_identity_announce(&id, false, PluginCommandTarget::CurrentChannel, None)
-                .expect("encode identity");
+        let normal_json = encode_identity_announce(&id, false, PluginCommandTarget::CurrentChannel)
+            .expect("encode identity");
         assert!(!normal_json.contains("capabilities"));
         assert!(!normal_json.contains("noreply"));
         assert_eq!(
@@ -579,7 +556,7 @@ mod tests {
             })
         );
 
-        let beacon_json = encode_identity_announce(&id, true, PluginCommandTarget::Server, None)
+        let beacon_json = encode_identity_announce(&id, true, PluginCommandTarget::Server)
             .expect("encode beacon");
         assert!(beacon_json.contains(r#""noreply":true"#));
         assert_eq!(
@@ -678,14 +655,10 @@ mod tests {
             .collect();
         let list = BotCommandList::new(many_spaced).with_prefix("!");
         let json = encode_commands_ack(&list, 65535).expect("fits after trimming");
-        let wire = build_plugin_command_line(
-            COMMANDS_PLUGIN,
-            &json,
-            PluginCommandTarget::Client,
-            Some(65535),
-        )
-        .expect("valid wire line");
-        let sent_line = crate::client::command_tracker::append_return_code(&wire, i32::MAX);
+        let wire =
+            build_plugin_command_line(COMMANDS_PLUGIN, &json, PluginCommandTarget::Client(65535));
+        let sent_line = crate::client::command_tracker::append_return_code(&wire, i32::MAX)
+            .expect("append return_code");
         assert!(
             sent_line.len() < MAX_PAYLOAD_BYTES,
             "escaped wire line with return_code must stay < 1024, got {}",
@@ -723,22 +696,20 @@ mod tests {
         let escaped_full = build_plugin_command_line(
             COMMANDS_PLUGIN,
             &raw_full,
-            PluginCommandTarget::Client,
-            Some(65535),
-        )
-        .unwrap();
+            PluginCommandTarget::Client(65535),
+        );
         assert!(escaped_full.len() >= MAX_PAYLOAD_BYTES);
 
         let trimmed_json = encode_commands_ack(&escape_list, 65535).expect("trimmed escape-heavy");
         let trimmed_wire = build_plugin_command_line(
             COMMANDS_PLUGIN,
             &trimmed_json,
-            PluginCommandTarget::Client,
-            Some(65535),
-        )
-        .unwrap();
+            PluginCommandTarget::Client(65535),
+        );
         assert!(
-            crate::client::command_tracker::append_return_code(&trimmed_wire, i32::MAX).len()
+            crate::client::command_tracker::append_return_code(&trimmed_wire, i32::MAX)
+                .expect("append return_code")
+                .len()
                 < MAX_PAYLOAD_BYTES
         );
         let Some(InboundMessage::CommandsListAck(trimmed_decoded)) =
@@ -761,15 +732,12 @@ mod tests {
             .with_capabilities(caps);
 
         let ack = encode_identity_ack(&oversized, 65535).expect("trims to fit wire budget");
-        let wire = build_plugin_command_line(
-            IDENTITY_PLUGIN,
-            &ack,
-            PluginCommandTarget::Client,
-            Some(65535),
-        )
-        .unwrap();
+        let wire =
+            build_plugin_command_line(IDENTITY_PLUGIN, &ack, PluginCommandTarget::Client(65535));
         assert!(
-            crate::client::command_tracker::append_return_code(&wire, i32::MAX).len()
+            crate::client::command_tracker::append_return_code(&wire, i32::MAX)
+                .expect("append return_code")
+                .len()
                 < MAX_PAYLOAD_BYTES
         );
         let Some(InboundMessage::IdentityAnnounceAck(decoded)) =
@@ -996,13 +964,11 @@ mod tests {
             if !fits_wire_budget(
                 PANEL_PLUGIN,
                 &with_title_json,
-                PluginCommandTarget::Client,
-                Some(65535),
+                PluginCommandTarget::Client(65535),
             ) && fits_wire_budget(
                 PANEL_PLUGIN,
                 &without_title_json,
-                PluginCommandTarget::Client,
-                Some(65535),
+                PluginCommandTarget::Client(65535),
             ) {
                 drop_title_url = Some(candidate);
                 break;
@@ -1013,15 +979,12 @@ mod tests {
         let panel = WebPanelInfo::new(drop_title_url.clone()).with_title(title);
         let encoded = encode_panel_ack(&panel, 65535).expect("fits after dropping title");
         assert!(!encoded.contains("title"));
-        let wire = build_plugin_command_line(
-            PANEL_PLUGIN,
-            &encoded,
-            PluginCommandTarget::Client,
-            Some(65535),
-        )
-        .unwrap();
+        let wire =
+            build_plugin_command_line(PANEL_PLUGIN, &encoded, PluginCommandTarget::Client(65535));
         assert!(
-            crate::client::command_tracker::append_return_code(&wire, i32::MAX).len()
+            crate::client::command_tracker::append_return_code(&wire, i32::MAX)
+                .expect("append return_code")
+                .len()
                 < MAX_PAYLOAD_BYTES
         );
         assert_eq!(

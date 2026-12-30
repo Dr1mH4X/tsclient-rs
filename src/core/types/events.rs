@@ -8,7 +8,6 @@ use crate::core::errors::Error;
 
 use super::channel::{ChannelChanges, ChannelInfo};
 use super::client::{ClientChanges, ClientInfo};
-use super::server::ServerInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewReadyEvent {
@@ -27,7 +26,7 @@ pub struct TextMessage {
     pub message: String,
     pub invoker_groups: Option<Vec<u64>>,
     pub target_mode: i32,
-    pub target_id: u64,
+    pub target_id: u16,
     pub invoker_id: i32,
 }
 
@@ -76,7 +75,7 @@ pub struct ClientEnterEvent {
     pub reason_id: Option<i32>,
 }
 
-/// Client property update, matching JS `ClientUpdatedEvent`, with the latest roster record after the merge.
+/// Client property update, matching JS `ClientUpdatedEvent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientUpdatedEvent {
     pub id: i32,
@@ -84,7 +83,6 @@ pub struct ClientUpdatedEvent {
     pub invoker_id: i32,
     pub invoker_name: String,
     pub invoker_uid: String,
-    pub current: Option<ClientInfo>,
 }
 
 /// A client was added to or removed from a server group; matches JS `ClientServerGroupEvent`.
@@ -130,13 +128,6 @@ pub struct ChannelCreatedEvent {
     pub channel_id: u64,
     /// The channel it sits under, or 0 at the top level.
     pub parent_id: u64,
-    /// The new channel: the server's defaults for a new channel with the
-    /// notification over them, since the server sends only the properties
-    /// that differ from those defaults (JS `CREATED_CHANNEL_DEFAULTS`). The
-    /// description is never sent; `ChannelDescriptionChanged` follows when
-    /// there is one. `parent_id`/`order` are as the server sent them; the
-    /// view may place it differently when it cannot follow them.
-    pub channel: ChannelInfo,
     /// The typed properties the notification carried; merge with `apply_channel_changes`.
     pub changes: ChannelChanges,
     pub invoker_id: i32,
@@ -163,8 +154,6 @@ pub struct ChannelEditedEvent {
     pub invoker_id: i32,
     pub invoker_name: String,
     pub invoker_uid: String,
-    /// Channel record after applying the change; `None` when the view is not ready or the channel is unknown.
-    pub current: Option<ChannelInfo>,
 }
 
 /// A channel being moved under another channel or reordered
@@ -435,7 +424,6 @@ pub enum Event {
     ClientChannelGroupChanged(ClientChannelGroupChangedEvent),
     ViewReady(ViewReadyEvent),
     ViewChanged(ViewChangedEvent),
-    ServerInfoUpdated(Box<ServerInfo>),
     ServerEdited(ServerEditedEvent),
     ChannelCreated(Box<ChannelCreatedEvent>),
     ChannelEdited(Box<ChannelEditedEvent>),
@@ -455,51 +443,41 @@ pub enum Event {
     PluginCommand(PluginCommandEvent),
     /// Catch-all notification delivered for every `notify*` row, modeled or not (JS `notification`).
     Notification(NotificationEvent),
-    RawNotification {
-        name: String,
-        items: Vec<HashMap<String, String>>,
-    },
-    NotificationOverflow {
-        queue: String,
-    },
 }
 
 impl Event {
-    /// Return the canonical [`super::enums::EventName`] for this event if it is part of the JS `EventMap`.
-    pub const fn event_name(&self) -> Option<super::enums::EventName> {
+    /// Return the canonical [`super::enums::EventName`] for this event (1:1 with JS `EventMap`).
+    pub const fn event_name(&self) -> super::enums::EventName {
         use super::enums::EventName;
         match self {
-            Self::TextMessage(_) => Some(EventName::TextMessage),
-            Self::ClientEnter(_) => Some(EventName::ClientEnter),
-            Self::ClientLeave(_) => Some(EventName::ClientLeave),
-            Self::ClientMoved(_) => Some(EventName::ClientMoved),
-            Self::ChannelCreated(_) => Some(EventName::ChannelCreated),
-            Self::ChannelEdited(_) => Some(EventName::ChannelEdited),
-            Self::ChannelMoved(_) => Some(EventName::ChannelMoved),
-            Self::ChannelDeleted(_) => Some(EventName::ChannelDeleted),
-            Self::ChannelDescriptionChanged(_) => Some(EventName::ChannelDescriptionChanged),
-            Self::ChannelPasswordChanged(_) => Some(EventName::ChannelPasswordChanged),
-            Self::ServerEdited(_) => Some(EventName::ServerEdited),
-            Self::ClientUpdated(_) => Some(EventName::ClientUpdated),
-            Self::ClientServerGroupAdded(_) => Some(EventName::ClientServerGroupAdded),
-            Self::ClientServerGroupRemoved(_) => Some(EventName::ClientServerGroupRemoved),
-            Self::ClientChannelGroupChanged(_) => Some(EventName::ClientChannelGroupChanged),
-            Self::ChannelSubscribed(_) => Some(EventName::ChannelSubscribed),
-            Self::ChannelUnsubscribed(_) => Some(EventName::ChannelUnsubscribed),
-            Self::PluginCommand(_) => Some(EventName::PluginCommand),
-            Self::ClientChatComposing(_) => Some(EventName::ClientChatComposing),
-            Self::ClientChatClosed(_) => Some(EventName::ClientChatClosed),
-            Self::ViewReady(_) => Some(EventName::ViewReady),
-            Self::ViewChanged(_) => Some(EventName::ViewChanged),
-            Self::Poked(_) => Some(EventName::Poked),
-            Self::VoiceData(_) => Some(EventName::VoiceData),
-            Self::Notification(_) => Some(EventName::Notification),
-            Self::Connected(_) => Some(EventName::Connected),
-            Self::Disconnected(_) => Some(EventName::Disconnected),
-            Self::Kicked(_) => Some(EventName::Kicked),
-            Self::ServerInfoUpdated(_)
-            | Self::RawNotification { .. }
-            | Self::NotificationOverflow { .. } => None,
+            Self::TextMessage(_) => EventName::TextMessage,
+            Self::ClientEnter(_) => EventName::ClientEnter,
+            Self::ClientLeave(_) => EventName::ClientLeave,
+            Self::ClientMoved(_) => EventName::ClientMoved,
+            Self::ChannelCreated(_) => EventName::ChannelCreated,
+            Self::ChannelEdited(_) => EventName::ChannelEdited,
+            Self::ChannelMoved(_) => EventName::ChannelMoved,
+            Self::ChannelDeleted(_) => EventName::ChannelDeleted,
+            Self::ChannelDescriptionChanged(_) => EventName::ChannelDescriptionChanged,
+            Self::ChannelPasswordChanged(_) => EventName::ChannelPasswordChanged,
+            Self::ServerEdited(_) => EventName::ServerEdited,
+            Self::ClientUpdated(_) => EventName::ClientUpdated,
+            Self::ClientServerGroupAdded(_) => EventName::ClientServerGroupAdded,
+            Self::ClientServerGroupRemoved(_) => EventName::ClientServerGroupRemoved,
+            Self::ClientChannelGroupChanged(_) => EventName::ClientChannelGroupChanged,
+            Self::ChannelSubscribed(_) => EventName::ChannelSubscribed,
+            Self::ChannelUnsubscribed(_) => EventName::ChannelUnsubscribed,
+            Self::PluginCommand(_) => EventName::PluginCommand,
+            Self::ClientChatComposing(_) => EventName::ClientChatComposing,
+            Self::ClientChatClosed(_) => EventName::ClientChatClosed,
+            Self::ViewReady(_) => EventName::ViewReady,
+            Self::ViewChanged(_) => EventName::ViewChanged,
+            Self::Poked(_) => EventName::Poked,
+            Self::VoiceData(_) => EventName::VoiceData,
+            Self::Notification(_) => EventName::Notification,
+            Self::Connected(_) => EventName::Connected,
+            Self::Disconnected(_) => EventName::Disconnected,
+            Self::Kicked(_) => EventName::Kicked,
         }
     }
 
@@ -529,7 +507,6 @@ impl Event {
                 | Self::ClientChatClosed(_)
                 | Self::Poked(_)
                 | Self::Notification(_)
-                | Self::RawNotification { .. }
         )
     }
 }

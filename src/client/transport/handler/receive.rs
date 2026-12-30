@@ -1,34 +1,59 @@
 //! Inbound UDP datagram decryption, replay/generation windows, fragmentation reassembly, and ACK/Ping handling.
 
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
 
+use crate::Error;
 use crate::core::types::Logger;
 
 use super::super::packet::{
-    Packet, PacketFlags, PacketType, is_unencrypted, packet_flags, packet_type_of_byte,
+    Packet, PacketFlags, PacketType, is_unencrypted, packet_flags, packet_type_raw_of_byte,
     parse_s2c_header,
 };
 use super::super::quicklz::Qlz;
 use super::{
-    HandlerCore, MAX_DATAGRAM_SIZE, MAX_QUEUED_BYTES, MAX_REASSEMBLED_SIZE, OnPacket, TAG_SIZE,
+    HandlerCore, MAX_DATAGRAM_SIZE, MAX_QUEUED_BYTES, MAX_REASSEMBLED_SIZE, OnPacket,
+    OnReceiveError, TAG_SIZE,
 };
 
 /// Packet types the server may legitimately send with `PacketFlags::Unencrypted`.
-/// `Command` and `CommandLow` must always be authenticated/encrypted.
-const fn is_unencrypted_allowed(p_type: PacketType) -> bool {
+/// `Command`, `CommandLow`, and unknown nibbles `9..=15` must never be accepted unencrypted.
+const fn is_unencrypted_allowed(p_type_raw: u8) -> bool {
     matches!(
-        p_type,
-        PacketType::Voice
-            | PacketType::VoiceWhisper
-            | PacketType::Ping
-            | PacketType::Pong
-            | PacketType::Ack
-            | PacketType::AckLow
-            | PacketType::Init1
+        PacketType::from_u8(p_type_raw),
+        Some(
+            PacketType::Voice
+                | PacketType::VoiceWhisper
+                | PacketType::Ping
+                | PacketType::Pong
+                | PacketType::Ack
+                | PacketType::AckLow
+                | PacketType::Init1
+        )
     )
+}
+
+pub(super) struct PostReceiveAck {
+    target_type: PacketType,
+    ack_id: u16,
+}
+
+pub(super) struct CollectedReceive {
+    pub(super) packets: Vec<Packet>,
+    pub(super) post_receive: Option<PostReceiveAck>,
+}
+
+impl CollectedReceive {
+    const fn empty() -> Self {
+        Self {
+            packets: Vec::new(),
+            post_receive: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -38,19 +63,68 @@ pub(super) fn handle_raw_packet(
     received_at: Instant,
     on_packet: &Arc<Mutex<Option<OnPacket>>>,
 ) {
-    let packets = handle_raw_packet_collect(c, raw, received_at);
-    deliver_packets(on_packet, packets);
+    if let Ok(outcome) = handle_raw_packet_collect(c, raw, received_at)
+        && deliver_packets(on_packet, outcome.packets).is_ok()
+        && let Some(post) = outcome.post_receive
+    {
+        update_post_receive_state(c, post);
+    }
 }
 
-pub(super) fn deliver_packets(on_packet: &Arc<Mutex<Option<OnPacket>>>, packets: Vec<Packet>) {
-    if packets.is_empty() {
-        return;
+fn panic_payload_to_error(payload: Box<dyn Any + Send>) -> Error {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        Error::Teamspeak((*msg).to_string())
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        Error::Teamspeak(msg.clone())
+    } else {
+        Error::Teamspeak("receive callback panicked".to_string())
     }
-    let mut cb = on_packet.lock();
-    if let Some(ref mut f) = *cb {
-        for pkt in packets {
-            f(pkt);
+}
+
+pub(super) fn deliver_packets(
+    on_packet: &Arc<Mutex<Option<OnPacket>>>,
+    packets: Vec<Packet>,
+) -> Result<(), Error> {
+    if packets.is_empty() {
+        return Ok(());
+    }
+    let mut cb_opt = on_packet.lock().take();
+    let res = if let Some(ref mut f) = cb_opt {
+        catch_unwind(AssertUnwindSafe(|| {
+            for pkt in packets {
+                f(pkt);
+            }
+        }))
+        .map_err(panic_payload_to_error)
+    } else {
+        Ok(())
+    };
+    if let Some(cb) = cb_opt {
+        let mut slot = on_packet.lock();
+        if slot.is_none() {
+            *slot = Some(cb);
         }
+    }
+    res
+}
+
+pub(super) fn deliver_receive_error(
+    core: &Arc<Mutex<HandlerCore>>,
+    on_receive_error: &Arc<Mutex<Option<OnReceiveError>>>,
+    err: Error,
+) {
+    let mut cb_opt = on_receive_error.lock().take();
+    if let Some(ref mut f) = cb_opt {
+        f(err);
+        let mut slot = on_receive_error.lock();
+        if slot.is_none() {
+            *slot = cb_opt;
+        }
+    } else {
+        let msg = err.to_string();
+        core.lock()
+            .logger
+            .debug("dropped a malformed packet", &[&msg]);
     }
 }
 
@@ -58,15 +132,14 @@ pub(super) fn handle_raw_packet_collect(
     c: &mut HandlerCore,
     raw: &[u8],
     received_at: Instant,
-) -> Vec<Packet> {
-    let mut out = Vec::new();
+) -> Result<CollectedReceive, Error> {
     if raw.len() < 11 {
-        return out;
+        return Ok(CollectedReceive::empty());
     }
     if raw.len() > MAX_DATAGRAM_SIZE {
         c.logger
             .debug("dropped an oversized datagram", &[&raw.len()]);
-        return out;
+        return Ok(CollectedReceive::empty());
     }
 
     let tag = &raw[..TAG_SIZE];
@@ -74,18 +147,12 @@ pub(super) fn handle_raw_packet_collect(
     let ciphertext = &raw[TAG_SIZE + 3..];
 
     let (parsed_id, parsed_type_flagged) = parse_s2c_header(header);
-    let Some(p_type) = packet_type_of_byte(parsed_type_flagged) else {
-        c.logger.debug(
-            "dropped a packet with unknown type nibble",
-            &[&(parsed_type_flagged & 0x0f)],
-        );
-        return out;
-    };
-    if p_type == PacketType::Init1 && c.crypt.crypto_init_complete {
-        return out;
+    let p_type_raw = packet_type_raw_of_byte(parsed_type_flagged);
+    if p_type_raw == PacketType::Init1 as u8 && c.crypt.crypto_init_complete() {
+        return Ok(CollectedReceive::empty());
     }
 
-    let generation_id = resolve_generation(c, parsed_id, p_type);
+    let generation_id = resolve_generation(c, parsed_id, p_type_raw);
 
     let mut p = Packet {
         type_flagged: parsed_type_flagged,
@@ -96,21 +163,23 @@ pub(super) fn handle_raw_packet_collect(
         received_at,
     };
 
-    let decrypted = decrypt_packet_data(c, &p, p_type, header, ciphertext, tag);
+    let decrypted = decrypt_packet_data(c, &p, p_type_raw, header, ciphertext, tag);
     let (plaintext, dummy_used) = match decrypted {
         Some(v) => v,
-        None => return out,
+        None => return Ok(CollectedReceive::empty()),
     };
     p.data = plaintext;
 
     // Only authenticated packets prove the server is still alive.
     c.last_message_received = received_at;
-    advance_receive_generation(c, p_type, p.id);
+    advance_receive_generation(c, p_type_raw, p.id);
     let now_ms = c.elapsed_ms(p.received_at);
-    c.traffic.record_received(p_type, raw.len(), now_ms);
-    c.packet_loss.record_received(p_type, p.id, now_ms);
+    c.traffic.record_received_raw(p_type_raw, raw.len(), now_ms);
+    if let Some(p_type) = PacketType::from_u8(p_type_raw) {
+        c.packet_loss.record_received(p_type, p.id, now_ms);
+    }
 
-    if p_type == PacketType::Pong && p.data.len() >= 2 {
+    if p_type_raw == PacketType::Pong as u8 && p.data.len() >= 2 {
         let acked = u16::from_be_bytes([p.data[0], p.data[1]]);
         let matched = if let Some(pos) = c.pings_sent.iter().position(|&(id, _)| id == acked) {
             if let Some((_, sent_at)) = c.pings_sent.remove(pos) {
@@ -128,40 +197,44 @@ pub(super) fn handle_raw_packet_collect(
         c.packet_loss.record_pong_received(acked, matched, now_ms);
     }
 
-    if p_type == PacketType::Ping {
-        send_pong(c, p.id, dummy_used);
-        return out;
+    if p_type_raw == PacketType::Ping as u8 {
+        send_pong(c, p.id, dummy_used)?;
+        return Ok(CollectedReceive::empty());
     }
 
-    if !handle_command_window_and_ack(c, &p, p_type, dummy_used) {
-        return out;
+    if !handle_command_window_and_ack(c, &p, p_type_raw, dummy_used)? {
+        return Ok(CollectedReceive::empty());
     }
 
-    handle_packet_queue(c, p.clone(), p_type, &mut out);
-    update_post_receive_state(c, &p, p_type);
-    out
+    let post_receive = extract_post_receive_ack(&p, p_type_raw);
+    let mut packets = Vec::new();
+    handle_packet_queue(c, p, p_type_raw, &mut packets);
+    Ok(CollectedReceive {
+        packets,
+        post_receive,
+    })
 }
 
-fn resolve_generation(c: &HandlerCore, id: u16, p_type: PacketType) -> u32 {
-    match p_type {
-        PacketType::Voice => c.recv_window_voice.get_generation(id as u32),
-        PacketType::VoiceWhisper => c.recv_window_voice_whisper.get_generation(id as u32),
-        PacketType::Command => c.recv_window_command.get_generation(id as u32),
-        PacketType::CommandLow => c.recv_window_command_low.get_generation(id as u32),
-        PacketType::Ping => c.recv_window_ping.get_generation(id as u32),
-        PacketType::Pong => c.recv_window_pong.get_generation(id as u32),
-        PacketType::Ack => c.send_window_command.get_generation(id as u32),
-        PacketType::AckLow => c.send_window_command_low.get_generation(id as u32),
-        PacketType::Init1 => 0,
+fn resolve_generation(c: &HandlerCore, id: u16, p_type_raw: u8) -> u32 {
+    match PacketType::from_u8(p_type_raw) {
+        Some(PacketType::Voice) => c.recv_window_voice.get_generation(id as u32),
+        Some(PacketType::VoiceWhisper) => c.recv_window_voice_whisper.get_generation(id as u32),
+        Some(PacketType::Command) => c.recv_window_command.get_generation(id as u32),
+        Some(PacketType::CommandLow) => c.recv_window_command_low.get_generation(id as u32),
+        Some(PacketType::Ping) => c.recv_window_ping.get_generation(id as u32),
+        Some(PacketType::Pong) => c.recv_window_pong.get_generation(id as u32),
+        Some(PacketType::Ack) => c.send_window_command.get_generation(id as u32),
+        Some(PacketType::AckLow) => c.send_window_command_low.get_generation(id as u32),
+        Some(PacketType::Init1) | None => 0,
     }
 }
 
-fn advance_receive_generation(c: &mut HandlerCore, p_type: PacketType, id: u16) {
-    match p_type {
-        PacketType::Voice => c.recv_window_voice.advance_after(id as u32),
-        PacketType::VoiceWhisper => c.recv_window_voice_whisper.advance_after(id as u32),
-        PacketType::Ping => c.recv_window_ping.advance_after(id as u32),
-        PacketType::Pong => c.recv_window_pong.advance_after(id as u32),
+fn advance_receive_generation(c: &mut HandlerCore, p_type_raw: u8, id: u16) {
+    match PacketType::from_u8(p_type_raw) {
+        Some(PacketType::Voice) => c.recv_window_voice.advance_after(id as u32),
+        Some(PacketType::VoiceWhisper) => c.recv_window_voice_whisper.advance_after(id as u32),
+        Some(PacketType::Ping) => c.recv_window_ping.advance_after(id as u32),
+        Some(PacketType::Pong) => c.recv_window_pong.advance_after(id as u32),
         _ => {}
     }
 }
@@ -169,26 +242,25 @@ fn advance_receive_generation(c: &mut HandlerCore, p_type: PacketType, id: u16) 
 fn decrypt_packet_data(
     c: &mut HandlerCore,
     p: &Packet,
-    p_type: PacketType,
+    p_type_raw: u8,
     header: &[u8],
     ciphertext: &[u8],
     tag: &[u8],
 ) -> Option<(Vec<u8>, bool)> {
     let unencrypted = is_unencrypted(p);
-    let dummy = !c.crypt.crypto_init_complete;
-    let p_type_val = p_type as u8;
+    let dummy = !c.crypt.crypto_init_complete();
     let generation = p.generation_id;
 
-    if unencrypted && !is_unencrypted_allowed(p_type) {
+    if unencrypted && !is_unencrypted_allowed(p_type_raw) {
         c.logger.debug(
             "dropped an unencrypted packet of a type that must be encrypted",
-            &[&p_type_val, &p.id],
+            &[&p_type_raw, &p.id],
         );
         return None;
     }
 
     if let Ok(plaintext) = c.crypt.decrypt(
-        p_type_val,
+        p_type_raw,
         p.id,
         generation,
         header,
@@ -206,9 +278,9 @@ fn decrypt_packet_data(
 
     // Only the acknowledgement of a command sent under the dummy key (clientek)
     // may still arrive encrypted with the dummy key after crypto init completes.
-    if p_type == PacketType::Ack && !unencrypted {
+    if p_type_raw == PacketType::Ack as u8 && !unencrypted {
         if let Ok(plaintext) = c.crypt.decrypt(
-            p_type_val, p.id, generation, header, ciphertext, tag, true, false,
+            p_type_raw, p.id, generation, header, ciphertext, tag, true, false,
         ) {
             if plaintext.len() >= 2 {
                 let acked = u16::from_be_bytes([plaintext[0], plaintext[1]]);
@@ -225,14 +297,15 @@ fn decrypt_packet_data(
 fn handle_command_window_and_ack(
     c: &mut HandlerCore,
     p: &Packet,
-    p_type: PacketType,
+    p_type_raw: u8,
     dummy_used: bool,
-) -> bool {
-    if p_type != PacketType::Command && p_type != PacketType::CommandLow {
-        return true;
-    }
+) -> Result<bool, Error> {
+    let is_command = match PacketType::from_u8(p_type_raw) {
+        Some(PacketType::Command) => true,
+        Some(PacketType::CommandLow) => false,
+        _ => return Ok(true),
+    };
 
-    let is_command = p_type == PacketType::Command;
     let ack_type = if is_command {
         PacketType::Ack
     } else {
@@ -252,9 +325,9 @@ fn handle_command_window_and_ack(
 
     if !in_window {
         if old_packet {
-            send_ack(c, p.id, ack_type, dummy_used);
+            send_ack(c, p.id, ack_type, dummy_used)?;
         }
-        return false;
+        return Ok(false);
     }
 
     let (held, needed) = {
@@ -283,47 +356,48 @@ fn handle_command_window_and_ack(
             "dropped a command packet: the receive queues are full",
             &[&p.id],
         );
-        return false;
+        return Ok(false);
     }
 
-    send_ack(c, p.id, ack_type, dummy_used);
-    true
+    send_ack(c, p.id, ack_type, dummy_used)?;
+    Ok(true)
 }
 
-fn send_ack(c: &mut HandlerCore, packet_id: u16, ack_type: PacketType, dummy_used: bool) {
+fn send_ack(
+    c: &mut HandlerCore,
+    packet_id: u16,
+    ack_type: PacketType,
+    dummy_used: bool,
+) -> Result<(), Error> {
     let mut ack_data = vec![0u8; 2];
     ack_data[..2].copy_from_slice(&packet_id.to_be_bytes());
-    match c.build_and_track_packet(ack_type, ack_data, 0, dummy_used) {
-        Ok(bytes) => c.queue_send(bytes),
-        Err(err) => c
-            .logger
-            .warn(&format!("failed to encrypt ACK packet: {err}"), &[]),
-    }
+    let bytes = c.build_and_track_packet(ack_type, ack_data, 0, dummy_used)?;
+    c.queue_send(bytes);
+    Ok(())
 }
 
-fn send_pong(c: &mut HandlerCore, p_id: u16, dummy_used: bool) {
+fn send_pong(c: &mut HandlerCore, p_id: u16, dummy_used: bool) -> Result<(), Error> {
     let mut pong_data = vec![0u8; 2];
     pong_data[..2].copy_from_slice(&p_id.to_be_bytes());
-    match c.build_and_track_packet(
+    let bytes = c.build_and_track_packet(
         PacketType::Pong,
         pong_data,
         PacketFlags::Unencrypted,
         dummy_used,
-    ) {
-        Ok(bytes) => c.queue_send(bytes),
-        Err(err) => c
-            .logger
-            .warn(&format!("failed to encrypt Pong packet: {err}"), &[]),
-    }
+    )?;
+    c.queue_send(bytes);
+    Ok(())
 }
 
-fn handle_packet_queue(c: &mut HandlerCore, p: Packet, p_type: PacketType, out: &mut Vec<Packet>) {
-    if p_type != PacketType::Command && p_type != PacketType::CommandLow {
-        out.push(p);
-        return;
-    }
-
-    let is_command = p_type == PacketType::Command;
+fn handle_packet_queue(c: &mut HandlerCore, p: Packet, p_type_raw: u8, out: &mut Vec<Packet>) {
+    let is_command = match PacketType::from_u8(p_type_raw) {
+        Some(PacketType::Command) => true,
+        Some(PacketType::CommandLow) => false,
+        _ => {
+            out.push(p);
+            return;
+        }
+    };
     c.hold_packet(is_command, p);
 
     loop {
@@ -488,15 +562,22 @@ fn try_decompress(logger: &Arc<dyn Logger>, packet: &mut Packet) -> bool {
     }
 }
 
-fn update_post_receive_state(c: &mut HandlerCore, p: &Packet, p_type: PacketType) {
-    if (p_type == PacketType::Ack || p_type == PacketType::AckLow) && p.data.len() >= 2 {
-        let ack_id = u16::from_be_bytes([p.data[0], p.data[1]]);
-        let target_type = if p_type == PacketType::Ack {
-            PacketType::Command
-        } else {
-            PacketType::CommandLow
-        };
-        let key = ((target_type as i64) << 16) | ack_id as i64;
-        c.ack_manager.remove(&key);
+fn extract_post_receive_ack(p: &Packet, p_type_raw: u8) -> Option<PostReceiveAck> {
+    let target_type = match PacketType::from_u8(p_type_raw) {
+        Some(PacketType::Ack) => PacketType::Command,
+        Some(PacketType::AckLow) => PacketType::CommandLow,
+        _ => return None,
+    };
+    if p.data.len() < 2 {
+        return None;
     }
+    Some(PostReceiveAck {
+        target_type,
+        ack_id: u16::from_be_bytes([p.data[0], p.data[1]]),
+    })
+}
+
+pub(super) fn update_post_receive_state(c: &mut HandlerCore, post: PostReceiveAck) {
+    let key = ((post.target_type as i64) << 16) | post.ack_id as i64;
+    c.ack_manager.remove(&key);
 }

@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use crate::core::command::{CommandRequest, ResponseSpec, with_voice_response};
+
 /// TeamSpeak 6 S3 file transfer command names (mirrors JS `S3CommandName`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum S3CommandName {
@@ -117,21 +119,101 @@ impl fmt::Display for S3NotificationName {
     }
 }
 
+/// Return the voice-protocol [`ResponseSpec`] for an S3 command
+/// (mirrors `teamspeak-js/src/file/s3/protocol.ts` `S3_RESPONSES`).
+pub(crate) fn s3_response_spec(command: S3CommandName) -> ResponseSpec {
+    match command {
+        S3CommandName::GetPresignedURL => ResponseSpec::correlated(
+            &[S3NotificationName::PresignedURLs.as_str()],
+            "return_code",
+            None,
+            false,
+        ),
+        S3CommandName::DeleteFile | S3CommandName::DeleteFiles => ResponseSpec::correlated(
+            &[S3NotificationName::Delete.as_str()],
+            "return_code",
+            None,
+            true,
+        ),
+        S3CommandName::ListFiles => ResponseSpec::correlated(
+            &[S3NotificationName::FileList.as_str()],
+            "return_code",
+            None,
+            false,
+        ),
+        S3CommandName::RenameFile | S3CommandName::RenameFiles => ResponseSpec::correlated(
+            &[S3NotificationName::Rename.as_str()],
+            "return_code",
+            None,
+            true,
+        ),
+        S3CommandName::UploadDoneNotification => ResponseSpec::correlated(
+            &[S3NotificationName::UploadDone.as_str()],
+            "return_code",
+            None,
+            true,
+        ),
+    }
+}
+
+/// Attach the voice-protocol [`ResponseSpec`] for an S3 command request
+/// (mirrors `teamspeak-js/src/file/s3/protocol.ts` `s3Request`).
+pub(crate) fn s3_request(command: S3CommandName, request: CommandRequest) -> CommandRequest {
+    with_voice_response(request, s3_response_spec(command))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::command::get_voice_response;
 
     #[test]
     fn round_trips_all_s3_command_and_notification_names() {
         assert_eq!(S3CommandName::ALL.len(), 7);
         for &cmd in S3CommandName::ALL {
             assert_eq!(S3CommandName::from_str_value(cmd.as_str()), Some(cmd));
+            assert_eq!(cmd.to_string(), cmd.as_str());
         }
         assert_eq!(S3NotificationName::ALL.len(), 5);
         for &notif in S3NotificationName::ALL {
             assert_eq!(
                 S3NotificationName::from_str_value(notif.as_str()),
                 Some(notif)
+            );
+            assert_eq!(notif.to_string(), notif.as_str());
+        }
+    }
+
+    #[test]
+    fn s3_request_attaches_exact_response_spec_for_every_command() {
+        let cases = [
+            (
+                S3CommandName::GetPresignedURL,
+                S3NotificationName::PresignedURLs,
+                false,
+            ),
+            (
+                S3CommandName::ListFiles,
+                S3NotificationName::FileList,
+                false,
+            ),
+            (S3CommandName::DeleteFile, S3NotificationName::Delete, true),
+            (S3CommandName::DeleteFiles, S3NotificationName::Delete, true),
+            (S3CommandName::RenameFile, S3NotificationName::Rename, true),
+            (S3CommandName::RenameFiles, S3NotificationName::Rename, true),
+            (
+                S3CommandName::UploadDoneNotification,
+                S3NotificationName::UploadDone,
+                true,
+            ),
+        ];
+        for (cmd, notif, ends_command) in cases {
+            let req = s3_request(cmd, CommandRequest::new(cmd.as_str()).param("chid", 1u64));
+            assert_eq!(req.command, cmd.as_str());
+            let spec = get_voice_response(&req).expect("response spec attached");
+            assert_eq!(
+                spec,
+                &ResponseSpec::correlated(&[notif.as_str()], "return_code", None, ends_command)
             );
         }
     }

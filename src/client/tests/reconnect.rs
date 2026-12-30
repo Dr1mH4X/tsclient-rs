@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use crate::client::transport::PacketType;
+use crate::core::reconnect::PartialBackoffPolicy;
 
 use super::super::*;
 use super::harness::{
@@ -16,35 +17,43 @@ async fn reconnect_loop_reports_events_transitions_view_and_stops_on_disconnect(
     let addr = server.local_addr().unwrap().to_string();
 
     let mut client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         addr,
         "Bot".to_string(),
         ClientOptions {
             reconnect: Some(ReconnectOptions {
-                initial_delay_ms: 25,
-                max_delay_ms: 25,
-                factor: 1.0,
-                jitter: 0.0,
-                max_attempts: 0,
-                backoff: None,
+                backoff: Some(PartialBackoffPolicy {
+                    initial_delay_ms: Some(25),
+                    max_delay_ms: Some(25),
+                    factor: Some(1.0),
+                    jitter: Some(0.0),
+                    max_attempts: Some(0),
+                }),
                 should_retry: None,
             }),
             ..Default::default()
         },
-    );
+    )
+    .expect("valid client options");
 
     let (conn_tx, mut conn_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
     let (disc_tx, mut disc_rx) = tokio::sync::mpsc::unbounded_channel::<(bool, bool)>();
-    client.on_connected(Arc::new(move |ev| {
-        if let Event::Connected(c) = ev {
-            let _ = conn_tx.send(c.reconnected);
-        }
-    }));
-    client.on_disconnected(Arc::new(move |ev| {
-        if let Event::Disconnected(d) = ev {
-            let _ = disc_tx.send((d.error.is_some(), d.will_reconnect));
-        }
-    }));
+    let _ = client.on(
+        EventName::Connected,
+        Arc::new(move |ev| {
+            if let Event::Connected(c) = ev {
+                let _ = conn_tx.send(c.reconnected);
+            }
+        }),
+    );
+    let _ = client.on(
+        EventName::Disconnected,
+        Arc::new(move |ev| {
+            if let Event::Disconnected(d) = ev {
+                let _ = disc_tx.send((d.error.is_some(), d.will_reconnect));
+            }
+        }),
+    );
 
     // 1. Initial connect() -> ConnectedEvent { reconnected: false }, ViewStatus::Live.
     let peer1 = connect_over_loopback(
@@ -60,9 +69,9 @@ async fn reconnect_loop_reports_events_transitions_view_and_stops_on_disconnect(
         .unwrap()
         .unwrap();
     assert!(!first_reconnected);
-    client.wait_view_ready(None).await.unwrap();
-    assert_eq!(client.view_status(), ViewStatus::Live);
-    assert_eq!(client.channels().len(), 1);
+    client.view().when_ready(None).await.unwrap();
+    assert_eq!(client.view().status(), ViewStatus::Live);
+    assert_eq!(client.view().channels().len(), 1);
 
     // 2. Simulate unexpected transport drop -> ViewStatus::Stale, Disconnected { error: Some, will_reconnect: true }.
     let close_tx = client.inner.lock().close_tx.clone();
@@ -74,11 +83,11 @@ async fn reconnect_loop_reports_events_transitions_view_and_stops_on_disconnect(
         .unwrap();
     assert!(had_err);
     assert!(will_reconnect);
-    assert_eq!(client.view_status(), ViewStatus::Stale);
+    assert_eq!(client.view().status(), ViewStatus::Stale);
 
     // 3. Reconnect loop opens a new UDP socket, resets view to Loading, and completes handshake -> reconnected: true.
     let peer2 = recv_init1_from_new_peer(&server, Some(peer1)).await;
-    assert_eq!(client.view_status(), ViewStatus::Loading);
+    assert_eq!(client.view().status(), ViewStatus::Loading);
     complete_loopback_handshake(
         &client.inner,
         &client.handler,
@@ -93,9 +102,9 @@ async fn reconnect_loop_reports_events_transitions_view_and_stops_on_disconnect(
         .unwrap()
         .unwrap();
     assert!(second_reconnected);
-    client.wait_view_ready(None).await.unwrap();
-    assert_eq!(client.view_status(), ViewStatus::Live);
-    assert_eq!(client.channels()[0].name, "AfterReconnect");
+    client.view().when_ready(None).await.unwrap();
+    assert_eq!(client.view().status(), ViewStatus::Live);
+    assert_eq!(client.view().channels()[0].name, "AfterReconnect");
 
     // 4. Explicit disconnect() -> Disconnected { error: None, will_reconnect: false }, no reconnect follows.
     client.disconnect().await.unwrap();
@@ -116,28 +125,33 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let mut client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             addr,
             "Bot".to_string(),
             ClientOptions {
                 reconnect: Some(ReconnectOptions {
-                    initial_delay_ms: 60_000,
-                    max_delay_ms: 60_000,
-                    factor: 1.0,
-                    jitter: 0.0,
-                    max_attempts: 0,
-                    backoff: None,
+                    backoff: Some(PartialBackoffPolicy {
+                        initial_delay_ms: Some(60_000),
+                        max_delay_ms: Some(60_000),
+                        factor: Some(1.0),
+                        jitter: Some(0.0),
+                        max_attempts: Some(0),
+                    }),
                     should_retry: None,
                 }),
                 ..Default::default()
             },
-        );
+        )
+        .expect("valid client options");
         let (disc_tx, mut disc_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
-        client.on_disconnected(Arc::new(move |ev| {
-            if let Event::Disconnected(d) = ev {
-                let _ = disc_tx.send(d.will_reconnect);
-            }
-        }));
+        let _ = client.on(
+            EventName::Disconnected,
+            Arc::new(move |ev| {
+                if let Event::Disconnected(d) = ev {
+                    let _ = disc_tx.send(d.will_reconnect);
+                }
+            }),
+        );
 
         let _peer = connect_over_loopback(&mut client, &server, None, "").await;
 
@@ -166,17 +180,18 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
         let asked = Arc::new(Mutex::new(Vec::<u32>::new()));
         let asked_cb = Arc::clone(&asked);
         let mut client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             addr,
             "Bot".to_string(),
             ClientOptions {
                 reconnect: Some(ReconnectOptions {
-                    initial_delay_ms: 15,
-                    max_delay_ms: 15,
-                    factor: 1.0,
-                    jitter: 0.0,
-                    max_attempts: 5,
-                    backoff: None,
+                    backoff: Some(PartialBackoffPolicy {
+                        initial_delay_ms: Some(15),
+                        max_delay_ms: Some(15),
+                        factor: Some(1.0),
+                        jitter: Some(0.0),
+                        max_attempts: Some(5),
+                    }),
                     should_retry: Some(Arc::new(move |_err, attempt| {
                         asked_cb.lock().push(attempt);
                         false
@@ -184,13 +199,17 @@ async fn reconnect_loop_cancels_backoff_immediately_on_disconnect_and_asks_shoul
                 }),
                 ..Default::default()
             },
-        );
+        )
+        .expect("valid client options");
         let (disc_tx, mut disc_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
-        client.on_disconnected(Arc::new(move |ev| {
-            if let Event::Disconnected(d) = ev {
-                let _ = disc_tx.send(d.will_reconnect);
-            }
-        }));
+        let _ = client.on(
+            EventName::Disconnected,
+            Arc::new(move |ev| {
+                if let Event::Disconnected(d) = ev {
+                    let _ = disc_tx.send(d.will_reconnect);
+                }
+            }),
+        );
 
         let _peer = connect_over_loopback(&mut client, &server, None, "").await;
 
@@ -214,22 +233,24 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let mut client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             addr,
             "Bot".to_string(),
             ClientOptions {
                 reconnect: Some(ReconnectOptions {
-                    initial_delay_ms: 20,
-                    max_delay_ms: 20,
-                    factor: 1.0,
-                    jitter: 0.0,
-                    max_attempts: 0,
-                    backoff: None,
+                    backoff: Some(PartialBackoffPolicy {
+                        initial_delay_ms: Some(20),
+                        max_delay_ms: Some(20),
+                        factor: Some(1.0),
+                        jitter: Some(0.0),
+                        max_attempts: Some(0),
+                    }),
                     should_retry: None,
                 }),
                 ..Default::default()
             },
-        );
+        )
+        .expect("valid client options");
 
         let peer1 = connect_over_loopback(&mut client, &server, None, "").await;
 
@@ -265,22 +286,24 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let mut client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             addr,
             "Bot".to_string(),
             ClientOptions {
                 reconnect: Some(ReconnectOptions {
-                    initial_delay_ms: 120,
-                    max_delay_ms: 120,
-                    factor: 1.0,
-                    jitter: 0.0,
-                    max_attempts: 0,
-                    backoff: None,
+                    backoff: Some(PartialBackoffPolicy {
+                        initial_delay_ms: Some(120),
+                        max_delay_ms: Some(120),
+                        factor: Some(1.0),
+                        jitter: Some(0.0),
+                        max_attempts: Some(0),
+                    }),
                     should_retry: None,
                 }),
                 ..Default::default()
             },
-        );
+        )
+        .expect("valid client options");
 
         let peer1 = connect_over_loopback(&mut client, &server, None, "").await;
 
@@ -309,28 +332,33 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let mut client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             addr,
             "Bot".to_string(),
             ClientOptions {
                 reconnect: Some(ReconnectOptions {
-                    initial_delay_ms: 15,
-                    max_delay_ms: 15,
-                    factor: 1.0,
-                    jitter: 0.0,
-                    max_attempts: 3,
-                    backoff: None,
+                    backoff: Some(PartialBackoffPolicy {
+                        initial_delay_ms: Some(15),
+                        max_delay_ms: Some(15),
+                        factor: Some(1.0),
+                        jitter: Some(0.0),
+                        max_attempts: Some(3),
+                    }),
                     should_retry: None,
                 }),
                 ..Default::default()
             },
-        );
+        )
+        .expect("valid client options");
         let (disc_tx, mut disc_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
-        client.on_disconnected(Arc::new(move |ev| {
-            if let Event::Disconnected(d) = ev {
-                let _ = disc_tx.send(d.will_reconnect);
-            }
-        }));
+        let _ = client.on(
+            EventName::Disconnected,
+            Arc::new(move |ev| {
+                if let Event::Disconnected(d) = ev {
+                    let _ = disc_tx.send(d.will_reconnect);
+                }
+            }),
+        );
 
         let _peer1 = connect_over_loopback(
             &mut client,
@@ -355,28 +383,33 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
         let mut client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             addr,
             "Bot".to_string(),
             ClientOptions {
                 reconnect: Some(ReconnectOptions {
-                    initial_delay_ms: 15,
-                    max_delay_ms: 15,
-                    factor: 1.0,
-                    jitter: 0.0,
-                    max_attempts: 2,
-                    backoff: None,
+                    backoff: Some(PartialBackoffPolicy {
+                        initial_delay_ms: Some(15),
+                        max_delay_ms: Some(15),
+                        factor: Some(1.0),
+                        jitter: Some(0.0),
+                        max_attempts: Some(2),
+                    }),
                     should_retry: None,
                 }),
                 ..Default::default()
             },
-        );
+        )
+        .expect("valid client options");
         let (disc_tx, mut disc_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
-        client.on_disconnected(Arc::new(move |ev| {
-            if let Event::Disconnected(d) = ev {
-                let _ = disc_tx.send(d.will_reconnect);
-            }
-        }));
+        let _ = client.on(
+            EventName::Disconnected,
+            Arc::new(move |ev| {
+                if let Event::Disconnected(d) = ev {
+                    let _ = disc_tx.send(d.will_reconnect);
+                }
+            }),
+        );
 
         let peer1 = connect_over_loopback(&mut client, &server, None, "").await;
         let close_tx = client.inner.lock().close_tx.clone();
@@ -394,7 +427,9 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         for attempt_idx in 1..=2 {
             let peer = recv_init1_from_new_peer(&server, Some(last_peer)).await;
             last_peer = peer;
-            let mut dummy_crypt = Crypt::new(crate::client::crypto::generate_identity(0));
+            let mut dummy_crypt = Crypt::new(
+                crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            );
             let err_pkt = build_s2c_encrypted_datagram(
                 &mut dummy_crypt,
                 PacketType::Command,
@@ -420,4 +455,46 @@ async fn reconnect_loop_retries_immediate_drop_and_stops_on_manual_connect_or_ma
         assert!(!client.inner.lock().reconnecting);
         assert_eq!(client.status(), ClientStatus::Disconnected);
     }
+}
+
+#[test]
+fn cached_retry_answer_uses_failure_identity_not_debug_string() {
+    let calls = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let calls_cb = Arc::clone(&calls);
+    let client = Client::new(
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+        "127.0.0.1:9987".to_string(),
+        "Bot".to_string(),
+        ClientOptions {
+            reconnect: Some(ReconnectOptions {
+                backoff: Some(PartialBackoffPolicy {
+                    initial_delay_ms: Some(15),
+                    max_delay_ms: Some(15),
+                    factor: Some(1.0),
+                    jitter: Some(0.0),
+                    max_attempts: Some(5),
+                }),
+                should_retry: Some(Arc::new(move |_err, attempt| {
+                    calls_cb.lock().push(attempt);
+                    true
+                })),
+            }),
+            ..Default::default()
+        },
+    )
+    .expect("valid client options");
+
+    let mut inner = client.inner.lock();
+    let id1 = inner.next_failure_id();
+    let id2 = inner.next_failure_id();
+    assert_ne!(id1, id2);
+
+    // Same failure identity + same attempt hits the cache and asks `should_retry` once.
+    assert!(inner.evaluate_will_reconnect(&Error::ConnectionTimeout, 1, id1));
+    assert!(inner.evaluate_will_reconnect(&Error::ConnectionTimeout, 1, id1));
+    assert_eq!(*calls.lock(), vec![1]);
+
+    // A distinct failure with the identical `Debug` string at the same attempt misses the cache.
+    assert!(inner.evaluate_will_reconnect(&Error::ConnectionTimeout, 1, id2));
+    assert_eq!(*calls.lock(), vec![1, 1]);
 }

@@ -72,7 +72,9 @@ use super::traffic::{
 };
 
 use self::outbound::{send_fragmented, send_group_whisper, send_voice, send_whisper};
-use self::receive::{deliver_packets, handle_raw_packet_collect};
+use self::receive::{
+    deliver_packets, deliver_receive_error, handle_raw_packet_collect, update_post_receive_state,
+};
 use self::resend::{check_resends_collect, deliver_close, mark_closed};
 
 const MAX_OUT_PACKET_SIZE: usize = 500;
@@ -106,6 +108,10 @@ pub const MAX_REASSEMBLED_SIZE: usize = 1 << 20;
 
 pub type OnPacket = Box<dyn FnMut(Packet) + Send>;
 pub type OnClose = Box<dyn FnMut(Option<Error>) + Send>;
+/// Called with the socket once it is open, before the handshake's first packet is sent.
+pub type OnOpen = Box<dyn FnMut(Arc<dyn DatagramSocket>) + Send>;
+/// Called when a received datagram cannot be handled or packet delivery fails.
+pub type OnReceiveError = Box<dyn FnMut(Error) + Send>;
 
 struct ResendPacket {
     packet: Packet,
@@ -151,6 +157,40 @@ struct HandlerCore {
     logger: Arc<dyn Logger>,
 }
 
+#[derive(Clone)]
+struct CallbackHandles {
+    on_packet: Arc<Mutex<Option<OnPacket>>>,
+    on_close: Arc<Mutex<Option<OnClose>>>,
+    on_open: Arc<Mutex<Option<OnOpen>>>,
+    on_receive_error: Arc<Mutex<Option<OnReceiveError>>>,
+}
+
+impl CallbackHandles {
+    fn new() -> Self {
+        Self {
+            on_packet: Arc::new(Mutex::new(None)),
+            on_close: Arc::new(Mutex::new(None)),
+            on_open: Arc::new(Mutex::new(None)),
+            on_receive_error: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn clear(&self) {
+        self.on_packet.lock().take();
+        self.on_close.lock().take();
+        self.on_open.lock().take();
+        self.on_receive_error.lock().take();
+    }
+}
+
+struct ClearCallbacksOnDrop(CallbackHandles);
+
+impl Drop for ClearCallbacksOnDrop {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
 // ---- PacketSender (lightweight handle for bg tasks) --------------------------
 
 /// A lightweight handle that can send packets, cloned for background tasks.
@@ -159,6 +199,7 @@ pub struct PacketSender {
     core: Arc<Mutex<HandlerCore>>,
     send_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
     shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    callbacks: CallbackHandles,
 }
 
 impl PacketSender {
@@ -171,18 +212,9 @@ impl PacketSender {
         send_fragmented(&self.core, &self.send_tx, p_type, data, flags);
     }
 
-    pub fn send_voice_packet(&self, data: Vec<u8>, codec: i32) -> Result<(), Error> {
-        send_voice(&self.core, &self.send_tx, data, codec)
-    }
-
     /// Total packets resent by this handler so far.
     pub fn resends(&self) -> u64 {
         self.core.lock().resends
-    }
-
-    /// Whether the transport socket is currently open.
-    pub fn is_open(&self) -> bool {
-        !self.core.lock().closed && self.send_tx.lock().is_some()
     }
 
     /// Whether a dummy-keyed `clientek` ACK is still pending.
@@ -195,22 +227,9 @@ impl PacketSender {
         core.client_id = id as u16;
     }
 
-    pub fn set_crypto_init_complete(&self) {
-        let mut core = self.core.lock();
-        core.crypt.crypto_init_complete = true;
-    }
-
     pub fn received_final_init_ack(&self) {
         let mut core = self.core.lock();
         core.init_packet_check = None;
-    }
-
-    pub fn create_command_sender(&self) -> Arc<dyn Fn(Vec<u8>) + Send + Sync> {
-        let core = Arc::clone(&self.core);
-        let send_tx = Arc::clone(&self.send_tx);
-        Arc::new(move |data: Vec<u8>| {
-            send_fragmented(&core, &send_tx, PacketType::Command, data, 0);
-        })
     }
 
     /// What this connection has carried so far, per direction and class.
@@ -229,7 +248,7 @@ impl PacketSender {
     }
 
     /// Close the handler — mirrors `PacketHandler::close()`.
-    /// Sets closed flag, signals shutdown, and drops the send channel.
+    /// Sets closed flag, signals shutdown, drops the send channel, and releases callbacks.
     pub fn close(&self) {
         let mut core = self.core.lock();
         if core.closed {
@@ -242,12 +261,12 @@ impl PacketSender {
             let _ = tx.send(true);
         }
         self.send_tx.lock().take();
+        self.callbacks.clear();
     }
 }
 
 pub struct PacketHandler {
-    on_packet: Mutex<Option<OnPacket>>,
-    on_close: Mutex<Option<OnClose>>,
+    callbacks: CallbackHandles,
     core: Arc<Mutex<HandlerCore>>,
     send_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
     shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
@@ -256,27 +275,43 @@ pub struct PacketHandler {
 
 impl PacketHandler {
     pub fn set_on_packet(&self, cb: OnPacket) {
-        *self.on_packet.lock() = Some(cb);
+        if self.core.lock().closed {
+            return;
+        }
+        *self.callbacks.on_packet.lock() = Some(cb);
     }
 
     pub fn set_on_close(&self, cb: OnClose) {
-        *self.on_close.lock() = Some(cb);
+        if self.core.lock().closed {
+            return;
+        }
+        *self.callbacks.on_close.lock() = Some(cb);
+    }
+
+    #[cfg(test)]
+    pub fn set_on_open(&self, cb: OnOpen) {
+        if self.core.lock().closed {
+            return;
+        }
+        *self.callbacks.on_open.lock() = Some(cb);
+    }
+
+    pub fn set_on_receive_error(&self, cb: OnReceiveError) {
+        if self.core.lock().closed {
+            return;
+        }
+        *self.callbacks.on_receive_error.lock() = Some(cb);
     }
 
     pub fn new(crypt: Crypt, logger: Arc<dyn Logger>) -> Self {
-        let mut packet_counter = [0u16; 9];
-        packet_counter[PacketType::Command as usize] = 1;
-        packet_counter[PacketType::Init1 as usize] = 101;
-
         Self {
-            on_packet: Mutex::new(None),
-            on_close: Mutex::new(None),
+            callbacks: CallbackHandles::new(),
             core: Arc::new(Mutex::new(HandlerCore {
                 crypt,
                 client_id: 0,
                 closed: false,
                 last_message_received: Instant::now(),
-                packet_counter,
+                packet_counter: [0u16; 9],
                 generation_counter: [0u32; 9],
                 recv_window_command: GenerationWindow::new(1 << 16, RECEIVE_PACKET_WINDOW_SIZE),
                 recv_window_command_low: GenerationWindow::new(1 << 16, RECEIVE_PACKET_WINDOW_SIZE),
@@ -314,6 +349,7 @@ impl PacketHandler {
     }
 
     /// Total packets resent by this handler so far.
+    #[cfg(test)]
     pub fn resends(&self) -> u64 {
         self.core.lock().resends
     }
@@ -328,16 +364,13 @@ impl PacketHandler {
         !self.core.lock().dummy_command_ids.is_empty()
     }
 
+    #[cfg(test)]
     pub fn set_client_id(&self, id: i32) {
         let mut core = self.core.lock();
         core.client_id = id as u16;
     }
 
-    pub fn set_crypto_init_complete(&self) {
-        let mut core = self.core.lock();
-        core.crypt.crypto_init_complete = true;
-    }
-
+    #[cfg(test)]
     pub fn received_final_init_ack(&self) {
         let mut core = self.core.lock();
         core.init_packet_check = None;
@@ -355,6 +388,7 @@ impl PacketHandler {
             let _ = tx.send(true);
         }
         self.send_tx.lock().take();
+        self.callbacks.clear();
     }
 
     /// Take the background task handle (must call `close()` first).
@@ -386,6 +420,7 @@ impl PacketHandler {
         factory: Option<&SocketFactory>,
         signal: Option<&AbortSignal>,
     ) -> Result<(Arc<dyn DatagramSocket>, SocketAddr), crate::Error> {
+        let (host, port) = crate::core::helpers::parse_connect_address(addr)?;
         if let Some(sig) = signal
             && sig.is_aborted()
         {
@@ -394,7 +429,6 @@ impl PacketHandler {
             ));
         }
 
-        let (host, port) = crate::core::helpers::parse_connect_address(addr)?;
         let lookup_fut = tokio::net::lookup_host((host.as_str(), port));
         let lookup_res = if let Some(sig) = signal {
             tokio::select! {
@@ -455,24 +489,29 @@ impl PacketHandler {
     #[cfg(test)]
     pub(crate) fn start_with_socket(&self, socket: Arc<UdpSocket>) {
         let dyn_socket: Arc<dyn DatagramSocket> = socket;
-        self.start_with_datagram_socket(dyn_socket);
+        self.start(dyn_socket);
     }
 
-    pub(crate) fn start_with_datagram_socket(&self, socket: Arc<dyn DatagramSocket>) {
-        if self.core.lock().closed {
-            return;
+    /// Take over a connected socket and start the handshake on it.
+    pub fn start(&self, socket: Arc<dyn DatagramSocket>) {
+        {
+            let mut core = self.core.lock();
+            if core.closed {
+                return;
+            }
+            core.last_message_received = Instant::now();
+            core.packet_counter[PacketType::Command as usize] = 1;
+            core.packet_counter[PacketType::Init1 as usize] = 101;
         }
         let (send_tx, send_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let on_packet = Arc::new(Mutex::new(self.on_packet.lock().take()));
-        let on_close = Arc::new(Mutex::new(self.on_close.lock().take()));
-
+        let callbacks = self.callbacks.clone();
         let core = Arc::clone(&self.core);
         let bg_socket = Arc::clone(&socket);
 
         let handle = tokio::spawn(async move {
-            bg_task(core, bg_socket, send_rx, shutdown_rx, on_packet, on_close).await;
+            bg_task(core, bg_socket, send_rx, shutdown_rx, callbacks).await;
         });
 
         *self.bg_handle.lock() = Some(handle);
@@ -480,10 +519,11 @@ impl PacketHandler {
         *self.shutdown_tx.lock() = Some(shutdown_tx);
     }
 
-    pub async fn connect(&self, addr: &str) -> Result<(), crate::Error> {
-        self.connect_with_options(addr, None, None).await
+    pub(crate) fn start_with_datagram_socket(&self, socket: Arc<dyn DatagramSocket>) {
+        self.start(socket);
     }
 
+    #[cfg(test)]
     pub async fn connect_with_options(
         &self,
         addr: &str,
@@ -491,11 +531,11 @@ impl PacketHandler {
         signal: Option<&AbortSignal>,
     ) -> Result<(), crate::Error> {
         if self.core.lock().closed {
-            return Err(Error::NotConnected);
+            return Err(Error::not_connected());
         }
         let (socket, _) = Self::bind_datagram_socket(addr, factory, signal).await?;
         if self.core.lock().closed {
-            return Err(Error::NotConnected);
+            return Err(Error::not_connected());
         }
         if let Some(sig) = signal
             && sig.is_aborted()
@@ -504,7 +544,10 @@ impl PacketHandler {
                 sig.reason().unwrap_or_else(|| "aborted".to_string()),
             ));
         }
-        self.start_with_datagram_socket(socket);
+        if let Some(mut on_open) = self.callbacks.on_open.lock().take() {
+            on_open(Arc::clone(&socket));
+        }
+        self.start(socket);
         Ok(())
     }
 
@@ -552,14 +595,6 @@ impl PacketHandler {
         )
     }
 
-    pub fn create_command_sender(&self) -> Arc<dyn Fn(Vec<u8>) + Send + Sync> {
-        let core = Arc::clone(&self.core);
-        let send_tx = Arc::clone(&self.send_tx);
-        Arc::new(move |data: Vec<u8>| {
-            send_fragmented(&core, &send_tx, PacketType::Command, data, 0);
-        })
-    }
-
     /// What this connection has carried so far, per direction and class.
     pub fn traffic_snapshot(&self) -> TrafficSnapshot {
         self.core.lock().traffic_snapshot()
@@ -581,6 +616,7 @@ impl PacketHandler {
             core: Arc::clone(&self.core),
             send_tx: Arc::clone(&self.send_tx),
             shutdown_tx: Arc::clone(&self.shutdown_tx),
+            callbacks: self.callbacks.clone(),
         }
     }
 }
@@ -599,7 +635,13 @@ async fn send_datagram(
     bytes: &[u8],
 ) -> std::io::Result<usize> {
     core.lock().record_sent_datagram(bytes);
-    socket.send(bytes).await
+    let res = socket.send(bytes).await;
+    if let Err(ref err) = res {
+        core.lock()
+            .logger
+            .warn("udp send error", &[&err.to_string()]);
+    }
+    res
 }
 
 async fn bg_task(
@@ -607,9 +649,13 @@ async fn bg_task(
     socket: Arc<dyn DatagramSocket>,
     mut send_rx: UnboundedReceiver<Vec<u8>>,
     mut shutdown_rx: watch::Receiver<bool>,
-    on_packet: Arc<Mutex<Option<OnPacket>>>,
-    on_close: Arc<Mutex<Option<OnClose>>>,
+    callbacks: CallbackHandles,
 ) {
+    let _clear_callbacks = ClearCallbacksOnDrop(callbacks.clone());
+    let on_packet = &callbacks.on_packet;
+    let on_close = &callbacks.on_close;
+    let on_receive_error = &callbacks.on_receive_error;
+
     let init1_result: Result<Option<Vec<u8>>, Error> = {
         let mut c = core.lock();
         let result = process_init1(&mut c.crypt, None);
@@ -628,7 +674,7 @@ async fn bg_task(
                 let close_err =
                     mark_closed(&mut core.lock(), Some(Error::from("failed to send init1")));
                 if let Some(err) = close_err {
-                    deliver_close(&on_close, err);
+                    deliver_close(on_close, err);
                 }
                 return;
             }
@@ -637,15 +683,18 @@ async fn bg_task(
         Err(e) => {
             let close_err = mark_closed(&mut core.lock(), Some(e));
             if let Some(err) = close_err {
-                deliver_close(&on_close, err);
+                deliver_close(on_close, err);
             }
             return;
         }
     }
 
     let mut recv_buf = vec![0u8; 65535];
-    let mut ping_interval = tokio::time::interval(Duration::from_millis(PING_INTERVAL_MS));
-    let mut resend_interval = tokio::time::interval(Duration::from_millis(RESEND_LOOP_INTERVAL_MS));
+    let now = tokio::time::Instant::now();
+    let ping_period = Duration::from_millis(PING_INTERVAL_MS);
+    let resend_period = Duration::from_millis(RESEND_LOOP_INTERVAL_MS);
+    let mut ping_interval = tokio::time::interval_at(now + ping_period, ping_period);
+    let mut resend_interval = tokio::time::interval_at(now + resend_period, resend_period);
 
     loop {
         tokio::select! {
@@ -656,35 +705,51 @@ async fn bg_task(
                 let n = match result {
                     Ok(n) => n,
                     Err(e) => {
-                        let close_err = mark_closed(
-                            &mut core.lock(),
-                            Some(Error::from(format!("socket recv error: {e}"))),
-                        );
+                        let close_err = {
+                            let mut c = core.lock();
+                            c.logger.error("udp error", &[&e.to_string()]);
+                            mark_closed(&mut c, Some(Error::from(format!("socket recv error: {e}"))))
+                        };
                         if let Some(err) = close_err {
-                            deliver_close(&on_close, err);
+                            deliver_close(on_close, err);
                         }
                         break;
                     }
                 };
                 let received_at = Instant::now();
 
-                let (packets, pending, was_closed) = {
+                let (collect_res, pending, was_closed) = {
                     let mut c = core.lock();
                     if c.closed {
                         break;
                     }
 
-                    let pkts = handle_raw_packet_collect(&mut c, &recv_buf[..n], received_at);
+                    let res = handle_raw_packet_collect(&mut c, &recv_buf[..n], received_at);
 
                     let p = std::mem::take(&mut c.pending_sends);
                     let wc = c.closed;
-                    (pkts, p, wc)
+                    (res, p, wc)
                 };
-                deliver_packets(&on_packet, packets);
                 for bytes in pending {
                     let _ = send_datagram(&core, &socket, &bytes).await;
                 }
-                if was_closed {
+                match collect_res {
+                    Ok(outcome) => match deliver_packets(on_packet, outcome.packets) {
+                        Ok(()) => {
+                            if let Some(post) = outcome.post_receive {
+                                let mut c = core.lock();
+                                update_post_receive_state(&mut c, post);
+                            }
+                        }
+                        Err(err) => {
+                            deliver_receive_error(&core, on_receive_error, err);
+                        }
+                    },
+                    Err(err) => {
+                        deliver_receive_error(&core, on_receive_error, err);
+                    }
+                }
+                if was_closed || core.lock().closed {
                     break;
                 }
             }
@@ -692,28 +757,43 @@ async fn bg_task(
                 let _ = send_datagram(&core, &socket, &bytes).await;
             }
             _ = ping_interval.tick() => {
-                let maybe_ping = {
+                let (maybe_ping, close_err) = {
                     let mut c = core.lock();
-                    if c.crypt.crypto_init_complete && !c.closed {
+                    if c.crypt.crypto_init_complete() && !c.closed {
                         let id = c.packet_counter[PacketType::Ping as usize];
-                        let sent_at = Instant::now();
-                        c.pings_sent.retain(|&(existing_id, _)| existing_id != id);
-                        c.pings_sent.push_back((id, sent_at));
-                        if c.pings_sent.len() > MAX_PENDING_PINGS {
-                            c.pings_sent.pop_front();
+                        match c.build_and_track_packet(
+                            PacketType::Ping,
+                            vec![],
+                            PacketFlags::Unencrypted,
+                            false,
+                        ) {
+                            Ok(bytes) => {
+                                let sent_at = Instant::now();
+                                c.pings_sent.retain(|&(existing_id, _)| existing_id != id);
+                                c.pings_sent.push_back((id, sent_at));
+                                if c.pings_sent.len() > MAX_PENDING_PINGS {
+                                    c.pings_sent.pop_front();
+                                }
+                                let sent_ms = c.elapsed_ms(sent_at);
+                                c.packet_loss.record_ping_sent(id, sent_ms);
+                                (Some(bytes), None)
+                            }
+                            Err(err) => {
+                                c.logger
+                                    .error("failed to encrypt ping packet", &[&err.to_string()]);
+                                (None, mark_closed(&mut c, Some(err)))
+                            }
                         }
-                        let sent_ms = c.elapsed_ms(sent_at);
-                        c.packet_loss.record_ping_sent(id, sent_ms);
-                        c.build_and_track_packet(
-                            PacketType::Ping, vec![], PacketFlags::Unencrypted, false,
-                        )
-                        .ok()
                     } else {
-                        None
+                        (None, None)
                     }
                 };
                 if let Some(bytes) = maybe_ping {
                     let _ = send_datagram(&core, &socket, &bytes).await;
+                }
+                if let Some(err) = close_err {
+                    deliver_close(on_close, err);
+                    break;
                 }
             }
             _ = resend_interval.tick() => {
@@ -730,7 +810,7 @@ async fn bg_task(
                     let _ = send_datagram(&core, &socket, &bytes).await;
                 }
                 if let Some(err) = close_err {
-                    deliver_close(&on_close, err);
+                    deliver_close(on_close, err);
                 }
                 if was_closed {
                     break;
@@ -741,6 +821,6 @@ async fn bg_task(
 
     let close_err = mark_closed(&mut core.lock(), None);
     if let Some(err) = close_err {
-        deliver_close(&on_close, err);
+        deliver_close(on_close, err);
     }
 }

@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
 use crate::client::{Client, ClientStatus, ClientWeak};
-use crate::core::types::{Event, ViewStatus};
+use crate::core::types::{Event, EventName, ViewStatus};
 
 use super::engine::OpenProtocolEngine;
 use super::types::{
@@ -169,21 +169,24 @@ impl OpenProtocolHandle {
     fn register_handlers(client: &Client, weak_client: &ClientWeak, handle: &Arc<Self>) {
         let weak_handle = Arc::downgrade(handle);
         let client_ref = weak_client.clone();
-        client.on_connected(Arc::new(move |_| {
-            let Some(handle) = weak_handle.upgrade() else {
-                return;
-            };
-            let Some(client) = client_ref.upgrade() else {
-                return;
-            };
-            if client.status() != ClientStatus::Connected {
-                return;
-            }
-            let clid = client.client_id();
-            if clid > 0 {
-                handle.handle_connected(clid, client.channel_id());
-            }
-        }));
+        let _ = client.on(
+            EventName::Connected,
+            Arc::new(move |_| {
+                let Some(handle) = weak_handle.upgrade() else {
+                    return;
+                };
+                let Some(client) = client_ref.upgrade() else {
+                    return;
+                };
+                if client.status() != ClientStatus::Connected {
+                    return;
+                }
+                let clid = client.client_id();
+                if clid > 0 {
+                    handle.handle_connected(clid, client.channel_id());
+                }
+            }),
+        );
 
         let sync_view = |client_ref: ClientWeak, weak_handle: std::sync::Weak<Self>| {
             Arc::new(move |event: Event| {
@@ -196,14 +199,15 @@ impl OpenProtocolHandle {
                 let Some(client) = client_ref.upgrade() else {
                     return;
                 };
-                if client.view_status() != ViewStatus::Live {
+                let view = client.view();
+                if view.status() != ViewStatus::Live {
                     return;
                 }
                 let clid = client.client_id();
                 if clid <= 0 {
                     return;
                 }
-                let clients = client.clients();
+                let clients = view.clients();
                 let channel_id = clients
                     .iter()
                     .find(|c| c.id == clid)
@@ -216,103 +220,126 @@ impl OpenProtocolHandle {
                 handle.handle_view_clients(clid, channel_id, projected);
             })
         };
-        client.on_view_ready(sync_view(weak_client.clone(), Arc::downgrade(handle)));
-        client.on_view_changed(sync_view(weak_client.clone(), Arc::downgrade(handle)));
+        let _ = client.on(
+            EventName::ViewReady,
+            sync_view(weak_client.clone(), Arc::downgrade(handle)),
+        );
+        let _ = client.on(
+            EventName::ViewChanged,
+            sync_view(weak_client.clone(), Arc::downgrade(handle)),
+        );
 
         let weak_handle = Arc::downgrade(handle);
-        client.on_client_enter(Arc::new(move |event| {
-            let Event::ClientEnter(ev) = event else {
-                return;
-            };
-            let Some(handle) = weak_handle.upgrade() else {
-                return;
-            };
-            handle.handle_peer_joined(ev.client.id, ev.client.uid.as_deref().unwrap_or(""));
-        }));
+        let _ = client.on(
+            EventName::ClientEnter,
+            Arc::new(move |event| {
+                let Event::ClientEnter(ev) = event else {
+                    return;
+                };
+                let Some(handle) = weak_handle.upgrade() else {
+                    return;
+                };
+                handle.handle_peer_joined(ev.client.id, ev.client.uid.as_deref().unwrap_or(""));
+            }),
+        );
 
         let weak_handle = Arc::downgrade(handle);
-        client.on_client_leave(Arc::new(move |event| {
-            let Event::ClientLeave(ev) = event else {
-                return;
-            };
-            let Some(handle) = weak_handle.upgrade() else {
-                return;
-            };
-            handle
-                .state
-                .lock()
-                .engine
-                .on_peer_left_with_reason(ev.id, Some(ev.reason_id));
-        }));
+        let _ = client.on(
+            EventName::ClientLeave,
+            Arc::new(move |event| {
+                let Event::ClientLeave(ev) = event else {
+                    return;
+                };
+                let Some(handle) = weak_handle.upgrade() else {
+                    return;
+                };
+                handle
+                    .state
+                    .lock()
+                    .engine
+                    .on_peer_left_with_reason(ev.id, Some(ev.reason_id));
+            }),
+        );
 
         let weak_handle = Arc::downgrade(handle);
         let client_ref = weak_client.clone();
-        client.on_client_moved(Arc::new(move |event| {
-            let Event::ClientMoved(ev) = event else {
-                return;
-            };
-            let Some(handle) = weak_handle.upgrade() else {
-                return;
-            };
-            let Some(client) = client_ref.upgrade() else {
-                return;
-            };
-            let clid = client.client_id();
-            if clid > 0 && ev.id == clid {
-                handle.handle_self_moved(clid, ev.target_channel_id);
-            }
-        }));
+        let _ = client.on(
+            EventName::ClientMoved,
+            Arc::new(move |event| {
+                let Event::ClientMoved(ev) = event else {
+                    return;
+                };
+                let Some(handle) = weak_handle.upgrade() else {
+                    return;
+                };
+                let Some(client) = client_ref.upgrade() else {
+                    return;
+                };
+                let clid = client.client_id();
+                if clid > 0 && ev.id == clid {
+                    handle.handle_self_moved(clid, ev.target_channel_id);
+                }
+            }),
+        );
 
         let plugin_handle = Arc::clone(handle);
         let client_ref = weak_client.clone();
-        client.on_plugin_command(Arc::new(move |event| {
-            let Event::PluginCommand(ev) = event else {
-                return;
-            };
-            let handle = &plugin_handle;
-            let client = client_ref.upgrade();
-            let resolved_uid = if ev.invoker_uid.is_empty() {
-                client.as_ref().and_then(|c| {
-                    c.client(ev.invoker_id)
-                        .and_then(|peer| peer.uid)
-                        .filter(|uid| !uid.is_empty())
-                })
-            } else {
-                None
-            };
-            let live_clid = client.as_ref().map(|c| c.client_id()).filter(|&id| id > 0);
-            let (epoch, effects) = {
-                let mut guard = handle.state.lock();
-                if guard.engine.self_client_id().is_none() && live_clid.is_some() {
-                    guard.engine.set_self_client_id(live_clid);
-                }
-                let epoch = guard.epoch;
-                let effects =
-                    guard
-                        .engine
-                        .on_plugin_command(&ev, resolved_uid.as_deref(), Instant::now());
-                (epoch, effects)
-            };
-            handle.dispatch_effects(epoch, effects);
-        }));
+        let _ = client.on(
+            EventName::PluginCommand,
+            Arc::new(move |event| {
+                let Event::PluginCommand(ev) = event else {
+                    return;
+                };
+                let handle = &plugin_handle;
+                let client = client_ref.upgrade();
+                let resolved_uid = if ev.invoker_uid.is_empty() {
+                    client.as_ref().and_then(|c| {
+                        c.view()
+                            .client(ev.invoker_id)
+                            .and_then(|peer| peer.uid)
+                            .filter(|uid| !uid.is_empty())
+                    })
+                } else {
+                    None
+                };
+                let live_clid = client.as_ref().map(|c| c.client_id()).filter(|&id| id > 0);
+                let (epoch, effects) = {
+                    let mut guard = handle.state.lock();
+                    if guard.engine.self_client_id().is_none() && live_clid.is_some() {
+                        guard.engine.set_self_client_id(live_clid);
+                    }
+                    let epoch = guard.epoch;
+                    let effects = guard.engine.on_plugin_command(
+                        &ev,
+                        resolved_uid.as_deref(),
+                        Instant::now(),
+                    );
+                    (epoch, effects)
+                };
+                handle.dispatch_effects(epoch, effects);
+            }),
+        );
 
         let weak_handle = Arc::downgrade(handle);
         let client_ref = weak_client.clone();
-        client.on_disconnected(Arc::new(move |_| {
-            let Some(handle) = weak_handle.upgrade() else {
-                return;
-            };
-            if client_ref
-                .upgrade()
-                .is_some_and(|c| c.status() != ClientStatus::Disconnected)
-            {
-                return;
-            }
-            let mut guard = handle.state.lock();
-            guard.epoch = guard.epoch.wrapping_add(1);
-            guard.last_synced_peers.clear();
-            guard.engine.reset(Instant::now());
-        }));
+        let _ = client.on(
+            EventName::Disconnected,
+            Arc::new(move |_| {
+                let Some(handle) = weak_handle.upgrade() else {
+                    return;
+                };
+                if client_ref
+                    .upgrade()
+                    .is_some_and(|c| c.status() != ClientStatus::Disconnected)
+                {
+                    return;
+                }
+                let mut guard = handle.state.lock();
+                guard.epoch = guard.epoch.wrapping_add(1);
+                guard.last_synced_peers.clear();
+                guard.engine.reset(Instant::now());
+            }),
+        );
     }
 
     fn handle_connected(self: &Arc<Self>, clid: i32, channel_id: u64) {
@@ -432,13 +459,7 @@ impl OpenProtocolHandle {
                     return;
                 }
                 let result = client
-                    .send_plugin_command_for_epoch(
-                        cmd.plugin,
-                        &cmd.data,
-                        cmd.target,
-                        cmd.target_id,
-                        client_epoch,
-                    )
+                    .send_plugin_command_for_epoch(cmd.plugin, &cmd.data, cmd.target, client_epoch)
                     .await;
                 let Some(handle) = weak_handle.upgrade() else {
                     return;
@@ -451,7 +472,6 @@ impl OpenProtocolHandle {
                     let _ = handle.events.send(OpenProtocolEvent::SendFailed {
                         plugin: cmd.plugin,
                         target: cmd.target,
-                        target_id: cmd.target_id,
                         error: err.to_string(),
                     });
                 }
@@ -485,11 +505,12 @@ mod tests {
     #[tokio::test]
     async fn handle_attaches_before_connect_and_answers_list_req() {
         let client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             "127.0.0.1:9987".to_string(),
             "TestBot".to_string(),
             ClientOptions::default(),
-        );
+        )
+        .expect("valid client options");
 
         let sent_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
         client.install_open_protocol_test_transport(Arc::clone(&sent_cmds));
@@ -533,11 +554,12 @@ mod tests {
     #[tokio::test]
     async fn handle_caches_peer_identity_and_emits_broadcast_event() {
         let client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             "127.0.0.1:9987".to_string(),
             "FlSpeak".to_string(),
             ClientOptions::default(),
-        );
+        )
+        .expect("valid client options");
 
         let sent_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
         client.install_open_protocol_test_transport(sent_cmds);
@@ -586,11 +608,12 @@ mod tests {
     #[tokio::test]
     async fn handle_resets_across_multiple_disconnects_and_drops_stale_outbound_commands() {
         let client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             "127.0.0.1:9987".to_string(),
             "FlSpeak".to_string(),
             ClientOptions::default(),
-        );
+        )
+        .expect("valid client options");
         let sent_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
         client.install_open_protocol_test_transport(Arc::clone(&sent_cmds));
 
@@ -612,6 +635,7 @@ mod tests {
             assert!(matches!(evt, OpenProtocolEvent::PeerIdentityUpdated { .. }));
             assert!(handle.peer_identity("bot-uid").is_some());
 
+            client.enter_connecting_for_test();
             client.mark_connected();
             tokio::time::sleep(Duration::from_millis(20)).await;
             client.disconnect().await.unwrap();
@@ -634,11 +658,12 @@ mod tests {
     #[tokio::test]
     async fn set_commands_reannounces_when_connected() {
         let client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             "127.0.0.1:9987".to_string(),
             "ExampleBot".to_string(),
             ClientOptions::default(),
-        );
+        )
+        .expect("valid client options");
         let sent_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
         client.install_open_protocol_test_transport(Arc::clone(&sent_cmds));
 
@@ -674,11 +699,12 @@ mod tests {
     async fn view_changed_peer_scan_is_idempotent_on_unrelated_updates_and_plugincmd_is_unfiltered()
     {
         let client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             "127.0.0.1:9987".to_string(),
             "FlSpeak".to_string(),
             ClientOptions::default(),
-        );
+        )
+        .expect("valid client options");
         let sent_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
         client.install_open_protocol_test_transport(Arc::clone(&sent_cmds));
 
@@ -720,7 +746,7 @@ mod tests {
         );
 
         // 3. Sender clid=88 is not in the ViewStore roster, yet the plugincmd is still received and processed without filtering.
-        assert!(client.client(88).is_none());
+        assert!(client.view().client(88).is_none());
         client.inject_open_protocol_test_line(
             7,
             r#"notifyplugincmd name=tsclient:identity data={"v":1,"action":"announce_ack","client_type":"bot","app_name":"HiddenBot","app_version":"1.0.0"} invokerid=88 invokername=HiddenBot invokeruid=hidden-uid"#,
@@ -744,11 +770,12 @@ mod tests {
         use super::super::types::{CAP_UI_WEB_PANEL, PANEL_PLUGIN};
 
         let client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             "127.0.0.1:9987".to_string(),
             "PanelBot".to_string(),
             ClientOptions::default(),
-        );
+        )
+        .expect("valid client options");
         let sent_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
         client.install_open_protocol_test_transport(Arc::clone(&sent_cmds));
 
@@ -842,6 +869,7 @@ mod tests {
         assert_eq!(handle.all_peer_web_panels().len(), 1);
 
         // 3. Disconnect clears cached panels.
+        client.enter_connecting_for_test();
         client.mark_connected();
         tokio::time::sleep(Duration::from_millis(20)).await;
         client.disconnect().await.unwrap();
@@ -854,11 +882,12 @@ mod tests {
         use super::super::types::CAP_UI_WEB_PANEL;
 
         let client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             "127.0.0.1:9987".to_string(),
             "PanelBot".to_string(),
             ClientOptions::default(),
-        );
+        )
+        .expect("valid client options");
         let sent_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
         client.install_open_protocol_test_transport(Arc::clone(&sent_cmds));
 
@@ -961,7 +990,7 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             "127.0.0.1:9987".to_string(),
             "FlSpeak".to_string(),
             ClientOptions {
@@ -971,7 +1000,9 @@ mod tests {
                 })],
                 ..Default::default()
             },
-        );
+        )
+        .expect("valid client options");
+        client.install_open_protocol_test_transport(Arc::new(Mutex::new(Vec::new())));
 
         let config =
             OpenProtocolConfig::new(PeerIdentity::new(ClientKind::FlSpeak, "FlSpeak", "0.1.14"))

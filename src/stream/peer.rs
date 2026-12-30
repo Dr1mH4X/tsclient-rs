@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use crate::Unsubscribe;
 use crate::core::command::CommandOptions;
 
-use super::emitter::{EventHub, MAX_KEPT, StreamSubscription};
+use super::emitter::{EventHub, MAX_KEPT};
 use super::errors::StreamError;
 use super::types::{
     IceCandidate, Peer, PeerCloseCause, PeerClosed, PeerEvent, PeerEventName, StreamWarning,
@@ -36,16 +36,6 @@ pub(crate) trait PeerHost: Send + Sync {
         peer_id: i32,
         options: Option<CommandOptions>,
     ) -> Option<BoxFuture<'static, Result<(), StreamError>>>;
-
-    fn send_kick_command(
-        &self,
-        _stream_id: String,
-        _peer_id: i32,
-        _reason: u16,
-        _options: Option<CommandOptions>,
-    ) -> Option<BoxFuture<'static, Result<(), StreamError>>> {
-        None
-    }
 
     fn on_closed(&self, peer: &Arc<PeerInner>);
     fn on_error(&self, err: StreamError);
@@ -117,20 +107,12 @@ impl PeerInner {
         *self.closed.lock()
     }
 
-    pub(crate) fn subscribe(&self) -> StreamSubscription<PeerEvent> {
-        self.hub.subscribe()
-    }
-
-    pub(crate) fn subscribe_event(&self, event: PeerEventName) -> StreamSubscription<PeerEvent> {
-        self.hub.subscribe_bucket(event.bucket())
-    }
-
     pub(crate) fn on(
         &self,
         event: PeerEventName,
         listener: Arc<dyn Fn(PeerEvent) + Send + Sync>,
     ) -> Unsubscribe {
-        self.hub.on_bucket(event.bucket(), listener)
+        self.hub.on(event.bucket(), listener)
     }
 
     pub(crate) fn deliver(&self, json: &str) {
@@ -218,35 +200,6 @@ impl PeerInner {
         }
         Ok(())
     }
-
-    async fn kick(
-        self: &Arc<Self>,
-        reason: u16,
-        options: Option<CommandOptions>,
-    ) -> Result<(), StreamError> {
-        if !self.end(PeerClosed {
-            cause: PeerCloseCause::Closed,
-            reason: Some(u32::from(reason)),
-        }) {
-            return Ok(());
-        }
-        let Some(fut) =
-            self.host
-                .send_kick_command(self.stream_id.clone(), self.client_id, reason, options)
-        else {
-            return Ok(());
-        };
-        match fut.await {
-            Ok(()) | Err(StreamError::Ended(_)) => Ok(()),
-            Err(err)
-                if err.is_server_error_code(crate::ErrorCode::StreamNotParticipating)
-                    || err.is_server_error_code(crate::ErrorCode::CommandNotFound) =>
-            {
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
-    }
 }
 
 /// Publisher-side signaling handle for a single viewer.
@@ -276,15 +229,6 @@ impl ViewerPeer {
 
     pub fn closed(&self) -> bool {
         self.inner.is_closed()
-    }
-
-    pub fn subscribe(&self) -> StreamSubscription<PeerEvent> {
-        self.inner.subscribe()
-    }
-
-    /// Subscribe to a single [`PeerEventName`] bucket without draining other buffered peer events.
-    pub fn subscribe_event(&self, event: PeerEventName) -> StreamSubscription<PeerEvent> {
-        self.inner.subscribe_event(event)
     }
 
     /// Register a callback for a single [`PeerEventName`] bucket (replaying buffered events for that bucket only).
@@ -353,22 +297,6 @@ impl ViewerPeer {
     ) -> Result<(), StreamError> {
         self.inner.close(options.cloned()).await
     }
-
-    /// Remove a viewer from the stream (send `removeclientfromstream` and finish the local close).
-    ///
-    /// `StreamNotParticipating` (`5636`), `CommandNotFound` (`256`),
-    /// and an already ended stream (`5635`) are non-fatal and silently ignored.
-    pub async fn kick(&self, reason: u16) -> Result<(), StreamError> {
-        self.kick_with_options(reason, None).await
-    }
-
-    pub async fn kick_with_options(
-        &self,
-        reason: u16,
-        options: Option<&CommandOptions>,
-    ) -> Result<(), StreamError> {
-        self.inner.kick(reason, options.cloned()).await
-    }
 }
 
 impl Peer for ViewerPeer {
@@ -384,8 +312,12 @@ impl Peer for ViewerPeer {
         ViewerPeer::closed(self)
     }
 
-    fn subscribe(&self) -> StreamSubscription<PeerEvent> {
-        ViewerPeer::subscribe(self)
+    fn on(
+        &self,
+        event: PeerEventName,
+        listener: Arc<dyn Fn(PeerEvent) + Send + Sync>,
+    ) -> Unsubscribe {
+        self.inner.on(event, listener)
     }
 
     fn send_candidate<'a>(
@@ -449,15 +381,6 @@ impl StreamView {
 
     pub fn closed(&self) -> bool {
         self.inner.is_closed()
-    }
-
-    pub fn subscribe(&self) -> StreamSubscription<PeerEvent> {
-        self.inner.subscribe()
-    }
-
-    /// Subscribe to a single [`PeerEventName`] bucket without draining other buffered peer events.
-    pub fn subscribe_event(&self, event: PeerEventName) -> StreamSubscription<PeerEvent> {
-        self.inner.subscribe_event(event)
     }
 
     /// Register a callback for a single [`PeerEventName`] bucket (replaying buffered events for that bucket only).
@@ -546,8 +469,12 @@ impl Peer for StreamView {
         StreamView::closed(self)
     }
 
-    fn subscribe(&self) -> StreamSubscription<PeerEvent> {
-        StreamView::subscribe(self)
+    fn on(
+        &self,
+        event: PeerEventName,
+        listener: Arc<dyn Fn(PeerEvent) + Send + Sync>,
+    ) -> Unsubscribe {
+        self.inner.on(event, listener)
     }
 
     fn send_candidate<'a>(

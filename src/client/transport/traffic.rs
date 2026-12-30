@@ -33,14 +33,21 @@ impl TrafficClass {
     }
 }
 
-/// Which class a packet type is counted in: voice is speech, ping and pong are
-/// keepalive, the rest control.
-pub fn traffic_class_of(p_type: PacketType) -> TrafficClass {
-    match p_type {
-        PacketType::Voice | PacketType::VoiceWhisper => TrafficClass::Speech,
-        PacketType::Ping | PacketType::Pong => TrafficClass::Keepalive,
+/// Which class a raw wire packet type nibble (`0..=15`) is counted in: voice is
+/// speech, ping and pong are keepalive, the rest control.
+pub const fn traffic_class_of_raw(p_type_raw: u8) -> TrafficClass {
+    match p_type_raw & 0x0f {
+        0 | 1 => TrafficClass::Speech,
+        4 | 5 => TrafficClass::Keepalive,
         _ => TrafficClass::Control,
     }
+}
+
+/// Which class a packet type is counted in: voice is speech, ping and pong are
+/// keepalive, the rest control.
+#[cfg(test)]
+pub fn traffic_class_of(p_type: PacketType) -> TrafficClass {
+    traffic_class_of_raw(p_type as u8)
 }
 
 /// What one direction of one class has carried.
@@ -216,12 +223,24 @@ impl TrafficMeter {
         }
     }
 
+    #[cfg(test)]
     pub fn record_sent(&mut self, p_type: PacketType, bytes: usize, now_ms: u64) {
-        self.sent.add(traffic_class_of(p_type), bytes, now_ms);
+        self.record_sent_raw(p_type as u8, bytes, now_ms);
     }
 
+    pub fn record_sent_raw(&mut self, p_type_raw: u8, bytes: usize, now_ms: u64) {
+        self.sent
+            .add(traffic_class_of_raw(p_type_raw), bytes, now_ms);
+    }
+
+    #[cfg(test)]
     pub fn record_received(&mut self, p_type: PacketType, bytes: usize, now_ms: u64) {
-        self.received.add(traffic_class_of(p_type), bytes, now_ms);
+        self.record_received_raw(p_type as u8, bytes, now_ms);
+    }
+
+    pub fn record_received_raw(&mut self, p_type_raw: u8, bytes: usize, now_ms: u64) {
+        self.received
+            .add(traffic_class_of_raw(p_type_raw), bytes, now_ms);
     }
 
     pub fn snapshot(&mut self, now_ms: u64) -> TrafficSnapshot {
@@ -745,6 +764,9 @@ mod tests {
             PacketType::Init1,
         ] {
             assert_eq!(traffic_class_of(t), TrafficClass::Control);
+        }
+        for unknown in 9u8..=15 {
+            assert_eq!(traffic_class_of_raw(unknown), TrafficClass::Control);
         }
     }
 

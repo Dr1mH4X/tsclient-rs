@@ -114,9 +114,10 @@ mod tests {
     #[test]
     fn sends_counters_of_every_class_and_direction() {
         let traffic = fixture_traffic();
-        let params = parse_command(&build_set_connection_info(&traffic, None, None))
-            .unwrap()
-            .params;
+        let parsed = parse_command(&build_set_connection_info(&traffic, None, None))
+            .expect("valid setconnectioninfo command");
+        assert_eq!(parsed.name, "setconnectioninfo");
+        let params = parsed.params;
         assert_eq!(params["connection_packets_sent_speech"], "1");
         assert_eq!(params["connection_bytes_sent_speech"], "120");
         assert_eq!(params["connection_packets_sent_control"], "1");
@@ -126,14 +127,13 @@ mod tests {
     }
 
     #[test]
-    fn leaves_ping_and_loss_out_until_measured_then_sends_four_decimals() {
+    fn leaves_ping_out_until_pong_then_sends_four_decimals() {
         let traffic = fixture_traffic();
         let without_ping = parse_command(&build_set_connection_info(&traffic, None, None))
-            .unwrap()
+            .expect("valid setconnectioninfo command")
             .params;
         assert!(!without_ping.contains_key("connection_ping"));
         assert!(!without_ping.contains_key("connection_ping_deviation"));
-        assert!(!without_ping.contains_key("connection_server2client_packetloss_total"));
 
         let params = parse_command(&build_set_connection_info(
             &traffic,
@@ -141,6 +141,28 @@ mod tests {
                 mean_ms: 12.34567,
                 deviation_ms: 0.5,
             }),
+            None,
+        ))
+        .expect("valid setconnectioninfo command")
+        .params;
+        assert_eq!(params["connection_ping"], "12.3457");
+        assert_eq!(params["connection_ping_deviation"], "0.5000");
+    }
+
+    #[test]
+    fn leaves_packet_loss_out_until_measured_then_sends_four_decimals() {
+        let traffic = fixture_traffic();
+        let without_loss = parse_command(&build_set_connection_info(&traffic, None, None))
+            .expect("valid setconnectioninfo command")
+            .params;
+        assert!(!without_loss.contains_key("connection_server2client_packetloss_speech"));
+        assert!(!without_loss.contains_key("connection_server2client_packetloss_keepalive"));
+        assert!(!without_loss.contains_key("connection_server2client_packetloss_control"));
+        assert!(!without_loss.contains_key("connection_server2client_packetloss_total"));
+
+        let params = parse_command(&build_set_connection_info(
+            &traffic,
+            None,
             Some(PacketLoss {
                 speech: 0.01234,
                 keepalive: 0.0,
@@ -148,10 +170,8 @@ mod tests {
                 total: 0.00876,
             }),
         ))
-        .unwrap()
+        .expect("valid setconnectioninfo command")
         .params;
-        assert_eq!(params["connection_ping"], "12.3457");
-        assert_eq!(params["connection_ping_deviation"], "0.5000");
         assert_eq!(
             params["connection_server2client_packetloss_speech"],
             "0.0123"
@@ -179,6 +199,19 @@ mod tests {
                 mean_ms: 1.0,
                 deviation_ms: 1.0,
             }),
+            None,
+        );
+        assert!(!text.contains("packetloss"));
+        assert!(!text.contains("filetransfer"));
+        assert!(!text.contains("connected_time"));
+        assert!(!text.contains("connection_client_"));
+
+        let text_with_loss = build_set_connection_info(
+            &traffic,
+            Some(RoundTrip {
+                mean_ms: 1.0,
+                deviation_ms: 1.0,
+            }),
             Some(PacketLoss {
                 speech: 0.0,
                 keepalive: 0.0,
@@ -186,17 +219,17 @@ mod tests {
                 total: 0.0,
             }),
         );
-        assert!(!text.contains("client2server_packetloss"));
-        assert!(!text.contains("filetransfer"));
-        assert!(!text.contains("connected_time"));
-        assert!(!text.contains("connection_client_"));
+        assert!(!text_with_loss.contains("client2server_packetloss"));
+        assert!(!text_with_loss.contains("filetransfer"));
+        assert!(!text_with_loss.contains("connected_time"));
+        assert!(!text_with_loss.contains("connection_client_"));
     }
 
     #[test]
     fn sends_whole_numbers_for_counters_and_bandwidths() {
         let traffic = fixture_traffic();
         let params = parse_command(&build_set_connection_info(&traffic, None, None))
-            .unwrap()
+            .expect("valid setconnectioninfo command")
             .params;
         for (key, value) in &params {
             if key.starts_with("connection_") {
@@ -206,5 +239,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn formats_last_second_and_rounded_last_minute_bandwidth_in_order() {
+        let mut meter = TrafficMeter::new();
+        meter.record_sent(PacketType::Voice, 120, 1_000);
+        meter.record_sent(PacketType::Command, 90, 1_000);
+        meter.record_received(PacketType::Pong, 13, 1_500);
+        // At 2_000 ms, second 1 is the last full second and holds the minute total.
+        let traffic = meter.snapshot(2_000);
+        let line = build_set_connection_info(&traffic, None, None);
+        let tokens: Vec<&str> = line.split(' ').collect();
+        assert_eq!(tokens[0], "setconnectioninfo");
+        let keys: Vec<&str> = tokens[1..]
+            .iter()
+            .map(|tok| tok.split_once('=').expect("key=value token").0)
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "connection_packets_sent_speech",
+                "connection_packets_sent_keepalive",
+                "connection_packets_sent_control",
+                "connection_bytes_sent_speech",
+                "connection_bytes_sent_keepalive",
+                "connection_bytes_sent_control",
+                "connection_packets_received_speech",
+                "connection_packets_received_keepalive",
+                "connection_packets_received_control",
+                "connection_bytes_received_speech",
+                "connection_bytes_received_keepalive",
+                "connection_bytes_received_control",
+                "connection_bandwidth_sent_last_second_speech",
+                "connection_bandwidth_sent_last_second_keepalive",
+                "connection_bandwidth_sent_last_second_control",
+                "connection_bandwidth_sent_last_minute_speech",
+                "connection_bandwidth_sent_last_minute_keepalive",
+                "connection_bandwidth_sent_last_minute_control",
+                "connection_bandwidth_received_last_second_speech",
+                "connection_bandwidth_received_last_second_keepalive",
+                "connection_bandwidth_received_last_second_control",
+                "connection_bandwidth_received_last_minute_speech",
+                "connection_bandwidth_received_last_minute_keepalive",
+                "connection_bandwidth_received_last_minute_control",
+            ]
+        );
+        let params = parse_command(&line)
+            .expect("valid setconnectioninfo command")
+            .params;
+        assert_eq!(
+            params["connection_bandwidth_sent_last_second_speech"],
+            "120"
+        );
+        assert_eq!(
+            params["connection_bandwidth_sent_last_second_control"],
+            "90"
+        );
+        assert_eq!(
+            params["connection_bandwidth_received_last_second_keepalive"],
+            "13"
+        );
+        // 120 / 60 = 2.0 -> 2; 90 / 60 = 1.5 -> 2; 13 / 60 = 0.2167 -> 0.
+        assert_eq!(params["connection_bandwidth_sent_last_minute_speech"], "2");
+        assert_eq!(params["connection_bandwidth_sent_last_minute_control"], "2");
+        assert_eq!(
+            params["connection_bandwidth_received_last_minute_keepalive"],
+            "0"
+        );
     }
 }

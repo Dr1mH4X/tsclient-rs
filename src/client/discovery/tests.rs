@@ -1,5 +1,7 @@
-//! Unit tests mirroring `teamspeak-js/src/client/discovery/resolver.test.ts`
-//! and `teamspeak-js/src/client/discovery/resolver.paths.test.ts`.
+//! Unit tests mirroring `teamspeak-js/src/client/discovery/resolver.test.ts`,
+//! `teamspeak-js/src/client/discovery/resolver.paths.test.ts`,
+//! `teamspeak-js/src/client/discovery/tsdns.fuzz.test.ts`, and
+//! `teamspeak-js/src/client/address.fuzz.test.ts`.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -8,16 +10,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use super::resolver::{
     MAX_DISCOVERY_RESPONSE, RESOLVE_BUDGET_MS, Resolver, ResolverOptions, SrvLookupFn, SrvRecord,
-    build_resolver_from_resolv_conf, is_ip_address, join_host_port, lookup_tsdns, lookup_tsdns_all,
-    normalize_tsdns_entries, order_srv_records, parse_macos_resolv_conf, resolve_nickname,
-    split_host_port,
+    build_resolver_from_resolv_conf, is_ip_address, join_host_port, lookup_tsdns,
+    lookup_tsdns_with_timeouts, normalize_tsdns_entries, order_srv_records,
+    parse_macos_resolv_conf, resolve_nickname, split_host_port,
 };
 use crate::Error;
+use crate::core::helpers::{parse_connect_address, split_host_port as split_host_port_str};
 use crate::core::types::{AbortSignal, AddrResolver, ResolveSource};
 
 fn no_srv() -> SrvLookupFn {
@@ -192,11 +197,25 @@ fn ip_and_ipv6_host_port_helpers_handle_brackets_and_bare_ipv6() {
     assert!(!is_ip_address("999.999.999.999"));
     assert!(!is_ip_address("[garbage]"));
 
-    assert_eq!(split_host_port("::1"), ("::1", 9987));
-    assert_eq!(split_host_port("[::1]:9988"), ("::1", 9988));
-    assert_eq!(split_host_port("[::1]"), ("::1", 9987));
+    assert_eq!(split_host_port("::1").unwrap(), ("::1", 9987));
+    assert_eq!(split_host_port("[::1]:9988").unwrap(), ("::1", 9988));
+    assert_eq!(split_host_port("[::1]").unwrap(), ("::1", 9987));
+    assert_eq!(split_host_port("host:abc").unwrap(), ("host:abc", 9987));
     assert_eq!(join_host_port("::1", 9987), "[::1]:9987");
     assert_eq!(join_host_port("[::1]", 9987), "[::1]:9987");
+
+    for invalid_port_addr in [
+        "127.0.0.1:65536",
+        "127.0.0.1:70000",
+        "[::1]:99999",
+        "example.com:99999999999999999999",
+    ] {
+        let err = split_host_port(invalid_port_addr).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidAddress(_)),
+            "expected InvalidAddress for {invalid_port_addr}, got {err:?}"
+        );
+    }
 }
 
 #[test]
@@ -222,6 +241,11 @@ fn normalize_tsdns_entries_keeps_numeric_defaults_bare_to_9987_and_expands_place
             4321,
         ),
         vec!["1.2.3.4:4321", "[2001:db8::1]:4321", "ts.example:4321"]
+    );
+    // Out-of-range numeric ports are preserved verbatim rather than silently rewritten to :9987.
+    assert_eq!(
+        normalize_tsdns_entries(&["1.2.3.4:70000".into(), "[::1]:99999".into()], 4321),
+        vec!["1.2.3.4:70000", "[::1]:99999"]
     );
 }
 
@@ -331,17 +355,29 @@ async fn resolver_answers_ip_addresses_directly_without_srv_lookup() {
     let v4 = resolver.resolve("127.0.0.1:9988", None).await.unwrap();
     assert_eq!(v4.len(), 1);
     assert_eq!(v4[0].addr, "127.0.0.1:9988");
-    assert_eq!(v4[0].source, ResolveSource::Direct.as_str());
+    assert_eq!(
+        v4[0].source.as_deref(),
+        Some(ResolveSource::Direct.as_str())
+    );
+    assert_eq!(v4[0].expiry, None);
 
     let v6 = resolver.resolve("[::1]:9988", None).await.unwrap();
     assert_eq!(v6.len(), 1);
     assert_eq!(v6[0].addr, "[::1]:9988");
-    assert_eq!(v6[0].source, ResolveSource::Direct.as_str());
+    assert_eq!(
+        v6[0].source.as_deref(),
+        Some(ResolveSource::Direct.as_str())
+    );
+    assert_eq!(v6[0].expiry, None);
 
     let bare_v6 = resolver.resolve("::1", None).await.unwrap();
     assert_eq!(bare_v6.len(), 1);
     assert_eq!(bare_v6[0].addr, "[::1]:9987");
-    assert_eq!(bare_v6[0].source, ResolveSource::Direct.as_str());
+    assert_eq!(
+        bare_v6[0].source.as_deref(),
+        Some(ResolveSource::Direct.as_str())
+    );
+    assert_eq!(bare_v6[0].expiry, None);
 
     assert_eq!(srv_calls.load(Ordering::SeqCst), 0);
 
@@ -351,7 +387,41 @@ async fn resolver_answers_ip_addresses_directly_without_srv_lookup() {
         .await
         .unwrap();
     assert_eq!(default_v4[0].addr, "127.0.0.1:9987");
-    assert_eq!(default_v4[0].source, ResolveSource::Direct.as_str());
+    assert_eq!(
+        default_v4[0].source.as_deref(),
+        Some(ResolveSource::Direct.as_str())
+    );
+    assert_eq!(default_v4[0].expiry, None);
+}
+
+#[tokio::test]
+async fn resolver_rejects_numeric_port_above_65535_without_silent_fallback() {
+    let resolver = Resolver::with_options(ResolverOptions {
+        resolve_srv: Some(no_srv()),
+        ..ResolverOptions::default()
+    })
+    .unwrap();
+
+    for addr in [
+        "127.0.0.1:0",
+        "[::1]:0",
+        "example.com:0",
+        "127.0.0.1:70000",
+        "[::1]:65536",
+        "example.com:70000",
+        "example.com:99999999999999999999",
+    ] {
+        let err = resolver.resolve(addr, None).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidAddress(_)),
+            "expected InvalidAddress for {addr}, got {err:?}"
+        );
+        let tsdns_err = lookup_tsdns(addr, "example.com", None).await.unwrap_err();
+        assert!(
+            matches!(tsdns_err, Error::InvalidAddress(_)),
+            "expected InvalidAddress from lookup_tsdns for {addr}, got {tsdns_err:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -372,7 +442,10 @@ async fn resolver_nickname_lookup_is_opt_in_and_uses_first_line_only() {
 
     let plain = disabled.resolve("mybox:9987", None).await.unwrap();
     assert_eq!(plain[0].addr, "mybox:9987");
-    assert_eq!(plain[0].source, ResolveSource::Direct.as_str());
+    assert_eq!(
+        plain[0].source.as_deref(),
+        Some(ResolveSource::Direct.as_str())
+    );
     assert!(asked.lock().is_empty());
 
     // Opt-in queries /lookup?name=mybox and takes only the first line.
@@ -387,7 +460,11 @@ async fn resolver_nickname_lookup_is_opt_in_and_uses_first_line_only() {
     let looked = enabled.resolve("mybox", None).await.unwrap();
     assert_eq!(looked.len(), 1);
     assert_eq!(looked[0].addr, "127.0.0.1:9999");
-    assert_eq!(looked[0].source, ResolveSource::Direct.as_str());
+    assert_eq!(
+        looked[0].source.as_deref(),
+        Some(ResolveSource::Direct.as_str())
+    );
+    assert_eq!(looked[0].expiry, None);
     assert_eq!(*asked.lock(), vec!["/lookup?name=mybox".to_string()]);
 
     server.abort();
@@ -415,7 +492,10 @@ async fn resolver_does_not_lookup_localhost_or_recurse_on_dotless_nickname_answe
     // A dot-less answer is resolved once without recursing back into nickname lookup.
     let nested = resolver.resolve("outerbox", None).await.unwrap();
     assert_eq!(nested[0].addr, "innerbox:9987");
-    assert_eq!(nested[0].source, ResolveSource::Direct.as_str());
+    assert_eq!(
+        nested[0].source.as_deref(),
+        Some(ResolveSource::Direct.as_str())
+    );
     assert_eq!(*asked.lock(), vec!["/lookup?name=outerbox".to_string()]);
 
     server.abort();
@@ -489,7 +569,10 @@ async fn resolver_uses_custom_http_client_proxy_headers_and_timeout_for_nickname
     let started = Instant::now();
     let fallback = timed_resolver.resolve("slownick", None).await.unwrap();
     assert_eq!(fallback[0].addr, "slownick:9987");
-    assert_eq!(fallback[0].source, ResolveSource::Direct.as_str());
+    assert_eq!(
+        fallback[0].source.as_deref(),
+        Some(ResolveSource::Direct.as_str())
+    );
     assert!(started.elapsed() < Duration::from_secs(2));
     stall_server.abort();
 }
@@ -568,53 +651,49 @@ async fn resolve_nickname_reads_at_most_max_discovery_response_bytes() {
     assert!(written.load(Ordering::SeqCst) < 64 * MAX_DISCOVERY_RESPONSE);
 }
 
-// ---- lookup_tsdns_all & lookup_tsdns (discovery reads) ----------------------
+// ---- lookup_tsdns (discovery reads) -----------------------------------------
 
 #[tokio::test]
-async fn lookup_tsdns_all_reads_one_line_answer_and_sends_bare_host_with_newline() {
+async fn lookup_tsdns_reads_one_line_answer_and_sends_bare_host_with_newline() {
     let (addr, queries, _, server) = spawn_tsdns_serving(Some("10.0.0.1:9987\n")).await;
     assert_eq!(
-        lookup_tsdns_all(&addr, "ts.example", None).await.unwrap(),
+        lookup_tsdns(&addr, "ts.example", None).await.unwrap(),
         vec!["10.0.0.1:9987"]
     );
     assert_eq!(*queries.lock(), vec!["ts.example\n".to_string()]);
-    assert_eq!(
-        lookup_tsdns(&addr, "ts.example", None).await,
-        Some("10.0.0.1:9987".to_string())
-    );
     server.abort();
 }
 
 #[tokio::test]
-async fn lookup_tsdns_all_reads_answer_terminated_by_eof() {
+async fn lookup_tsdns_reads_answer_terminated_by_eof() {
     let (addr, _, _, server) = spawn_tsdns_serving(Some("1.2.3.4:9987")).await;
     assert_eq!(
-        lookup_tsdns_all(&addr, "ts.example", None).await.unwrap(),
+        lookup_tsdns(&addr, "ts.example", None).await.unwrap(),
         vec!["1.2.3.4:9987"]
     );
     server.abort();
 }
 
 #[tokio::test]
-async fn lookup_tsdns_all_returns_empty_for_404_errors_and_empty_answer() {
+async fn lookup_tsdns_returns_empty_for_404_errors_and_empty_answer() {
     let (a404, s404) = spawn_tsdns_immediate("404\n", None).await;
     let (aerr, _, _, serr) = spawn_tsdns_serving(Some("errors")).await;
     let (aempty, _, _, sempty) = spawn_tsdns_serving(Some("")).await;
 
     assert!(
-        lookup_tsdns_all(&a404, "ts.example", None)
+        lookup_tsdns(&a404, "ts.example", None)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        lookup_tsdns_all(&aerr, "ts.example", None)
+        lookup_tsdns(&aerr, "ts.example", None)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        lookup_tsdns_all(&aempty, "ts.example", None)
+        lookup_tsdns(&aempty, "ts.example", None)
             .await
             .unwrap()
             .is_empty()
@@ -626,46 +705,136 @@ async fn lookup_tsdns_all_returns_empty_for_404_errors_and_empty_answer() {
 }
 
 #[tokio::test]
-async fn lookup_tsdns_all_lists_every_target_verbatim() {
+async fn lookup_tsdns_lists_every_target_verbatim() {
     let (addr, server) = spawn_tsdns_immediate("1.2.3.4:9987 [::1]:9988  5.6.7.8\n", None).await;
     assert_eq!(
-        lookup_tsdns_all(&addr, "ts.example", None).await.unwrap(),
+        lookup_tsdns(&addr, "ts.example", None).await.unwrap(),
         vec!["1.2.3.4:9987", "[::1]:9988", "5.6.7.8"]
     );
     server.abort();
 }
 
 #[tokio::test]
-async fn lookup_tsdns_all_fails_when_connection_refused() {
+async fn lookup_tsdns_fails_when_connection_refused() {
     let closed = closed_loopback_addr().await;
-    let err = lookup_tsdns_all(&closed, "ts.example", None)
+    let err = lookup_tsdns(&closed, "ts.example", None).await.unwrap_err();
+    assert!(matches!(err, Error::Teamspeak(_)));
+}
+
+#[tokio::test]
+async fn lookup_tsdns_rejects_numeric_port_above_65535_and_keeps_non_numeric_host() {
+    for invalid in [
+        "127.0.0.1:65536",
+        "127.0.0.1:70000",
+        "[::1]:99999",
+        "example.com:99999999999999999999",
+    ] {
+        let err = lookup_tsdns(invalid, "ts.example", None).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidAddress(_)),
+            "expected InvalidAddress for {invalid}, got {err:?}"
+        );
+    }
+
+    // Non-numeric port is treated as part of the host (matching JS address.ts:32),
+    // so connecting fails cleanly rather than parsing as an out-of-range port.
+    let err = lookup_tsdns("127.0.0.1:abc", "ts.example", None)
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Teamspeak(_)));
 }
 
 #[tokio::test]
-async fn lookup_tsdns_all_times_out_when_server_never_answers() {
+async fn lookup_tsdns_times_out_at_two_second_socket_idle_timeout() {
     let started = Instant::now();
     let (addr, _, _, server) = spawn_tsdns_serving(None).await;
-    let err = lookup_tsdns_all(&addr, "ts.example", None)
-        .await
-        .unwrap_err();
+    let err = lookup_tsdns(&addr, "ts.example", None).await.unwrap_err();
     assert!(
         matches!(err, Error::Teamspeak(ref msg) if msg.contains("did not answer in time")),
         "unexpected error: {err:?}"
     );
-    assert!(started.elapsed() >= Duration::from_secs(2));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(2) && elapsed < Duration::from_millis(2800),
+        "expected 2s socket idle timeout before 3s total cap, got {elapsed:?}"
+    );
     server.abort();
 }
 
 #[tokio::test]
-async fn lookup_tsdns_all_rejects_without_connecting_when_signal_already_aborted() {
+async fn lookup_tsdns_idle_timeout_fires_after_partial_data_and_total_timeout_caps_trickle() {
+    // 1. Server writes a partial response without newline and then stalls -> idle timeout fires.
+    let partial_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let partial_addr = partial_listener.local_addr().unwrap().to_string();
+    let partial_server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = partial_listener.accept().await {
+            let mut req = [0u8; 64];
+            let _ = stream.read(&mut req).await;
+            let _ = stream.write_all(b"1.2.3.4").await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    let started = Instant::now();
+    let err = lookup_tsdns_with_timeouts(
+        &partial_addr,
+        "ts.example",
+        None,
+        Duration::from_millis(800),
+        Duration::from_millis(120),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::Teamspeak(ref msg) if msg.contains("did not answer in time")));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(500),
+        "expected idle timeout (~120ms), got {elapsed:?}"
+    );
+    partial_server.abort();
+
+    // 2. Server trickle-feeds 1 byte every 50ms (below 150ms idle timeout) -> 300ms total cap fires.
+    let trickle_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trickle_addr = trickle_listener.local_addr().unwrap().to_string();
+    let trickle_server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = trickle_listener.accept().await {
+            let mut req = [0u8; 64];
+            let _ = stream.read(&mut req).await;
+            for _ in 0..30 {
+                if stream.write_all(b"a").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let err = lookup_tsdns_with_timeouts(
+        &trickle_addr,
+        "ts.example",
+        None,
+        Duration::from_millis(260),
+        Duration::from_millis(150),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::Teamspeak(ref msg) if msg.contains("did not answer in time")));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(240) && elapsed < Duration::from_millis(600),
+        "expected total timeout (~260ms), got {elapsed:?}"
+    );
+    trickle_server.abort();
+}
+
+#[tokio::test]
+async fn lookup_tsdns_rejects_without_connecting_when_signal_already_aborted() {
     let (addr, _, connections, server) = spawn_tsdns_serving(None).await;
     let signal = AbortSignal::new();
     signal.abort_with_reason("stop");
 
-    let err = lookup_tsdns_all(&addr, "ts.example", Some(&signal))
+    let err = lookup_tsdns(&addr, "ts.example", Some(&signal))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Teamspeak(ref msg) if msg == "stop"));
@@ -675,7 +844,7 @@ async fn lookup_tsdns_all_rejects_without_connecting_when_signal_already_aborted
 }
 
 #[tokio::test]
-async fn lookup_tsdns_all_rejects_with_signal_reason_when_aborted_mid_query() {
+async fn lookup_tsdns_rejects_with_signal_reason_when_aborted_mid_query() {
     let (addr, _, _, server) = spawn_tsdns_serving(None).await;
     let signal = AbortSignal::new();
     let trigger = signal.clone();
@@ -684,7 +853,7 @@ async fn lookup_tsdns_all_rejects_with_signal_reason_when_aborted_mid_query() {
         trigger.abort_with_reason("stop");
     });
 
-    let err = lookup_tsdns_all(&addr, "ts.example", Some(&signal))
+    let err = lookup_tsdns(&addr, "ts.example", Some(&signal))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Teamspeak(ref msg) if msg == "stop"));
@@ -692,18 +861,128 @@ async fn lookup_tsdns_all_rejects_with_signal_reason_when_aborted_mid_query() {
 }
 
 #[tokio::test]
-async fn lookup_tsdns_all_rejects_oversized_response_without_newline() {
+async fn lookup_tsdns_rejects_oversized_response_without_newline() {
     let started = Instant::now();
     let (addr, server) = spawn_tsdns_immediate("", Some(vec![b'x'; 1024])).await;
-    let err = lookup_tsdns_all(&addr, "ts.example", None)
-        .await
-        .unwrap_err();
+    let err = lookup_tsdns(&addr, "ts.example", None).await.unwrap_err();
     assert!(
         matches!(err, Error::Teamspeak(ref msg) if msg.contains(&MAX_DISCOVERY_RESPONSE.to_string())),
         "unexpected error: {err:?}"
     );
     assert!(started.elapsed() < Duration::from_secs(2));
     server.abort();
+}
+
+#[tokio::test]
+async fn lookup_tsdns_handles_arbitrary_chunking_tails_and_cap_boundaries() {
+    async fn serve_chunks(chunks: Vec<Vec<u8>>) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req = [0u8; 64];
+                let _ = stream.read(&mut req).await;
+                for chunk in chunks {
+                    if stream.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+        (addr, handle)
+    }
+
+    struct ChunkCase {
+        line: &'static [u8],
+        tail: &'static [u8],
+        chunk_size: usize,
+        expected: &'static [&'static str],
+    }
+
+    let cases = [
+        ChunkCase {
+            line: b"10.0.0.1:9987",
+            tail: b"ignored\nline",
+            chunk_size: 1,
+            expected: &["10.0.0.1:9987"],
+        },
+        ChunkCase {
+            line: b"a b",
+            tail: b"tail",
+            chunk_size: 2,
+            expected: &["a", "b"],
+        },
+        ChunkCase {
+            line: b"404",
+            tail: b"extra",
+            chunk_size: 3,
+            expected: &[],
+        },
+        ChunkCase {
+            line: b"errors",
+            tail: b"extra",
+            chunk_size: 4,
+            expected: &[],
+        },
+        ChunkCase {
+            line: b"   \t  ",
+            tail: b"extra",
+            chunk_size: 2,
+            expected: &[],
+        },
+        ChunkCase {
+            line: b"\r",
+            tail: b"extra",
+            chunk_size: 1,
+            expected: &[],
+        },
+        ChunkCase {
+            line: b" 1.2.3.4:9987   [::1]:9988\r",
+            tail: b"second-line",
+            chunk_size: 5,
+            expected: &["1.2.3.4:9987", "[::1]:9988"],
+        },
+        ChunkCase {
+            line: b"\xff\xfe",
+            tail: b"tail",
+            chunk_size: 1,
+            expected: &["\u{FFFD}\u{FFFD}"],
+        },
+    ];
+
+    for case in cases {
+        let mut full = Vec::with_capacity(case.line.len() + 1 + case.tail.len());
+        full.extend_from_slice(case.line);
+        full.push(b'\n');
+        full.extend_from_slice(case.tail);
+        let chunks: Vec<Vec<u8>> = full.chunks(case.chunk_size).map(|c| c.to_vec()).collect();
+        let (addr, handle) = serve_chunks(chunks).await;
+        let got = lookup_tsdns(&addr, "example.com", None).await.unwrap();
+        let expected_vec: Vec<String> = case.expected.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(got, expected_vec);
+        handle.abort();
+    }
+
+    // Exact boundary: MAX_DISCOVERY_RESPONSE - 1 bytes before '\n' succeeds.
+    let mut at_limit = vec![b'a'; MAX_DISCOVERY_RESPONSE - 1];
+    at_limit.push(b'\n');
+    let (ok_addr, ok_handle) = serve_chunks(vec![at_limit]).await;
+    let ok_res = lookup_tsdns(&ok_addr, "example.com", None).await.unwrap();
+    assert_eq!(ok_res, vec!["a".repeat(MAX_DISCOVERY_RESPONSE - 1)]);
+    ok_handle.abort();
+
+    // Over boundary: MAX_DISCOVERY_RESPONSE bytes before '\n' fails.
+    let mut over_limit = vec![b'a'; MAX_DISCOVERY_RESPONSE];
+    over_limit.push(b'\n');
+    let (err_addr, err_handle) = serve_chunks(vec![over_limit]).await;
+    let err = lookup_tsdns(&err_addr, "example.com", None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Teamspeak(ref msg) if msg.contains(&MAX_DISCOVERY_RESPONSE.to_string()))
+    );
+    err_handle.abort();
 }
 
 // ---- End-to-end SRV, TSDNS-SRV, TSDNS-Direct, caching & custom resolve_srv --
@@ -746,12 +1025,23 @@ async fn resolver_takes_ts3_udp_srv_record_first_and_skips_tsdns() {
     });
 
     let resolved = resolver.resolve("example.com", None).await.unwrap();
-    let pairs: Vec<(String, String)> = resolved.into_iter().map(|r| (r.addr, r.source)).collect();
+    assert!(resolved.iter().all(|r| {
+        r.expiry
+            .is_some_and(|exp| exp > Instant::now() + Duration::from_secs(9 * 60))
+    }));
+    let pairs: Vec<(String, Option<String>)> =
+        resolved.into_iter().map(|r| (r.addr, r.source)).collect();
     assert_eq!(
         pairs,
         vec![
-            ("voice.example.com:10000".into(), "SRV".into()),
-            ("backup.example.com:10001".into(), "SRV".into()),
+            (
+                "voice.example.com:10000".into(),
+                Some(ResolveSource::SRV.as_str().to_string())
+            ),
+            (
+                "backup.example.com:10001".into(),
+                Some(ResolveSource::SRV.as_str().to_string())
+            ),
         ]
     );
     assert!(dialed.lock().is_empty());
@@ -806,12 +1096,23 @@ async fn resolver_asks_tsdns_srv_servers_in_order_until_one_answers() {
         .resolve("voice.example.com:4321", None)
         .await
         .unwrap();
-    let pairs: Vec<(String, String)> = resolved.into_iter().map(|r| (r.addr, r.source)).collect();
+    assert!(resolved.iter().all(|r| {
+        r.expiry
+            .is_some_and(|exp| exp > Instant::now() + Duration::from_secs(9 * 60))
+    }));
+    let pairs: Vec<(String, Option<String>)> =
+        resolved.into_iter().map(|r| (r.addr, r.source)).collect();
     assert_eq!(
         pairs,
         vec![
-            ("1.2.3.4:4321".into(), "TSDNS-SRV".into()),
-            ("[::1]:9987".into(), "TSDNS-SRV".into()),
+            (
+                "1.2.3.4:4321".into(),
+                Some(ResolveSource::TSDNSSRV.as_str().to_string())
+            ),
+            (
+                "[::1]:9987".into(),
+                Some(ResolveSource::TSDNSSRV.as_str().to_string())
+            ),
         ]
     );
     assert_eq!(
@@ -861,7 +1162,15 @@ async fn resolver_asks_tsdns_direct_on_domains_at_41144_and_most_specific_wins()
         .unwrap();
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].addr, "5.6.7.8:9000");
-    assert_eq!(resolved[0].source, ResolveSource::TSDNSDirect.as_str());
+    assert_eq!(
+        resolved[0].source.as_deref(),
+        Some(ResolveSource::TSDNSDirect.as_str())
+    );
+    assert!(
+        resolved[0]
+            .expiry
+            .is_some_and(|exp| exp > Instant::now() + Duration::from_secs(9 * 60))
+    );
 
     let mut seen_dialed = dialed.lock().clone();
     seen_dialed.sort();
@@ -898,7 +1207,10 @@ async fn resolver_asks_tsdns_direct_on_domains_at_41144_and_most_specific_wins()
         .unwrap();
     assert_eq!(closer.len(), 1);
     assert_eq!(closer[0].addr, "9.9.9.9:9001");
-    assert_eq!(closer[0].source, ResolveSource::TSDNSDirect.as_str());
+    assert_eq!(
+        closer[0].source.as_deref(),
+        Some(ResolveSource::TSDNSDirect.as_str())
+    );
 
     root_server.abort();
     sub_server.abort();
@@ -933,8 +1245,15 @@ async fn resolver_uses_address_as_given_when_nothing_answers_and_caches_for_ten_
         .unwrap();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].addr, "voice.example.com:4000");
-    assert_eq!(first[0].source, ResolveSource::Direct.as_str());
-    assert!(first[0].expiry > Instant::now() + Duration::from_secs(9 * 60));
+    assert_eq!(
+        first[0].source.as_deref(),
+        Some(ResolveSource::Direct.as_str())
+    );
+    assert!(
+        first[0]
+            .expiry
+            .is_some_and(|exp| exp > Instant::now() + Duration::from_secs(9 * 60))
+    );
 
     let calls_after_first = srv_calls.load(Ordering::SeqCst);
     assert!(calls_after_first > 0);
@@ -943,8 +1262,7 @@ async fn resolver_uses_address_as_given_when_nothing_answers_and_caches_for_ten_
         .resolve("voice.example.com:4000", None)
         .await
         .unwrap();
-    assert_eq!(again[0].addr, first[0].addr);
-    assert_eq!(again[0].source, first[0].source);
+    assert_eq!(again, first);
     assert_eq!(srv_calls.load(Ordering::SeqCst), calls_after_first);
 
     tsdns_server.abort();
@@ -987,7 +1305,10 @@ async fn resolver_custom_resolve_srv_answers_ts3_and_tsdns_lookups_with_signal()
     let answer = resolver.resolve("ts.example.com", None).await.unwrap();
     assert_eq!(answer.len(), 1);
     assert_eq!(answer[0].addr, "1.2.3.4:9987");
-    assert_eq!(answer[0].source, ResolveSource::TSDNSSRV.as_str());
+    assert_eq!(
+        answer[0].source.as_deref(),
+        Some(ResolveSource::TSDNSSRV.as_str())
+    );
     assert_eq!(
         *asked.lock(),
         vec![
@@ -1015,7 +1336,7 @@ async fn resolver_custom_resolve_srv_error_or_empty_falls_back_to_direct() {
 
     let a = rejecting.resolve("a.example.com:9988", None).await.unwrap();
     assert_eq!(a[0].addr, "a.example.com:9988");
-    assert_eq!(a[0].source, ResolveSource::Direct.as_str());
+    assert_eq!(a[0].source.as_deref(), Some(ResolveSource::Direct.as_str()));
 
     let empty = Resolver::with_options(ResolverOptions {
         resolve_srv: Some(Arc::new(|_name, _signal| {
@@ -1028,7 +1349,7 @@ async fn resolver_custom_resolve_srv_error_or_empty_falls_back_to_direct() {
 
     let b = empty.resolve("b.example.com", None).await.unwrap();
     assert_eq!(b[0].addr, "b.example.com:9987");
-    assert_eq!(b[0].source, ResolveSource::Direct.as_str());
+    assert_eq!(b[0].source.as_deref(), Some(ResolveSource::Direct.as_str()));
 }
 
 #[tokio::test]
@@ -1076,11 +1397,233 @@ async fn resolver_falls_back_to_direct_when_budget_expires_and_aborts_lookup_sig
         .unwrap();
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].addr, "example.com:9988");
-    assert_eq!(resolved[0].source, ResolveSource::Direct.as_str());
+    assert_eq!(
+        resolved[0].source.as_deref(),
+        Some(ResolveSource::Direct.as_str())
+    );
+    assert_eq!(resolved[0].expiry, None);
     assert!(started.elapsed() >= budget);
 
     let lookup_signal = captured_signal.lock().clone().unwrap();
     assert!(lookup_signal.is_aborted());
+}
+
+#[tokio::test]
+async fn resolver_default_http_client_nickname_lookup_bounded_by_budget_and_signal() {
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let stall_server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = stall_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            });
+        }
+    });
+
+    let resolver = Resolver::with_options(ResolverOptions {
+        nickname_lookup: true,
+        nickname_service: Some(format!("http://{stall_addr}/lookup")),
+        resolve_srv: Some(no_srv()),
+        http_client: None,
+    })
+    .unwrap();
+
+    // Budget expires cleanly -> Direct fallback with expiry == None.
+    let budget = Duration::from_millis(80);
+    let fallback = resolver
+        .resolve_with_budget("slownick", None, budget)
+        .await
+        .unwrap();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].addr, "slownick:9987");
+    assert_eq!(
+        fallback[0].source.as_deref(),
+        Some(ResolveSource::Direct.as_str())
+    );
+    assert_eq!(fallback[0].expiry, None);
+
+    // Caller abort signal cancels nickname lookup immediately.
+    let signal = AbortSignal::new();
+    let trigger = signal.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        trigger.abort_with_reason("cancelled");
+    });
+    let err = resolver
+        .resolve("slownick", Some(&signal))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Teamspeak(ref msg) if msg == "cancelled"));
+    stall_server.abort();
+}
+
+// ---- Address parsing & fuzz cases (mirrors teamspeak-js address.fuzz.test.ts) --
+
+fn gen_hostname(rng: &mut StdRng) -> String {
+    const FIRST: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    const REST: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-";
+    let labels = rng.gen_range(1..=4);
+    (0..labels)
+        .map(|_| {
+            let mut label = String::new();
+            label.push(FIRST[rng.gen_range(0..FIRST.len())] as char);
+            let extra = rng.gen_range(0..=10);
+            for _ in 0..extra {
+                label.push(REST[rng.gen_range(0..REST.len())] as char);
+            }
+            label
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn gen_ipv6(rng: &mut StdRng) -> String {
+    (0..8)
+        .map(|_| format!("{:x}", rng.gen_range(0u16..=u16::MAX)))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn gen_arbitrary_address(rng: &mut StdRng) -> String {
+    const SPECIALS: &[char] = &[
+        ':', '[', ']', '.', '/', '?', '#', '@', '\\', ' ', '\t', '\n', '\r', '\0', '\x1f', '\x7f',
+        '\u{FEFF}', '0', '1', '9', 'a', 'z', '-', '%',
+    ];
+    let len = rng.gen_range(0..=60);
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        if rng.gen_bool(0.6) {
+            out.push(SPECIALS[rng.gen_range(0..SPECIALS.len())]);
+        } else {
+            let byte = rng.gen_range(0u8..=127u8);
+            out.push(char::from(byte));
+        }
+    }
+    out
+}
+
+#[test]
+fn address_fuzz_split_host_port_never_panics_and_produces_digit_ports() {
+    let mut rng = StdRng::seed_from_u64(0xA11D_0001);
+    for _ in 0..2000 {
+        let addr = gen_arbitrary_address(&mut rng);
+        let (_host, port) = split_host_port_str(&addr, "9987");
+        assert!(
+            port == "9987" || (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())),
+            "unexpected port {port:?} for {addr:?}"
+        );
+    }
+}
+
+#[test]
+fn address_fuzz_split_host_port_round_trips_join_host_port() {
+    let mut rng = StdRng::seed_from_u64(0xA11D_0002);
+    for _ in 0..2000 {
+        let host = if rng.gen_bool(0.5) {
+            gen_hostname(&mut rng)
+        } else {
+            gen_ipv6(&mut rng)
+        };
+        let port = rng.gen_range(1u16..=65535u16);
+        let joined = join_host_port(&host, port);
+        assert_eq!(split_host_port(&joined).unwrap(), (host.as_str(), port));
+        let port_str = port.to_string();
+        assert_eq!(
+            split_host_port_str(&joined, "9987"),
+            (host.as_str(), port_str.as_str())
+        );
+    }
+}
+
+#[test]
+fn address_fuzz_parse_connect_address_enforces_invariants_and_rejects_bom() {
+    // Explicit BOM (\u{FEFF}) and malformed address rejections.
+    for invalid in [
+        "\u{FEFF}example.com",
+        "\u{FEFF}example.com:9987",
+        "example\u{FEFF}.com:9987",
+        "example.com\u{FEFF}:9987",
+        "\u{FEFF}:9987",
+        "\u{FEFF}",
+        "[\u{FEFF}::1]:9987",
+        "127.0.0.1:0",
+        "127.0.0.1:65536",
+        "127.0.0.1:70000",
+        "[::1]:99999",
+        "host:abc",
+        "host/path:9987",
+        "host?q=1:9987",
+        "host#frag:9987",
+        "user@host:9987",
+        "host\\name:9987",
+        "host\0name:9987",
+        "host\nname:9987",
+        "",
+        "   ",
+        "[]",
+        ":9987",
+    ] {
+        let err = parse_connect_address(invalid).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidAddress(_)),
+            "expected InvalidAddress for {invalid:?}, got {err:?}"
+        );
+    }
+
+    let mut rng = StdRng::seed_from_u64(0xA11D_0003);
+    for _ in 0..3000 {
+        let addr = gen_arbitrary_address(&mut rng);
+        match parse_connect_address(&addr) {
+            Ok((host, port)) => {
+                assert!((1..=65535).contains(&port));
+                assert!(!host.is_empty());
+                assert!(
+                    !host.chars().any(|c| {
+                        c.is_whitespace()
+                            || c.is_control()
+                            || c == '\u{FEFF}'
+                            || matches!(c, '/' | '?' | '#' | '@' | '[' | ']' | '\\')
+                    }),
+                    "invalid host accepted: {host:?} from {addr:?}"
+                );
+                if host.contains(':') {
+                    assert!(
+                        host.parse::<Ipv6Addr>().is_ok(),
+                        "non-IPv6 colon host accepted: {host:?} from {addr:?}"
+                    );
+                }
+            }
+            Err(err) => {
+                assert!(
+                    matches!(err, Error::InvalidAddress(_)),
+                    "expected InvalidAddress for {addr:?}, got {err:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn address_fuzz_parse_connect_address_accepts_joined_host_ports_and_bare_host_defaults_to_9987() {
+    let mut rng = StdRng::seed_from_u64(0xA11D_0004);
+    for _ in 0..1000 {
+        let host = if rng.gen_bool(0.5) {
+            gen_hostname(&mut rng)
+        } else {
+            gen_ipv6(&mut rng)
+        };
+        let port = rng.gen_range(1u16..=65535u16);
+        let parsed = parse_connect_address(&join_host_port(&host, port)).unwrap();
+        assert_eq!(parsed, (host, port));
+    }
+
+    for _ in 0..200 {
+        let host = gen_hostname(&mut rng);
+        assert_eq!(split_host_port_str(&host, "9987").1, "9987");
+        assert_eq!(split_host_port(&host).unwrap().1, 9987);
+    }
 }
 
 // ---- macOS resolv.conf fallback parsing ------------------------------------

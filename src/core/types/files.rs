@@ -1,5 +1,10 @@
 //! Classic file transfer and TeamSpeak 6 S3 presigned file models and options.
 
+use std::fmt;
+
+use crate::core::command::OnSentCallback;
+use crate::core::types::AbortSignal;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "open-protocol", feature = "stream", feature = "s3"),
@@ -9,11 +14,9 @@ pub struct FileUploadInfo {
     pub file_transfer_key: String,
     pub size: u64,
     pub seek_position: u64,
-    pub client_file_transfer_id: i32,
-    pub server_file_transfer_id: i32,
-    pub port: i32,
-    /// Optional host reported by the server (`ip`); `None` when omitted or wildcard (`0.0.0.0` / `::`).
-    pub ip: Option<String>,
+    pub client_file_transfer_id: u16,
+    pub server_file_transfer_id: u16,
+    pub port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,23 +28,9 @@ pub struct FileDownloadInfo {
     pub file_transfer_key: String,
     pub size: u64,
     pub seek_position: u64,
-    pub client_file_transfer_id: i32,
-    pub server_file_transfer_id: i32,
-    pub port: i32,
-    /// Optional host reported by the server (`ip`); `None` when omitted or wildcard (`0.0.0.0` / `::`).
-    pub ip: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(
-    any(feature = "open-protocol", feature = "stream", feature = "s3"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
-pub struct FileTransferStatusInfo {
-    pub message: String,
-    pub extra_message: Option<String>,
-    pub status: i32,
-    pub client_file_transfer_id: i32,
+    pub client_file_transfer_id: u16,
+    pub server_file_transfer_id: u16,
+    pub port: u16,
 }
 
 /// One entry of a directory listing (`ftgetfilelist`), or one file's details (`ftgetfileinfo`).
@@ -82,61 +71,111 @@ pub struct FileTreeEntry {
 }
 
 /// Common options for channel file commands (`ftgetfilelist`, `ftgetfileinfo`, `ftcreatedir`, `ftdeletefile`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(
-    any(feature = "open-protocol", feature = "stream", feature = "s3"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[derive(Clone, Default)]
 pub struct FileOptions {
-    /// Channel password in cleartext (hashed via `hash_password` before sending as `cpw`).
+    /// Channel password in cleartext (encoded by the executor as `cpw`).
     pub password: Option<String>,
+    /// Optional cancellation signal.
+    pub signal: Option<AbortSignal>,
     /// Optional command timeout override in milliseconds.
     pub timeout_ms: Option<u64>,
+    /// Optional callback invoked when the command is handed to the transport.
+    pub on_sent: Option<OnSentCallback>,
+}
+
+impl fmt::Debug for FileOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileOptions")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("signal", &self.signal.as_ref().map(|_| "<signal>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("on_sent", &self.on_sent.as_ref().map(|_| "<fn>"))
+            .finish()
+    }
 }
 
 /// Options for recursive directory listing (`list_files_recursive`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(
-    any(feature = "open-protocol", feature = "stream", feature = "s3"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[derive(Clone, Default)]
 pub struct FileTreeOptions {
-    /// Channel password in cleartext (hashed via `hash_password` before sending as `cpw`).
+    /// Channel password in cleartext (encoded by the executor as `cpw`).
     pub password: Option<String>,
     /// Maximum directory depth (`1` lists only the starting directory; default `16`). Must be >= 1.
     pub max_depth: Option<usize>,
+    /// Optional cancellation signal.
+    pub signal: Option<AbortSignal>,
     /// Optional command timeout override in milliseconds for each directory query.
     pub timeout_ms: Option<u64>,
+    /// Optional callback invoked when each command is handed to the transport.
+    pub on_sent: Option<OnSentCallback>,
+}
+
+impl fmt::Debug for FileTreeOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileTreeOptions")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("max_depth", &self.max_depth)
+            .field("signal", &self.signal.as_ref().map(|_| "<signal>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("on_sent", &self.on_sent.as_ref().map(|_| "<fn>"))
+            .finish()
+    }
 }
 
 /// Options for `rename_file` (`ftrenamefile`), including optional cross-channel move.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(
-    any(feature = "open-protocol", feature = "stream", feature = "s3"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[derive(Clone, Default)]
 pub struct FileRenameOptions {
-    /// Source channel password in cleartext (hashed via `hash_password` as `cpw`).
+    /// Source channel password in cleartext (encoded by the executor as `cpw`).
     pub password: Option<String>,
     /// Destination channel ID when moving across channels (`None` or `Some(0)` stays in source channel).
     pub target_channel_id: Option<u64>,
-    /// Destination channel password in cleartext (hashed via `hash_password` as `tcpw`; sent only with `target_channel_id`).
+    /// Destination channel password in cleartext (encoded by the executor as `tcpw`; sent only with `target_channel_id`).
     pub target_channel_password: Option<String>,
+    /// Optional cancellation signal.
+    pub signal: Option<AbortSignal>,
     /// Optional command timeout override in milliseconds.
     pub timeout_ms: Option<u64>,
+    /// Optional callback invoked when the command is handed to the transport.
+    pub on_sent: Option<OnSentCallback>,
+}
+
+impl fmt::Debug for FileRenameOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileRenameOptions")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("target_channel_id", &self.target_channel_id)
+            .field(
+                "target_channel_password",
+                &self.target_channel_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("signal", &self.signal.as_ref().map(|_| "<signal>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("on_sent", &self.on_sent.as_ref().map(|_| "<fn>"))
+            .finish()
+    }
 }
 
 /// Options for `stop_file_transfer` (`ftstop`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(
-    any(feature = "open-protocol", feature = "stream", feature = "s3"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[derive(Clone, Default)]
 pub struct FileTransferStopOptions {
     /// Remove the server's partial file (`delete=1`); defaults to `false` (`delete=0`).
     pub remove_partial_file: bool,
+    /// Optional cancellation signal.
+    pub signal: Option<AbortSignal>,
     /// Optional command timeout override in milliseconds.
     pub timeout_ms: Option<u64>,
+    /// Optional callback invoked when the command is handed to the transport.
+    pub on_sent: Option<OnSentCallback>,
+}
+
+impl fmt::Debug for FileTransferStopOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileTransferStopOptions")
+            .field("remove_partial_file", &self.remove_partial_file)
+            .field("signal", &self.signal.as_ref().map(|_| "<signal>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("on_sent", &self.on_sent.as_ref().map(|_| "<fn>"))
+            .finish()
+    }
 }
 
 /// An active file transfer reported by `ftlist`.
@@ -146,13 +185,13 @@ pub struct FileTransferStopOptions {
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ActiveTransfer {
-    pub client_id: i32,
+    pub client_id: u16,
     pub path: String,
     pub name: String,
     pub size: u64,
     pub size_done: u64,
-    pub client_file_transfer_id: i32,
-    pub server_file_transfer_id: i32,
+    pub client_file_transfer_id: u16,
+    pub server_file_transfer_id: u16,
     pub sender: String,
     pub status: i32,
     pub current_speed: f64,
@@ -161,59 +200,84 @@ pub struct ActiveTransfer {
 }
 
 /// Options for `init_file_upload` (`ftinitupload`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(
-    any(feature = "open-protocol", feature = "stream", feature = "s3"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[derive(Clone, Default)]
 pub struct FileUploadOptions {
-    /// Channel password in cleartext (hashed via `hash_password` as `cpw`).
+    /// Channel password in cleartext (encoded by the executor as `cpw`).
     pub password: Option<String>,
     /// Replace an existing file (`overwrite=1`); defaults to `false`.
     pub overwrite: bool,
     /// Resume an interrupted upload (`resume=1`); defaults to `false`. Mutually exclusive with `overwrite`.
     pub resume: bool,
+    /// Optional cancellation signal.
+    pub signal: Option<AbortSignal>,
     /// Optional command timeout override in milliseconds.
     pub timeout_ms: Option<u64>,
+    /// Optional callback invoked when the command is handed to the transport.
+    pub on_sent: Option<OnSentCallback>,
+}
+
+impl fmt::Debug for FileUploadOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileUploadOptions")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("overwrite", &self.overwrite)
+            .field("resume", &self.resume)
+            .field("signal", &self.signal.as_ref().map(|_| "<signal>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("on_sent", &self.on_sent.as_ref().map(|_| "<fn>"))
+            .finish()
+    }
 }
 
 /// Options for `init_file_download` (`ftinitdownload`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(
-    any(feature = "open-protocol", feature = "stream", feature = "s3"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[derive(Clone, Default)]
 pub struct FileDownloadOptions {
-    /// Channel password in cleartext (hashed via `hash_password` as `cpw`).
+    /// Channel password in cleartext (encoded by the executor as `cpw`).
     pub password: Option<String>,
     /// Byte offset to resume from (`seekpos`); defaults to `0`.
     pub seek_position: u64,
+    /// Optional cancellation signal.
+    pub signal: Option<AbortSignal>,
     /// Optional command timeout override in milliseconds.
     pub timeout_ms: Option<u64>,
+    /// Optional callback invoked when the command is handed to the transport.
+    pub on_sent: Option<OnSentCallback>,
 }
 
-/// Progress update emitted during a file transfer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    any(feature = "open-protocol", feature = "stream", feature = "s3"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
-pub struct FileTransferProgress {
-    pub transferred_bytes: u64,
-    pub total_bytes: u64,
+impl fmt::Debug for FileDownloadOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileDownloadOptions")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("seek_position", &self.seek_position)
+            .field("signal", &self.signal.as_ref().map(|_| "<signal>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("on_sent", &self.on_sent.as_ref().map(|_| "<fn>"))
+            .finish()
+    }
 }
 
 /// Common command options for TeamSpeak 6 S3 file commands (`s3ft_*`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(
-    any(feature = "open-protocol", feature = "stream", feature = "s3"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[derive(Clone, Default)]
 pub struct S3FileOptions {
     /// Channel password in cleartext (hashed via `hash_password` as `chpw`).
     pub password: Option<String>,
+    /// Optional cancellation signal.
+    pub signal: Option<AbortSignal>,
     /// Optional command timeout override in milliseconds.
     pub timeout_ms: Option<u64>,
+    /// Optional callback invoked when the command is handed to the transport.
+    pub on_sent: Option<OnSentCallback>,
+}
+
+impl fmt::Debug for S3FileOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3FileOptions")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("signal", &self.signal.as_ref().map(|_| "<signal>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("on_sent", &self.on_sent.as_ref().map(|_| "<fn>"))
+            .finish()
+    }
 }
 
 /// Presigned upload descriptor returned by `init_s3_file_upload`.
@@ -252,7 +316,7 @@ pub struct S3FileEntry {
     pub path: String,
     /// Size in bytes.
     pub size: u64,
-    /// RFC 3339 / ISO 8601 `last_modified` string when present and non-empty.
+    /// Canonical UTC ISO 8601 timestamp (`YYYY-MM-DDTHH:MM:SS.sssZ`) when `last_modified` is valid.
     pub modified_at: Option<String>,
 }
 
@@ -267,18 +331,30 @@ pub struct S3UploadResult {
 }
 
 /// Options for `complete_s3_file_upload` (`s3ft_upload_done_notification`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(
-    any(feature = "open-protocol", feature = "stream", feature = "s3"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[derive(Clone, Default)]
 pub struct CompleteS3UploadOptions {
     /// Channel password in cleartext (hashed via `hash_password` as `chpw`).
     pub password: Option<String>,
     /// Optional ETag kept for forward compatibility with `teamspeak-js`.
     pub etag: Option<String>,
+    /// Optional cancellation signal.
+    pub signal: Option<AbortSignal>,
     /// Optional command timeout override in milliseconds.
     pub timeout_ms: Option<u64>,
+    /// Optional callback invoked when the command is handed to the transport.
+    pub on_sent: Option<OnSentCallback>,
+}
+
+impl fmt::Debug for CompleteS3UploadOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompleteS3UploadOptions")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("etag", &self.etag)
+            .field("signal", &self.signal.as_ref().map(|_| "<signal>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("on_sent", &self.on_sent.as_ref().map(|_| "<fn>"))
+            .finish()
+    }
 }
 
 /// One rename entry for `rename_s3_files` (`s3ft_renamefiles`).

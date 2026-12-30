@@ -8,13 +8,13 @@ use tsclient_rs::{Client, ClientOptions, generateIdentity};
 
 #[tokio::main]
 async fn main() -> Result<(), tsclient_rs::Error> {
-    let identity = generateIdentity(8);
+    let identity = generateIdentity(8, None).await?;
     let mut client = Client::new(
         identity,
         "127.0.0.1:9987".to_string(),
         "OpenProtocolBot".to_string(),
         ClientOptions::default(),
-    );
+    )?;
 
     let config = OpenProtocolConfig::new(PeerIdentity::new(
         ClientKind::Bot,
@@ -66,7 +66,6 @@ async fn main() -> Result<(), tsclient_rs::Error> {
     });
 
     client.connect().await?;
-    client.wait_connected(None).await?;
     println!("Connected, CLID: {}", client.client_id());
 
     client.disconnect().await?;

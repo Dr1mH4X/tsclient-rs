@@ -12,8 +12,8 @@ use tokio::sync::oneshot;
 
 use crate::core::errors::Error;
 use crate::core::types::{
-    AbortSignal, ChannelChanges, ChannelGroup, ChannelInfo, ClientChanges, ClientInfo, ServerGroup,
-    ViewStatus,
+    AbortSignal, ChannelChanges, ChannelGroup, ChannelInfo, ClientChanges, ClientInfo, Logger,
+    ServerGroup, ViewStatus,
 };
 
 /// Live counters excluded from [`ViewServer::raw`] when merging `servergetvariables` / `notifyserverupdated`.
@@ -50,14 +50,14 @@ pub struct ViewServer {
     pub icon_id: Option<u32>,
     pub banner_url: Option<String>,
     pub banner_image_url: Option<String>,
-    pub banner_mode: Option<i32>,
+    pub banner_mode: Option<i64>,
     pub banner_interval_ms: Option<u64>,
     pub welcome_message: String,
-    pub max_clients: Option<i32>,
-    pub reserved_slots: Option<i32>,
-    pub codec_encryption_mode: Option<i32>,
+    pub max_clients: Option<i64>,
+    pub reserved_slots: Option<i64>,
+    pub codec_encryption_mode: Option<i64>,
     pub host_message: String,
-    pub host_message_mode: Option<i32>,
+    pub host_message_mode: Option<i64>,
     pub host_button_tooltip: String,
     pub host_button_url: Option<String>,
     pub host_button_image_url: Option<String>,
@@ -67,7 +67,12 @@ pub struct ViewServer {
     pub raw: HashMap<String, String>,
 }
 
-fn parse_int_field(raw: &HashMap<String, String>, key: &str) -> Option<i32> {
+/// Matches JS `Number.MIN_SAFE_INTEGER` (`-(2^53 - 1)`).
+const MIN_SAFE_INTEGER: i64 = -9_007_199_254_740_991;
+/// Matches JS `Number.MAX_SAFE_INTEGER` (`2^53 - 1`).
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+fn parse_int_field(raw: &HashMap<String, String>, key: &str) -> Option<i64> {
     let value = raw.get(key)?;
     if value.is_empty() {
         return None;
@@ -77,16 +82,15 @@ fn parse_int_field(raw: &HashMap<String, String>, key: &str) -> Option<i32> {
     if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    value.parse::<i32>().ok()
+    let parsed = value.parse::<i64>().ok()?;
+    (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER)
+        .contains(&parsed)
+        .then_some(parsed)
 }
 
 fn parse_seconds_ms(raw: &HashMap<String, String>, key: &str) -> Option<u64> {
     let seconds = parse_int_field(raw, key)?;
-    if seconds < 0 {
-        None
-    } else {
-        Some((seconds as u64).saturating_mul(1_000))
-    }
+    u64::try_from(seconds).ok()?.checked_mul(1_000)
 }
 
 fn parse_optional_url(raw: &HashMap<String, String>, key: &str) -> Option<String> {
@@ -209,10 +213,10 @@ impl ServerView {
                     _ = sig.wait_for_abort() => Err(Error::Teamspeak(
                         sig.reason().unwrap_or_else(|| "aborted".to_string()),
                     )),
-                    r = &mut rx => r.unwrap_or(Err(Error::NotConnected)),
+                    r = &mut rx => r.unwrap_or(Err(Error::not_connected())),
                 }
             }
-            None => rx.await.unwrap_or(Err(Error::NotConnected)),
+            None => rx.await.unwrap_or(Err(Error::not_connected())),
         }
     }
 
@@ -252,16 +256,8 @@ impl ServerView {
         self.store.read().server_groups()
     }
 
-    pub fn server_group(&self, id: u64) -> Option<ServerGroup> {
-        self.store.read().server_group(id)
-    }
-
     pub fn channel_groups(&self) -> Vec<ChannelGroup> {
         self.store.read().channel_groups()
-    }
-
-    pub fn channel_group(&self, id: u64) -> Option<ChannelGroup> {
-        self.store.read().channel_group(id)
     }
 
     pub fn groups_loaded(&self) -> bool {
@@ -277,6 +273,8 @@ impl ServerView {
 /// server properties, state machine, revision, and ready waiters.
 #[derive(Default)]
 pub(crate) struct ViewStore {
+    logger: Option<Arc<dyn Logger>>,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     status: ViewStatus,
     revision: u64,
     announced: u64,
@@ -287,9 +285,7 @@ pub(crate) struct ViewStore {
     inconsistent: bool,
     clients: HashMap<i32, ClientInfo>,
     server_groups: Vec<ServerGroup>,
-    server_group_index: HashMap<u64, usize>,
     channel_groups: Vec<ChannelGroup>,
-    channel_group_index: HashMap<u64, usize>,
     server_groups_seen: bool,
     channel_groups_seen: bool,
     server: ViewServer,
@@ -299,6 +295,42 @@ pub(crate) struct ViewStore {
 }
 
 impl ViewStore {
+    pub(crate) fn with_logger(logger: Arc<dyn Logger>) -> Self {
+        Self {
+            logger: Some(logger),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn set_on_change(&mut self, on_change: Arc<dyn Fn() + Send + Sync>) {
+        self.on_change = Some(on_change);
+    }
+
+    fn log_non_tree_channel_list(&self) {
+        if let Some(logger) = &self.logger {
+            logger.debug("the channel list is not a tree", &[]);
+        } else {
+            tracing::debug!("the channel list is not a tree");
+        }
+    }
+
+    fn log_unplaceable_channel_event(&self, event: &str, channel_id: u64) {
+        if let Some(logger) = &self.logger {
+            let event_field = format!("event={event}");
+            let channel_field = format!("channel={channel_id}");
+            logger.debug(
+                "a channel event could not be placed",
+                &[&event_field, &channel_field],
+            );
+        } else {
+            tracing::debug!(
+                event,
+                channel = channel_id,
+                "a channel event could not be placed"
+            );
+        }
+    }
+
     pub(crate) fn status(&self) -> ViewStatus {
         self.status
     }
@@ -308,7 +340,7 @@ impl ViewStore {
     }
 
     pub(crate) fn ended_error(&self) -> Error {
-        self.ended_by.clone().unwrap_or(Error::NotConnected)
+        self.ended_by.clone().unwrap_or(Error::not_connected())
     }
 
     pub(crate) fn set_self_id(&mut self, clid: i32) {
@@ -339,6 +371,11 @@ impl ViewStore {
 
     fn bump(&mut self) {
         self.revision += 1;
+        if !matches!(self.status, ViewStatus::Empty | ViewStatus::Loading)
+            && let Some(ref on_change) = self.on_change
+        {
+            on_change();
+        }
     }
 
     /// Change path #7: start a new connection, clear state left by the previous one, and enter `Loading`.
@@ -348,9 +385,7 @@ impl ViewStore {
         self.channels.clear();
         self.children.clear();
         self.server_groups.clear();
-        self.server_group_index.clear();
         self.channel_groups.clear();
-        self.channel_group_index.clear();
         self.server_groups_seen = false;
         self.channel_groups_seen = false;
         self.server = ViewServer::default();
@@ -379,6 +414,9 @@ impl ViewStore {
             row.total_family_clients = None;
         }
         self.build_channel_tree(rows);
+        if self.inconsistent {
+            self.log_non_tree_channel_list();
+        }
         self.status = ViewStatus::Live;
         self.bump();
         self.announced = self.revision;
@@ -405,7 +443,7 @@ impl ViewStore {
         if !matches!(self.status, ViewStatus::Loading | ViewStatus::Live) {
             return;
         }
-        let cause = error.unwrap_or(Error::NotConnected);
+        let cause = error.unwrap_or(Error::not_connected());
         self.status = ViewStatus::Stale;
         self.ended_by = Some(cause.clone());
         self.bump();
@@ -567,22 +605,8 @@ impl ViewStore {
         self.server_groups.clone()
     }
 
-    pub(crate) fn server_group(&self, id: u64) -> Option<ServerGroup> {
-        self.server_group_index
-            .get(&id)
-            .and_then(|&idx| self.server_groups.get(idx))
-            .cloned()
-    }
-
     pub(crate) fn channel_groups(&self) -> Vec<ChannelGroup> {
         self.channel_groups.clone()
-    }
-
-    pub(crate) fn channel_group(&self, id: u64) -> Option<ChannelGroup> {
-        self.channel_group_index
-            .get(&id)
-            .and_then(|&idx| self.channel_groups.get(idx))
-            .cloned()
     }
 
     /// Replace the whole server group cache; skip `id == 0`, keep the first position of an id, and overwrite it with the last row.
@@ -609,7 +633,6 @@ impl ViewStore {
         let changed = self.server_groups != next;
         if changed {
             self.server_groups = next;
-            self.server_group_index = next_index;
         }
         if changed || was_loaded != self.groups_loaded() {
             self.bump();
@@ -640,7 +663,6 @@ impl ViewStore {
         let changed = self.channel_groups != next;
         if changed {
             self.channel_groups = next;
-            self.channel_group_index = next_index;
         }
         if changed || was_loaded != self.groups_loaded() {
             self.bump();
@@ -707,7 +729,13 @@ impl ViewStore {
         if self.status != ViewStatus::Live {
             return false;
         }
-        self.create_channel(channel, after)
+        let channel_id = channel.id;
+        let was_consistent = !self.inconsistent;
+        let created = self.create_channel(channel, after);
+        if was_consistent && self.inconsistent {
+            self.log_unplaceable_channel_event("channelCreated", channel_id);
+        }
+        created
     }
 
     pub(crate) fn apply_channel_edited(
@@ -718,22 +746,36 @@ impl ViewStore {
         if self.status != ViewStatus::Live {
             return None;
         }
-        self.edit_channel(id, changes)
+        let was_consistent = !self.inconsistent;
+        let edited = self.edit_channel(id, changes);
+        if was_consistent && self.inconsistent {
+            self.log_unplaceable_channel_event("channelEdited", id);
+        }
+        edited
     }
 
     pub(crate) fn apply_channel_moved(&mut self, id: u64, parent_id: u64, after: u64) -> bool {
         if self.status != ViewStatus::Live {
             return false;
         }
-        self.move_channel(id, parent_id, after)
+        let was_consistent = !self.inconsistent;
+        let moved = self.move_channel(id, parent_id, after);
+        if was_consistent && self.inconsistent {
+            self.log_unplaceable_channel_event("channelMoved", id);
+        }
+        moved
     }
 
     pub(crate) fn apply_channel_deleted(&mut self, id: u64) -> Option<ChannelInfo> {
         if self.status != ViewStatus::Live {
             return None;
         }
+        let was_consistent = !self.inconsistent;
         let previous = self.channel_before_deletion(id);
         self.remove_channel(id);
+        if was_consistent && self.inconsistent {
+            self.log_unplaceable_channel_event("channelDeleted", id);
+        }
         previous
     }
 
@@ -746,6 +788,10 @@ impl ViewStore {
 
         let mut arrival_ids: Vec<u64> = Vec::with_capacity(rows.len());
         for channel in rows {
+            if channel.id == 0 {
+                self.inconsistent = true;
+                continue;
+            }
             if self.channels.contains_key(&channel.id) {
                 self.inconsistent = true;
             } else {
@@ -800,9 +846,14 @@ impl ViewStore {
 
     fn create_channel(&mut self, mut channel: ChannelInfo, after: Option<u64>) -> bool {
         let id = channel.id;
+        if id == 0 {
+            self.inconsistent = true;
+            self.bump();
+            return false;
+        }
         if self.channels.contains_key(&id) {
             self.inconsistent = true;
-            self.remove_channel(id);
+            self.remove_channel_nodes(id);
         }
         let parent_id = self.parent_of(channel.parent_id);
         channel.parent_id = parent_id;
@@ -859,9 +910,14 @@ impl ViewStore {
     }
 
     fn remove_channel(&mut self, id: u64) -> bool {
+        let removed = self.remove_channel_nodes(id);
+        self.bump();
+        removed
+    }
+
+    fn remove_channel_nodes(&mut self, id: u64) -> bool {
         if !self.channels.contains_key(&id) {
             self.inconsistent = true;
-            self.bump();
             return false;
         }
         self.detach(id);
@@ -877,7 +933,6 @@ impl ViewStore {
             }
             self.channels.remove(&channel_id);
         }
-        self.bump();
         true
     }
 
@@ -1099,22 +1154,9 @@ fn ordered_channels_from_index(
         }
         if let Some(channel) = channels.get(&channel_id) {
             ordered.push(channel.clone());
-        }
-        if let Some(descendants) = children.get(&channel_id) {
-            stack.extend(descendants.iter().rev().copied());
-        }
-    }
-
-    let mut leftovers: Vec<u64> = channels
-        .keys()
-        .copied()
-        .filter(|channel_id| !seen.contains(channel_id))
-        .collect();
-    leftovers.sort_unstable();
-    for channel_id in leftovers {
-        if let Some(mut channel) = channels.get(&channel_id).cloned() {
-            channel.parent_id = 0;
-            ordered.push(channel);
+            if let Some(descendants) = children.get(&channel_id) {
+                stack.extend(descendants.iter().rev().copied());
+            }
         }
     }
     ordered

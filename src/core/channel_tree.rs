@@ -489,7 +489,6 @@ mod tests {
                 order: Some(1),
                 ..ChannelChanges::default()
             },
-            channel: ch(2, 0, 1, "Room"),
             invoker_id: 1,
             invoker_name: "Admin".into(),
             invoker_uid: "u".into(),

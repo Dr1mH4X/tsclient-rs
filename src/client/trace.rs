@@ -56,7 +56,7 @@ impl fmt::Display for ConnectPhase {
 }
 
 /// `initserver` keys stripped before passing parameters to trace hooks.
-pub const SECRET_INITSERVER_PARAMS: &[&str] = &[
+pub(crate) const SECRET_INITSERVER_PARAMS: &[&str] = &[
     "client_server_password",
     "client_default_channel_password",
     "client_default_token",
@@ -64,7 +64,9 @@ pub const SECRET_INITSERVER_PARAMS: &[&str] = &[
 ];
 
 /// Copy `params` omitting keys in [`SECRET_INITSERVER_PARAMS`].
-pub fn redact_init_server_params(params: &HashMap<String, String>) -> HashMap<String, String> {
+pub(crate) fn redact_init_server_params(
+    params: &HashMap<String, String>,
+) -> HashMap<String, String> {
     params
         .iter()
         .filter(|(k, _)| !SECRET_INITSERVER_PARAMS.contains(&k.as_str()))
@@ -130,7 +132,7 @@ pub struct SessionStartInfo {
     pub reconnect: bool,
     pub client_id: i32,
     pub nickname: String,
-    pub talk_power: i32,
+    pub talk_power: i64,
     pub init_server: HashMap<String, String>,
     pub capabilities: ServerCapabilities,
     pub duration_ms: f64,

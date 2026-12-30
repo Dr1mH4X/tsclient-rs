@@ -16,12 +16,10 @@ use crate::client::trace::{
     ResolveDoneInfo, ResolveStartInfo,
 };
 use crate::client::transport::{Packet, PacketHandler};
-use crate::core::reconnect::{backoff_delay, validate_reconnect_options};
-use crate::core::types::{
-    AbortSignal, AddrResolver, ClientStatus, CommandHandler, EventHandler, Logger,
-};
+use crate::core::reconnect::{backoff_delay, resolve_backoff_policy};
+use crate::core::types::{AbortSignal, AddrResolver, ClientStatus, Logger};
 
-use super::{Client, ClientInner, ConnectAttemptGuard, resolve_addr_impl};
+use super::{Client, ClientInner, ConnectAttemptGuard, LockRef, resolve_addr_impl};
 
 /// Maximum time one automatic reconnect attempt may take before timing out.
 const RECONNECT_ATTEMPT_TIMEOUT_MS: u64 = 30_000;
@@ -33,8 +31,6 @@ pub(super) struct ConnectContext {
     pub(super) handler: Arc<Mutex<PacketHandler>>,
     pub(super) logger: Arc<dyn Logger>,
     pub(super) resolver: Arc<dyn AddrResolver>,
-    pub(super) final_cmd_handler: Arc<Mutex<CommandHandler>>,
-    pub(super) final_event_handler: Arc<Mutex<EventHandler>>,
     pub(super) bg_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -45,8 +41,6 @@ pub(super) struct WeakConnectContext {
     handler: Weak<Mutex<PacketHandler>>,
     logger: Arc<dyn Logger>,
     resolver: Arc<dyn AddrResolver>,
-    final_cmd_handler: Weak<Mutex<CommandHandler>>,
-    final_event_handler: Weak<Mutex<EventHandler>>,
     bg_task: Weak<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -57,8 +51,6 @@ impl WeakConnectContext {
             handler: Arc::downgrade(&ctx.handler),
             logger: Arc::clone(&ctx.logger),
             resolver: Arc::clone(&ctx.resolver),
-            final_cmd_handler: Arc::downgrade(&ctx.final_cmd_handler),
-            final_event_handler: Arc::downgrade(&ctx.final_event_handler),
             bg_task: Arc::downgrade(&ctx.bg_task),
         }
     }
@@ -69,8 +61,6 @@ impl WeakConnectContext {
             handler: self.handler.upgrade()?,
             logger: Arc::clone(&self.logger),
             resolver: Arc::clone(&self.resolver),
-            final_cmd_handler: self.final_cmd_handler.upgrade()?,
-            final_event_handler: self.final_event_handler.upgrade()?,
             bg_task: self.bg_task.upgrade()?,
         })
     }
@@ -89,12 +79,18 @@ impl ConnectContext {
         *self.handler.lock() = PacketHandler::new(new_crypt.clone(), Arc::clone(&self.logger));
 
         let (packet_tx, packet_rx) = mpsc::unbounded_channel();
+        let (receive_error_tx, receive_error_rx) = mpsc::unbounded_channel();
         let (close_tx, close_rx) = mpsc::unbounded_channel();
 
         self.handler
             .lock()
             .set_on_packet(Box::new(move |p: Packet| {
                 let _ = packet_tx.send(p);
+            }));
+        self.handler
+            .lock()
+            .set_on_receive_error(Box::new(move |err: Error| {
+                let _ = receive_error_tx.send(err);
             }));
         let close_tx_for_inner = close_tx.clone();
         self.handler
@@ -103,29 +99,33 @@ impl ConnectContext {
                 let _ = close_tx.send(err);
             }));
 
-        let sender = self.handler.lock().create_packet_sender();
         {
             let mut inner = self.inner.lock();
             inner.connection_epoch = inner.connection_epoch.wrapping_add(1);
+            inner.attempt_settled = false;
+            inner.welcome_done = false;
+            inner.last_attempt_failure_id = None;
             inner.pending_disconnect_done = None;
+            inner.connect_release_rx = None;
+            if let Some(tx) = inner.connect_release_tx.take() {
+                let _ = tx.send(true);
+            }
             inner.session_down = AbortSignal::new();
             inner.last_disconnect_error = None;
             inner.crypt = new_crypt;
             inner.capabilities = unknown_server_capabilities();
             inner.connected_host = None;
-            inner.cmd_track.reset(Error::NotConnected);
+            inner.cmd_track.reset(Error::not_connected());
             inner.cmd_track.set_own_client_id(0);
-            inner.ft_track.reset();
             inner.view.write().reset();
             inner.reset_session_metadata();
             inner.nickname = inner.requested_nickname.clone();
             inner.clid = 0;
             inner.packet_rx = packet_rx;
+            inner.receive_error_rx = receive_error_rx;
             inner.close_rx = close_rx;
             inner.close_tx = close_tx_for_inner;
         }
-        *self.final_cmd_handler.lock() =
-            Client::build_cmd_handler_simple(&self.inner.lock().cmd_middlewares, &sender);
     }
 
     pub(super) async fn connect_once(
@@ -168,13 +168,13 @@ impl ConnectContext {
                 }
             } else if let Some(cancel) = cancel_rx.as_mut() {
                 if *cancel.borrow() {
-                    return Err(Error::NotConnected);
+                    return Err(Error::not_connected());
                 }
                 tokio::select! {
                     biased;
                     changed = cancel.changed() => {
                         if changed.is_err() || *cancel.borrow() {
-                            return Err(Error::NotConnected);
+                            return Err(Error::not_connected());
                         }
                     }
                     res = rx.changed() => {
@@ -211,13 +211,13 @@ impl ConnectContext {
                 }
             } else if let Some(cancel) = cancel_rx.as_mut() {
                 if *cancel.borrow() {
-                    return Err(Error::NotConnected);
+                    return Err(Error::not_connected());
                 }
                 tokio::select! {
                     biased;
                     changed = cancel.changed() => {
                         if changed.is_err() || *cancel.borrow() {
-                            return Err(Error::NotConnected);
+                            return Err(Error::not_connected());
                         }
                     }
                     res = rx.changed() => {
@@ -231,32 +231,26 @@ impl ConnectContext {
             }
         }
 
-        let (addr, reconnect_opts, version_validation, socket_factory, trace) = {
+        let (addr, socket_factory, trace) = {
             let inner = self.inner.lock();
             if inner.disconnect_seq != disconnects_before {
-                return Err(Error::NotConnected);
+                return Err(Error::not_connected());
             }
             if is_reconnect && inner.stopped {
-                return Err(Error::NotConnected);
+                return Err(Error::not_connected());
             }
             if inner.status != ClientStatus::Disconnected {
                 return Err(Error::AlreadyConnected);
             }
             (
                 inner.addr.clone(),
-                inner.reconnect_options.clone(),
-                inner.client_version_validation.clone(),
                 inner.socket_factory.clone(),
                 inner.trace.clone(),
             )
         };
 
-        // Validate version, address, and reconnect policy before mutating any state or emitting events.
-        version_validation?;
+        // Validate address before mutating any state or emitting events.
         crate::core::helpers::parse_connect_address(&addr)?;
-        if let Some(ref opts) = reconnect_opts {
-            validate_reconnect_options(opts)?;
-        }
 
         if !is_reconnect {
             let mut inner = self.inner.lock();
@@ -266,11 +260,28 @@ impl ConnectContext {
         self.reset_for_connect();
 
         let attempt_abort = AbortSignal::new();
+        let (release_tx, release_rx) = watch::channel(false);
+        struct ConnectReleaseGuard {
+            tx: watch::Sender<bool>,
+        }
+        impl Drop for ConnectReleaseGuard {
+            fn drop(&mut self) {
+                let _ = self.tx.send(true);
+            }
+        }
+        // Declared before the other attempt guards so it drops last right as
+        // `connect_once` returns, letting `OrderedEventDispatcher` deliver
+        // `Event::Connected` only after `connect().await` resumes.
+        let _connect_release_guard = ConnectReleaseGuard {
+            tx: release_tx.clone(),
+        };
         let (waker_id, connect_rx) = {
             let mut inner = self.inner.lock();
             inner.status = ClientStatus::Connecting;
             inner.current_attempt_is_reconnect = is_reconnect;
             inner.attempt_abort = Some(attempt_abort.clone());
+            inner.connect_release_rx = Some(release_rx);
+            inner.connect_release_tx = Some(release_tx);
             inner.attempt_trace = Some(AttemptTrace::new(attempt_number, is_reconnect));
             inner.register_connected_waker()
         };
@@ -292,7 +303,6 @@ impl ConnectContext {
         let guard_sender = self.handler.lock().create_packet_sender();
         let mut attempt_guard = ConnectAttemptGuard {
             inner: Arc::clone(&self.inner),
-            final_event_handler: Arc::clone(&self.final_event_handler),
             sender: guard_sender,
             waker_id,
             armed: true,
@@ -314,14 +324,14 @@ impl ConnectContext {
                 resolve_addr_impl(&addr, &*self.resolver, Some(&attempt_abort), &*self.logger)
                     .await?;
             if attempt_abort.is_aborted() {
-                return Err(Error::NotConnected);
+                return Err(Error::not_connected());
             }
             let resolve_duration_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
             let target_addr = resolved.target.clone();
             {
                 let mut inner = self.inner.lock();
                 if inner.status != ClientStatus::Connecting {
-                    return Err(Error::NotConnected);
+                    return Err(Error::not_connected());
                 }
                 if let Some(ref mut at) = inner.attempt_trace {
                     at.target = target_addr.clone();
@@ -345,7 +355,7 @@ impl ConnectContext {
             {
                 let mut inner = self.inner.lock();
                 if inner.status != ClientStatus::Connecting {
-                    return Err(Error::NotConnected);
+                    return Err(Error::not_connected());
                 }
                 if let Some(ref mut at) = inner.attempt_trace {
                     at.connect_started_at = Some(Instant::now());
@@ -405,13 +415,17 @@ impl ConnectContext {
                     let mut inner = self.inner.lock();
                     if inner.status == ClientStatus::Connecting {
                         inner.defer_events = true;
-                        inner.fail_connection(err.clone(), None);
+                        ClientInner::fail_connection_locked(
+                            &mut LockRef::Guarded(&mut inner),
+                            err.clone(),
+                            None,
+                        );
                         None
                     } else {
                         inner.leaving.clone()
                     }
                 };
-                Client::flush_deferred_events(&self.inner, &self.final_event_handler);
+                Client::flush_deferred_events(&self.inner);
                 if let Some(mut rx) = leaving_rx {
                     while !*rx.borrow() {
                         if rx.changed().await.is_err() {
@@ -423,7 +437,7 @@ impl ConnectContext {
             }
         };
 
-        let cancelled_outcome = {
+        let (cancelled_outcome, connect_done_hook) = {
             let mut inner = self.inner.lock();
             let cancelled = inner.status != ClientStatus::Connecting
                 || inner.stopped
@@ -437,24 +451,28 @@ impl ConnectContext {
                             Error::Teamspeak(s.reason().unwrap_or_else(|| "aborted".to_string()))
                         })
                     })
-                    .unwrap_or(Error::NotConnected);
+                    .unwrap_or(Error::not_connected());
                 let leaving_rx = if inner.status == ClientStatus::Connecting {
                     inner.defer_events = true;
-                    inner.fail_connection(abort_err.clone(), None);
+                    ClientInner::fail_connection_locked(
+                        &mut LockRef::Guarded(&mut inner),
+                        abort_err.clone(),
+                        None,
+                    );
                     None
                 } else {
                     inner.leaving.clone()
                 };
-                Some((abort_err, leaving_rx))
+                (Some((abort_err, leaving_rx)), None)
             } else {
                 inner.connected_host = Some(connected_host);
-                inner.mark_connect_done(local_addr);
-                None
+                let hook = inner.mark_connect_done(local_addr);
+                (None, hook)
             }
         };
         if let Some((abort_err, leaving_rx)) = cancelled_outcome {
             attempt_guard.disarm();
-            Client::flush_deferred_events(&self.inner, &self.final_event_handler);
+            Client::flush_deferred_events(&self.inner);
             if let Some(mut rx) = leaving_rx {
                 while !*rx.borrow() {
                     if rx.changed().await.is_err() {
@@ -464,7 +482,9 @@ impl ConnectContext {
             }
             return Err(abort_err);
         }
-        ClientInner::flush_trace_hooks_and_wakers(&self.inner);
+        if let Some(hook) = connect_done_hook {
+            hook();
+        }
 
         self.handler.lock().start_with_datagram_socket(socket);
         {
@@ -477,11 +497,7 @@ impl ConnectContext {
         }
 
         let sender = self.handler.lock().create_packet_sender();
-        let handle = Client::spawn_inbound_loop_parts(
-            Arc::clone(&self.inner),
-            Arc::clone(&self.final_event_handler),
-            sender,
-        );
+        let handle = Client::spawn_inbound_loop_parts(Arc::clone(&self.inner), sender);
         *self.bg_task.lock() = Some(handle);
 
         let wait_result = wait_handshake(connect_rx, deadline, cancel_rx, signal).await;
@@ -500,9 +516,13 @@ impl ConnectContext {
                 {
                     let mut inner = self.inner.lock();
                     inner.defer_events = true;
-                    inner.fail_connection(err.clone(), Some(&sender));
+                    ClientInner::fail_connection_locked(
+                        &mut LockRef::Guarded(&mut inner),
+                        err.clone(),
+                        Some(&sender),
+                    );
                 }
-                Client::flush_deferred_events(&self.inner, &self.final_event_handler);
+                Client::flush_deferred_events(&self.inner);
                 self.handler.lock().close();
                 Err(err)
             }
@@ -511,9 +531,13 @@ impl ConnectContext {
                 {
                     let mut inner = self.inner.lock();
                     inner.defer_events = true;
-                    inner.fail_connection(err.clone(), Some(&sender));
+                    ClientInner::fail_connection_locked(
+                        &mut LockRef::Guarded(&mut inner),
+                        err.clone(),
+                        Some(&sender),
+                    );
                 }
-                Client::flush_deferred_events(&self.inner, &self.final_event_handler);
+                Client::flush_deferred_events(&self.inner);
                 self.handler.lock().close();
                 Err(err)
             }
@@ -522,11 +546,15 @@ impl ConnectContext {
                 {
                     let mut inner = self.inner.lock();
                     inner.defer_events = true;
-                    inner.fail_connection(Error::NotConnected, Some(&sender));
+                    ClientInner::fail_connection_locked(
+                        &mut LockRef::Guarded(&mut inner),
+                        Error::not_connected(),
+                        Some(&sender),
+                    );
                 }
-                Client::flush_deferred_events(&self.inner, &self.final_event_handler);
+                Client::flush_deferred_events(&self.inner);
                 self.handler.lock().close();
-                Err(Error::NotConnected)
+                Err(Error::not_connected())
             }
         }
     }
@@ -552,7 +580,7 @@ where
     }
     if cancel_rx.as_ref().is_some_and(|c| *c.borrow()) || attempt_abort.is_aborted() {
         attempt_abort.abort();
-        return Err(Error::NotConnected);
+        return Err(Error::not_connected());
     }
 
     let user_wait = async {
@@ -568,10 +596,10 @@ where
         match cancel_rx.as_mut() {
             Some(cancel) => loop {
                 if *cancel.borrow() {
-                    return Error::NotConnected;
+                    return Error::not_connected();
                 }
                 if cancel.changed().await.is_err() || *cancel.borrow() {
-                    return Error::NotConnected;
+                    return Error::not_connected();
                 }
             },
             None => std::future::pending().await,
@@ -597,7 +625,7 @@ where
             attempt_abort.abort();
             Err(err)
         }
-        _ = attempt_abort.wait_for_abort() => Err(Error::NotConnected),
+        _ = attempt_abort.wait_for_abort() => Err(Error::not_connected()),
         err = deadline_wait => {
             attempt_abort.abort();
             Err(err)
@@ -642,7 +670,7 @@ async fn wait_handshake(
                     }
                     _ = tokio::time::sleep_until(dl) => return HandshakeWait::TimedOut,
                     res = &mut connect_rx => {
-                        return HandshakeWait::Settled(res.unwrap_or(Err(Error::NotConnected)));
+                        return HandshakeWait::Settled(res.unwrap_or(Err(Error::not_connected())));
                     }
                 }
             },
@@ -650,7 +678,7 @@ async fn wait_handshake(
                 tokio::select! {
                     _ = tokio::time::sleep_until(dl) => HandshakeWait::TimedOut,
                     res = &mut connect_rx => {
-                        HandshakeWait::Settled(res.unwrap_or(Err(Error::NotConnected)))
+                        HandshakeWait::Settled(res.unwrap_or(Err(Error::not_connected())))
                     }
                 }
             }
@@ -666,12 +694,12 @@ async fn wait_handshake(
                         }
                     }
                     res = &mut connect_rx => {
-                        return HandshakeWait::Settled(res.unwrap_or(Err(Error::NotConnected)));
+                        return HandshakeWait::Settled(res.unwrap_or(Err(Error::not_connected())));
                     }
                 }
             },
             (None, None) => {
-                HandshakeWait::Settled(connect_rx.await.unwrap_or(Err(Error::NotConnected)))
+                HandshakeWait::Settled(connect_rx.await.unwrap_or(Err(Error::not_connected())))
             }
         }
     };
@@ -691,10 +719,11 @@ async fn wait_handshake(
 
 pub(super) async fn run_reconnect_loop(
     ctx: ConnectContext,
+    mut failure_id: u64,
     mut err: Error,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let (policy, trace) = {
+    let (opts, trace) = {
         let inner = ctx.inner.lock();
         match inner.reconnect_options.clone() {
             Some(opts) => (opts, inner.trace.clone()),
@@ -703,6 +732,17 @@ pub(super) async fn run_reconnect_loop(
                 finish_reconnect_loop(&ctx);
                 return;
             }
+        }
+    };
+    let policy = match resolve_backoff_policy(&opts) {
+        Ok(policy) => policy,
+        Err(policy_err) => {
+            ctx.logger.error(
+                &format!("invalid reconnect backoff policy: {policy_err}"),
+                &[],
+            );
+            finish_reconnect_loop(&ctx);
+            return;
         }
     };
 
@@ -725,7 +765,7 @@ pub(super) async fn run_reconnect_loop(
             if inner.stopped {
                 (true, false, false)
             } else {
-                let retry = inner.evaluate_will_reconnect(&err, attempt);
+                let retry = inner.evaluate_will_reconnect(&err, attempt, failure_id);
                 let panicked = inner
                     .cached_retry_answer
                     .as_ref()
@@ -790,6 +830,7 @@ pub(super) async fn run_reconnect_loop(
             }
             inner.loop_attempt = attempt;
             inner.cached_retry_answer = None;
+            inner.last_attempt_failure_id = None;
             inner.last_drop = None;
         }
 
@@ -806,7 +847,7 @@ pub(super) async fn run_reconnect_loop(
 
         match attempt_result {
             Ok(()) => {
-                let (still_connected, dropped_cause, stopped) = {
+                let (still_connected, dropped, stopped) = {
                     let mut inner = ctx.inner.lock();
                     (
                         inner.status == ClientStatus::Connected,
@@ -823,7 +864,15 @@ pub(super) async fn run_reconnect_loop(
                     stopped_by = Some(None);
                     break;
                 }
-                err = dropped_cause.unwrap_or_else(|| Error::Teamspeak("connection closed".into()));
+                let (dropped_id, dropped_cause) = match dropped {
+                    Some((id, cause)) => (id, cause),
+                    None => (
+                        ctx.inner.lock().next_failure_id(),
+                        Error::Teamspeak("connection closed".into()),
+                    ),
+                };
+                failure_id = dropped_id;
+                err = dropped_cause;
             }
             Err(Error::AlreadyConnected) => {
                 ctx.logger.info(
@@ -833,10 +882,19 @@ pub(super) async fn run_reconnect_loop(
                 break;
             }
             Err(retry_err) => {
-                if ctx.inner.lock().stopped {
+                let (stopped, next_id) = {
+                    let mut inner = ctx.inner.lock();
+                    let id = inner
+                        .last_attempt_failure_id
+                        .take()
+                        .unwrap_or_else(|| inner.next_failure_id());
+                    (inner.stopped, id)
+                };
+                if stopped {
                     stopped_by = Some(None);
                     break;
                 }
+                failure_id = next_id;
                 err = retry_err;
             }
         }
@@ -861,26 +919,34 @@ fn finish_reconnect_loop(ctx: &ConnectContext) {
     let mut inner = ctx.inner.lock();
     inner.reconnecting = false;
     inner.loop_attempt = 0;
+    inner.last_attempt_failure_id = None;
     inner.cached_retry_answer = None;
     inner.reconnect_cancel_tx = None;
     inner.reconnect_task = None;
 }
 
 impl ClientInner {
-    pub(super) fn evaluate_will_reconnect(&mut self, cause: &Error, attempt: u32) -> bool {
+    pub(super) fn evaluate_will_reconnect(
+        &mut self,
+        cause: &Error,
+        attempt: u32,
+        failure_id: u64,
+    ) -> bool {
         let Some(ref opts) = self.reconnect_options else {
             return false;
         };
         if self.stopped {
             return false;
         }
-        if opts.max_attempts != 0 && attempt > opts.max_attempts {
+        let Ok(policy) = resolve_backoff_policy(opts) else {
+            return false;
+        };
+        if policy.max_attempts != 0 && attempt > policy.max_attempts {
             return false;
         }
-        let err_key = format!("{cause:?}");
-        if let Some((cached_attempt, ref cached_err, cached_retry, _)) = self.cached_retry_answer
+        if let Some((cached_attempt, cached_failure_id, cached_retry, _)) = self.cached_retry_answer
             && cached_attempt == attempt
-            && *cached_err == err_key
+            && cached_failure_id == failure_id
         {
             return cached_retry;
         }
@@ -901,11 +967,11 @@ impl ClientInner {
             }
             None => crate::core::reconnect::default_client_should_retry(cause),
         };
-        self.cached_retry_answer = Some((attempt, err_key, retry, panicked));
+        self.cached_retry_answer = Some((attempt, failure_id, retry, panicked));
         retry
     }
 
-    pub(super) fn maybe_spawn_reconnect(&mut self, cause: Error) {
+    pub(super) fn maybe_spawn_reconnect(&mut self, failure_id: u64, cause: Error) {
         if self.stopped || self.reconnecting || self.reconnect_options.is_none() {
             return;
         }
@@ -923,6 +989,8 @@ impl ClientInner {
         self.loop_attempt = 0;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.reconnect_cancel_tx = Some(cancel_tx);
-        self.reconnect_task = Some(tokio::spawn(run_reconnect_loop(ctx, cause, cancel_rx)));
+        self.reconnect_task = Some(tokio::spawn(run_reconnect_loop(
+            ctx, failure_id, cause, cancel_rx,
+        )));
     }
 }

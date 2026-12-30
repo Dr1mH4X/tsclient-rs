@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::Error;
 use crate::core::errors::InvalidIdentityError;
-use crate::core::helpers::parse_major_version;
+use crate::core::helpers::parse_i10;
 use crate::core::types::AbortSignal;
 
 const P256_SCALAR_SIZE: usize = 32;
@@ -74,19 +74,21 @@ impl fmt::Display for UidAlgorithm {
 
 /// Pick the UID hash algorithm from a `virtualserver_version` string (e.g. `"6.0.0-beta13.1"`).
 pub fn uid_algorithm_for_version(version: &str) -> UidAlgorithm {
-    match parse_major_version(version) {
-        Some(major) if major >= 6 => UidAlgorithm::Sha256,
-        _ => UidAlgorithm::Sha1,
+    if parse_i10(version) >= 6 {
+        UidAlgorithm::Sha256
+    } else {
+        UidAlgorithm::Sha1
     }
 }
 
 /// A TeamSpeak client identity backed by a validated P-256 private key and an unsigned 64-bit offset.
 ///
+/// Immutable: raising the security level via [`Identity::upgrade_to_level`] returns a new identity.
 /// Matches `teamspeak-js`'s secrecy contract: `Display`, `Debug`, and `to_string()` redact the
 /// private key; [`Identity::export`] is the sole serializer that includes the private key.
 pub struct Identity {
     private_key: [u8; P256_SCALAR_SIZE],
-    pub offset: u64,
+    offset: u64,
     cached: std::sync::OnceLock<IdentityCache>,
 }
 
@@ -95,7 +97,12 @@ impl Clone for Identity {
         Self {
             private_key: self.private_key,
             offset: self.offset,
-            cached: std::sync::OnceLock::new(),
+            cached: self
+                .cached
+                .get()
+                .cloned()
+                .map(std::sync::OnceLock::from)
+                .unwrap_or_default(),
         }
     }
 }
@@ -116,18 +123,26 @@ impl fmt::Debug for Identity {
     }
 }
 
+#[derive(Clone)]
 struct IdentityCache {
     public_key_base64: String,
     public_key_bytes: [u8; P256_UNCOMPRESSED_KEY_SIZE],
 }
 
-fn check_security_level(target_level: i32) -> Result<u32, Error> {
-    if target_level < 0 || (target_level as u32) > MAX_SECURITY_LEVEL {
+fn check_security_level(target_level: u32) -> Result<(), Error> {
+    if target_level > MAX_SECURITY_LEVEL {
         return Err(Error::Teamspeak(format!(
             "a security level is an integer from 0 to {MAX_SECURITY_LEVEL}, not {target_level}"
         )));
     }
-    Ok(target_level as u32)
+    Ok(())
+}
+
+fn level_at(public_key: &str, offset: u64) -> u32 {
+    let mut hasher = Sha1::new();
+    hasher.update(public_key.as_bytes());
+    hasher.update(offset.to_string().as_bytes());
+    count_leading_zeros(&hasher.finalize())
 }
 
 impl Identity {
@@ -163,21 +178,17 @@ impl Identity {
 
     /// Return the public key in TeamSpeak's canonical base64 DER encoding (JS `publicKey()`).
     pub fn public_key(&self) -> &str {
-        self.public_key_base64()
-    }
-
-    pub fn public_key_base64(&self) -> &str {
         &self.compute_cache().public_key_base64
     }
 
-    pub fn public_key_bytes(&self) -> &[u8; P256_UNCOMPRESSED_KEY_SIZE] {
+    pub(crate) fn public_key_bytes(&self) -> &[u8; P256_UNCOMPRESSED_KEY_SIZE] {
         &self.compute_cache().public_key_bytes
     }
 
     /// Compute this identity's `client_unique_identifier` using `algorithm`
     /// (`UidAlgorithm::Sha1` for TS3, `UidAlgorithm::Sha256` for TS6).
     pub fn uid(&self, algorithm: UidAlgorithm) -> String {
-        uid_from_public_key(self.public_key_base64(), algorithm)
+        uid_from_public_key(self.public_key(), algorithm)
     }
 
     /// Export this identity in `base64(private_key):offset` form for storage.
@@ -187,31 +198,30 @@ impl Identity {
         format!("{}:{}", base64_encode(&self.private_key), self.offset)
     }
 
-    pub fn security_level(&self) -> i32 {
-        let hash = sha1_hash(format!("{}{}", self.public_key_base64(), self.offset));
-        count_leading_zeros(&hash)
+    /// Return the security level: trailing zero bits in SHA-1 of the public key and offset.
+    pub fn security_level(&self) -> u32 {
+        level_at(self.public_key(), self.offset)
     }
 
     /// Return a new [`Identity`] with the same private key whose security level reaches
-    /// `target_level` (0..=160), leaving `self` unchanged (mirrors JS `upgradeToLevel`).
-    pub async fn upgraded_to_level(
+    /// `target_level` (0..=160), leaving `self` unchanged (mirrors JS `Identity.upgradeToLevel`).
+    pub async fn upgrade_to_level(
         &self,
-        target_level: i32,
+        target_level: u32,
         signal: Option<&AbortSignal>,
     ) -> Result<Identity, Error> {
-        let target = check_security_level(target_level)? as i32;
-        let prefix = self.public_key_base64().to_string();
+        check_security_level(target_level)?;
+        let prefix = self.public_key().to_string();
         let mut offset = self.offset;
         loop {
-            if let Some(sig) = signal {
-                if sig.is_aborted() {
-                    return Err(Error::Teamspeak(
-                        sig.reason().unwrap_or_else(|| "aborted".to_string()),
-                    ));
-                }
+            if let Some(sig) = signal
+                && sig.is_aborted()
+            {
+                return Err(Error::Teamspeak(
+                    sig.reason().unwrap_or_else(|| "aborted".to_string()),
+                ));
             }
-            let hash = sha1_hash(format!("{prefix}{offset}"));
-            if count_leading_zeros(&hash) >= target {
+            if level_at(&prefix, offset) >= target_level {
                 if offset == self.offset {
                     return Ok(self.clone());
                 }
@@ -229,17 +239,6 @@ impl Identity {
                 tokio::task::yield_now().await;
             }
         }
-    }
-
-    /// Upgrade this identity in place until its security level reaches `target_level` (0..=160).
-    pub async fn upgrade_to_level(
-        &mut self,
-        target_level: i32,
-        signal: Option<&AbortSignal>,
-    ) -> Result<(), Error> {
-        let upgraded = self.upgraded_to_level(target_level, signal).await?;
-        self.offset = upgraded.offset;
-        Ok(())
     }
 }
 
@@ -281,27 +280,26 @@ pub fn identity_from_string(s: &str) -> Result<Identity, Error> {
 
 /// Generate a new identity at `target_level` (0..=160) asynchronously, yielding periodically
 /// and honoring `signal`, mirroring `teamspeak-js` `generateIdentity`.
-pub async fn generate_identity_async(
-    target_level: i32,
+pub async fn generate_identity(
+    target_level: u32,
     signal: Option<&AbortSignal>,
 ) -> Result<Identity, Error> {
     check_security_level(target_level)?;
     let id = Identity::new(generate_p256_private_key(), 0);
-    id.upgraded_to_level(target_level, signal).await
+    id.upgrade_to_level(target_level, signal).await
 }
 
 /// Generate a new identity synchronously at `target_level` (0..=160), mirroring
 /// `teamspeak-js` `generateIdentitySync`.
-pub fn generate_identity_sync(target_level: i32) -> Result<Identity, Error> {
-    let target = check_security_level(target_level)? as i32;
+pub fn generate_identity_sync(target_level: u32) -> Result<Identity, Error> {
+    check_security_level(target_level)?;
     let private_key = generate_p256_private_key();
     let id = Identity::new(private_key, 0);
-    let prefix = id.public_key_base64().to_string();
+    let prefix = id.public_key().to_string();
 
     let mut offset = 0u64;
     loop {
-        let hash = sha1_hash(format!("{prefix}{offset}"));
-        if count_leading_zeros(&hash) >= target {
+        if level_at(&prefix, offset) >= target_level {
             let mut result = Identity::new(private_key, offset);
             result.cached = std::sync::OnceLock::from(IdentityCache {
                 public_key_base64: prefix,
@@ -315,24 +313,12 @@ pub fn generate_identity_sync(target_level: i32) -> Result<Identity, Error> {
     }
 }
 
-/// Generate a new identity synchronously at `target_level` (0..=160).
-///
-/// Panics if `target_level` is outside `0..=MAX_SECURITY_LEVEL` (`160`) to fail fast instead of looping forever.
-pub fn generate_identity(target_level: i32) -> Identity {
-    generate_identity_sync(target_level).expect("target_level must be within 0..=160")
-}
-
 /// Compute a client UID from a canonical public key using the given [`UidAlgorithm`].
 pub fn uid_from_public_key(public_key: &str, algorithm: UidAlgorithm) -> String {
     match algorithm {
-        UidAlgorithm::Sha1 => base64_encode(&sha1_hash(public_key.to_string())),
+        UidAlgorithm::Sha1 => base64_encode(&Sha1::digest(public_key.as_bytes())),
         UidAlgorithm::Sha256 => base64_encode(&Sha256::digest(public_key.as_bytes())),
     }
-}
-
-/// Compute a TS3 (SHA-1) client UID from a canonical public key.
-pub fn get_uid_from_public_key(public_key: &str) -> String {
-    uid_from_public_key(public_key, UidAlgorithm::Sha1)
 }
 
 pub fn hash512(data: &[u8]) -> Vec<u8> {
@@ -526,8 +512,8 @@ fn build_uncompressed_point(x: &[u8], y: &[u8]) -> Option<[u8; P256_UNCOMPRESSED
 
 // ---- Misc helpers -----------------------------------------------------------
 
-fn count_leading_zeros(data: &[u8]) -> i32 {
-    let mut zeros = 0;
+fn count_leading_zeros(data: &[u8]) -> u32 {
+    let mut zeros = 0u32;
     for &b in data {
         if b == 0 {
             zeros += 8;
@@ -552,96 +538,207 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(s).ok()
 }
 
-fn sha1_hash(s: String) -> Vec<u8> {
-    let mut hasher = Sha1::new();
-    hasher.update(s.as_bytes());
-    hasher.finalize().to_vec()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn uid_algorithm_for_version_matches_ts3_and_ts6_rules() {
+    fn generate_identity_sync_produces_valid_identity_at_level_8() {
+        let id = generate_identity_sync(8).expect("level 8 identity");
+        assert!(id.security_level() >= 8);
+        let pub_key = id.public_key();
+        assert!(!pub_key.is_empty());
+        assert!(base64_decode(pub_key).is_some());
+    }
+
+    #[test]
+    fn uid_algorithm_for_version_matches_ts3_ts6_and_js_parse_int_rules() {
         assert_eq!(
             uid_algorithm_for_version("3.13.8 [Build: 1779874471]"),
             UidAlgorithm::Sha1
         );
-        assert_eq!(uid_algorithm_for_version("3.0.11"), UidAlgorithm::Sha1);
+        assert_eq!(
+            uid_algorithm_for_version("3.0.11 [Build: 1374563791]"),
+            UidAlgorithm::Sha1
+        );
         assert_eq!(uid_algorithm_for_version("5.0.0"), UidAlgorithm::Sha1);
         assert_eq!(uid_algorithm_for_version(""), UidAlgorithm::Sha1);
         assert_eq!(uid_algorithm_for_version("unknown"), UidAlgorithm::Sha1);
+        assert_eq!(uid_algorithm_for_version("-6.0.0"), UidAlgorithm::Sha1);
         assert_eq!(
             uid_algorithm_for_version("6.0.0-beta13.1 [Build: 1790080330]"),
             UidAlgorithm::Sha256
         );
         assert_eq!(uid_algorithm_for_version("6.1.0"), UidAlgorithm::Sha256);
         assert_eq!(uid_algorithm_for_version("7.0.0"), UidAlgorithm::Sha256);
+        assert_eq!(uid_algorithm_for_version("+6.0.0"), UidAlgorithm::Sha256);
+        // Values exceeding u32::MAX still parse cleanly like JS Number.parseInt(..., 10).
+        assert_eq!(
+            uid_algorithm_for_version("4294967296.0.0"),
+            UidAlgorithm::Sha256
+        );
+        assert_eq!(
+            uid_algorithm_for_version("9007199254740991.0.0"),
+            UidAlgorithm::Sha256
+        );
+        // JS whitespace: BOM (\u{FEFF}) is trimmed; NEL (\u{0085}) is not.
+        assert_eq!(
+            uid_algorithm_for_version("\u{FEFF}6.0.0"),
+            UidAlgorithm::Sha256
+        );
+        assert_eq!(
+            uid_algorithm_for_version(" \t\u{FEFF}6.0.0"),
+            UidAlgorithm::Sha256
+        );
+        assert_eq!(
+            uid_algorithm_for_version("\u{0085}6.0.0"),
+            UidAlgorithm::Sha1
+        );
     }
 
     #[test]
-    fn identity_redacts_private_key_in_display_and_validates_on_parse() {
-        let id = generate_identity(0);
+    fn identity_redacts_private_key_in_display_and_debug() {
+        let id = generate_identity_sync(0).expect("level 0 identity");
         let exported = id.export();
-        let display = id.to_string();
-        assert!(display.contains("private key redacted"));
-        assert!(!display.contains(exported.split(':').next().unwrap()));
-        assert!(format!("{id:?}").contains("private key redacted"));
+        let secret = exported.split(':').next().expect("exported has secret");
+
+        for printed in [
+            id.to_string(),
+            format!("{id}"),
+            format!("{id:?}"),
+            format!("{id:#?}"),
+        ] {
+            assert!(!printed.contains(secret));
+            assert!(printed.contains("redacted"));
+        }
+    }
+
+    #[test]
+    fn parse_identity_round_trips_and_rejects_non_canonical_or_invalid_inputs() {
+        let id = generate_identity_sync(8).expect("level 8 identity");
+        let exported = id.export();
+        let (key, offset) = exported.split_once(':').expect("exported key:offset");
 
         let parsed = identity_from_string(&exported).expect("valid exported identity");
+        assert_eq!(parsed.export(), exported);
         assert_eq!(parsed.public_key(), id.public_key());
-        assert_eq!(parsed.offset, id.offset);
+        assert_eq!(parsed.offset(), id.offset());
 
-        // Reject invalid scalars (0, >= n), empty key, negative offset, non-canonical base64.
+        // High unsigned 64-bit offsets > i64::MAX must parse cleanly.
+        let high_offset = format!("{key}:{}", u64::MAX);
+        let parsed_high = identity_from_string(&high_offset).expect("u64::MAX offset");
+        assert_eq!(parsed_high.offset(), u64::MAX);
+
         let zero_key = format!("{}:0", base64_encode(&[0u8; 32]));
         let max_key = format!("{}:0", base64_encode(&[0xffu8; 32]));
-        for bad in [
-            ":0",
-            "no-colon",
-            &zero_key,
-            &max_key,
-            &format!("{}:-1", exported.split(':').next().unwrap()),
-            &format!("{}:+1", exported.split(':').next().unwrap()),
-        ] {
+        let oversized_key = format!("{}:0", base64_encode(&[1u8; 33]));
+        let overflow_offset = format!("{key}:{}", 1u128 << 64);
+        let unpadded_key = format!("{}:{offset}", &key[..key.len() - 1]);
+        let bad_cases = [
+            "notvalid".to_string(),
+            "no-colon".to_string(),
+            "abc:1x".to_string(),
+            ":-1".to_string(),
+            "AAAA:99999999999999999999999999x".to_string(),
+            "AAAA:1".to_string(),
+            ":0".to_string(),
+            format!(":{offset}"),
+            format!("{key}:"),
+            format!("{key}:-1"),
+            format!("{key}:+1"),
+            format!("!!!!{key}:{offset}"),
+            format!("{key} :{offset}"),
+            format!("{}:0", "x".repeat(10)),
+            overflow_offset,
+            unpadded_key,
+            zero_key,
+            max_key,
+            oversized_key,
+        ];
+        for bad in &bad_cases {
             assert!(
                 matches!(identity_from_string(bad), Err(Error::InvalidIdentity(_))),
                 "expected InvalidIdentity for {bad:?}"
             );
         }
-
-        // High unsigned 64-bit offsets > i64::MAX must parse cleanly.
-        let high_offset = format!("{}:{}", exported.split(':').next().unwrap(), u64::MAX);
-        let parsed_high = identity_from_string(&high_offset).unwrap();
-        assert_eq!(parsed_high.offset, u64::MAX);
     }
 
     #[tokio::test]
-    async fn security_level_bounds_and_async_upgrade_work() {
-        assert!(generate_identity_sync(-1).is_err());
-        assert!(generate_identity_sync(161).is_err());
-        assert!(generate_identity_async(161, None).await.is_err());
+    async fn generate_identity_is_async_honors_signal_and_rejects_out_of_range() {
+        let id = generate_identity(4, None).await.expect("level 4 identity");
+        assert!(id.security_level() >= 4);
 
-        let base = generate_identity(0);
-        let upgraded = base.upgraded_to_level(4, None).await.unwrap();
-        assert!(upgraded.security_level() >= 4);
+        let aborted = AbortSignal::new();
+        aborted.abort_with_reason("stop");
+        let err = generate_identity(60, Some(&aborted))
+            .await
+            .expect_err("aborted generate_identity must fail");
+        assert!(matches!(err, Error::Teamspeak(ref msg) if msg == "stop"));
+
+        let err_level0 = generate_identity(0, Some(&aborted))
+            .await
+            .expect_err("pre-aborted level 0 must still fail");
+        assert!(matches!(err_level0, Error::Teamspeak(ref msg) if msg == "stop"));
+
+        // Refuse security levels above MAX_SECURITY_LEVEL (160) with Err, never panic.
+        assert_eq!(MAX_SECURITY_LEVEL, 160);
+        let sync_err = generate_identity_sync(MAX_SECURITY_LEVEL + 1)
+            .expect_err("sync > MAX_SECURITY_LEVEL must fail");
+        assert!(sync_err.to_string().contains("160"));
+        assert!(generate_identity_sync(u32::MAX).is_err());
+
+        let async_err = generate_identity(MAX_SECURITY_LEVEL + 1, None)
+            .await
+            .expect_err("async > MAX_SECURITY_LEVEL must fail");
+        assert!(async_err.to_string().contains("160"));
+    }
+
+    #[tokio::test]
+    async fn upgrade_to_level_is_immutable_and_refuses_unreachable_level() {
+        let base = generate_identity_sync(0).expect("level 0 identity");
+        assert_eq!(base.offset(), 0);
+
+        let upgraded = base
+            .upgrade_to_level(6, None)
+            .await
+            .expect("upgrade to level 6");
+        assert!(upgraded.security_level() >= 6);
         assert_eq!(upgraded.public_key(), base.public_key());
+        // Original identity remains untouched.
+        assert_eq!(base.offset(), 0);
+
+        // Already meeting the target returns an equivalent identity at the same offset.
+        let same = upgraded
+            .upgrade_to_level(1, None)
+            .await
+            .expect("already above level 1");
+        assert_eq!(same.offset(), upgraded.offset());
+        assert_eq!(same.public_key(), upgraded.public_key());
+        assert_eq!(same.export(), upgraded.export());
+
+        let err = base
+            .upgrade_to_level(MAX_SECURITY_LEVEL + 1, None)
+            .await
+            .expect_err("upgrade > MAX_SECURITY_LEVEL must fail");
+        assert!(err.to_string().contains("160"));
     }
 
     #[test]
     fn uid_from_public_key_computes_sha1_and_sha256_base64() {
-        let identity = generate_identity(0);
-        let pub_key = identity.public_key_base64();
+        let identity = generate_identity_sync(8).expect("level 8 identity");
+        let pub_key = identity.public_key();
 
         let sha1_uid = identity.uid(UidAlgorithm::Sha1);
         let sha256_uid = identity.uid(UidAlgorithm::Sha256);
 
-        assert_eq!(sha1_uid, get_uid_from_public_key(pub_key));
         assert_eq!(sha1_uid, uid_from_public_key(pub_key, UidAlgorithm::Sha1));
         assert_eq!(
             sha256_uid,
             uid_from_public_key(pub_key, UidAlgorithm::Sha256)
         );
+        // 20-byte SHA-1 and 32-byte SHA-256 base64-encode to 28 and 44 characters.
+        assert_eq!(sha1_uid.len(), 28);
+        assert_eq!(sha256_uid.len(), 44);
         assert_ne!(sha1_uid, sha256_uid);
 
         let sha1_bytes = base64_decode(&sha1_uid).expect("valid sha1 uid base64");

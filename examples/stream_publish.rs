@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tsclient_rs::stream::{
-    IceCandidate, JoinRequest, PeerEvent, PublishOptions, PublishedStreamEvent, Streams,
-    StreamsOptions, ViewerPeer,
+    IceCandidate, JoinRequest, PeerEvent, PeerEventName, PublishOptions, PublishedStreamEvent,
+    PublishedStreamEventName, Streams, StreamsOptions, ViewerPeer,
 };
 use tsclient_rs::{Client, ClientOptions, generateIdentity};
 
@@ -310,7 +310,19 @@ async fn accept_viewer(
         }
     });
 
-    let mut events = viewer.subscribe();
+    let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let peer_subs = [
+        PeerEventName::Answer,
+        PeerEventName::Candidate,
+        PeerEventName::Closed,
+    ]
+    .map(|name| {
+        let tx = event_tx.clone();
+        viewer.on(name, move |ev| {
+            let _ = tx.send(ev);
+        })
+    });
+    drop(event_tx);
     let event_peer = Arc::clone(&peer);
     let pump_track = Arc::clone(&track);
     let pump_sender = Arc::clone(&sender);
@@ -361,6 +373,9 @@ async fn accept_viewer(
                 _ => {}
             }
         }
+        for sub in peer_subs {
+            sub.unsubscribe();
+        }
     });
 
     // The event task owns the peer and closes the connection when it ends; the local handle can be dropped here.
@@ -376,17 +391,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = std::env::var("TEAMSPEAK_ADDR").unwrap_or_else(|_| "127.0.0.1:9987".to_string());
     let name = std::env::var("STREAM_NAME").unwrap_or_else(|_| "Desktop".to_string());
     let mut client = Client::new(
-        generateIdentity(8),
+        generateIdentity(8, None).await?,
         address.clone(),
         "stream-publish".to_string(),
         ClientOptions::default(),
-    );
+    )?;
 
     let streams = Streams::new(&client, StreamsOptions::default());
     println!("[publish] connecting to {address}");
     client.connect().await?;
-    client.wait_connected(None).await?;
-    client.wait_view_ready(None).await?;
+    client.view().when_ready(None).await?;
 
     if !streams.supported() {
         eprintln!("[publish] server does not advertise STREAM_P2P");
@@ -397,7 +411,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let published = streams.publish(PublishOptions::new(name)).await?;
     println!("[publish] streaming as {}", published.id());
 
-    let mut requests = published.subscribe();
+    let (req_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let pub_subs = [
+        PublishedStreamEventName::Request,
+        PublishedStreamEventName::Ended,
+    ]
+    .map(|name| {
+        let tx = req_tx.clone();
+        published.on(name, move |ev| {
+            let _ = tx.send(ev);
+        })
+    });
+    drop(req_tx);
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -427,6 +452,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    for sub in pub_subs {
+        sub.unsubscribe();
+    }
     published.stop(0).await?;
     streams.dispose();
     client.disconnect().await?;

@@ -8,12 +8,14 @@ use tokio::sync::mpsc;
 
 use crate::Error;
 
-use super::super::packet::{Packet, PacketFlags, PacketType, build_c2s_header};
+use super::super::packet::{
+    Packet, PacketFlags, PacketType, build_c2s_header, packet_type_raw_of_byte,
+};
 use super::super::traffic::{PacketLoss, RoundTrip, TrafficSnapshot};
 use super::{
-    GROUP_WHISPER_HEADER_SIZE, HEADER_SIZE, HandlerCore, MAX_DATAGRAM_SIZE, MAX_OUT_PACKET_SIZE,
-    MAX_VOICE_FRAME_SIZE, MAX_WHISPER_CHANNELS, MAX_WHISPER_CLIENTS, RESEND_BASE_INTERVAL_MS,
-    ResendPacket, TAG_SIZE, VOICE_HEADER_SIZE, WHISPER_HEADER_SIZE,
+    GROUP_WHISPER_HEADER_SIZE, HEADER_SIZE, HandlerCore, MAX_OUT_PACKET_SIZE, MAX_VOICE_FRAME_SIZE,
+    MAX_WHISPER_CHANNELS, MAX_WHISPER_CLIENTS, RESEND_BASE_INTERVAL_MS, ResendPacket, TAG_SIZE,
+    VOICE_HEADER_SIZE, WHISPER_HEADER_SIZE,
 };
 
 impl HandlerCore {
@@ -29,14 +31,6 @@ impl HandlerCore {
         let p_id = self.packet_counter[p_type as usize];
         let p_gen = self.generation_counter[p_type as usize];
 
-        if p_type != PacketType::Init1 {
-            self.packet_counter[p_type as usize] = p_id.wrapping_add(1);
-            if self.packet_counter[p_type as usize] == 0 {
-                self.generation_counter[p_type as usize] =
-                    self.generation_counter[p_type as usize].wrapping_add(1);
-            }
-        }
-
         let p = Packet {
             type_flagged: (p_type as u8) | flags,
             id: p_id,
@@ -45,13 +39,6 @@ impl HandlerCore {
             data,
             received_at: Instant::now(),
         };
-
-        if p_type == PacketType::Command {
-            self.send_window_command.advance_to_excluded(p.id as u32);
-        } else if p_type == PacketType::CommandLow {
-            self.send_window_command_low
-                .advance_to_excluded(p.id as u32);
-        }
 
         let unencrypted = (flags & PacketFlags::Unencrypted) != 0;
         let header = build_c2s_header(&p);
@@ -64,6 +51,21 @@ impl HandlerCore {
             dummy,
             unencrypted,
         )?;
+
+        if p_type != PacketType::Init1 {
+            self.packet_counter[p_type as usize] = p_id.wrapping_add(1);
+            if self.packet_counter[p_type as usize] == 0 {
+                self.generation_counter[p_type as usize] =
+                    self.generation_counter[p_type as usize].wrapping_add(1);
+            }
+        }
+
+        if p_type == PacketType::Command {
+            self.send_window_command.advance_to_excluded(p.id as u32);
+        } else if p_type == PacketType::CommandLow {
+            self.send_window_command_low
+                .advance_to_excluded(p.id as u32);
+        }
 
         let mut final_bytes = Vec::with_capacity(TAG_SIZE + HEADER_SIZE + ciphertext.len());
         final_bytes.extend_from_slice(&tag[..TAG_SIZE.min(tag.len())]);
@@ -105,10 +107,9 @@ impl HandlerCore {
 
     pub(super) fn record_sent_datagram(&mut self, data: &[u8]) {
         if data.len() > TAG_SIZE + HEADER_SIZE - 1 {
-            if let Some(p_type) = PacketType::from_u8(data[TAG_SIZE + HEADER_SIZE - 1] & 0x0f) {
-                let now_ms = self.elapsed_ms(Instant::now());
-                self.traffic.record_sent(p_type, data.len(), now_ms);
-            }
+            let p_type_raw = packet_type_raw_of_byte(data[TAG_SIZE + HEADER_SIZE - 1]);
+            let now_ms = self.elapsed_ms(Instant::now());
+            self.traffic.record_sent_raw(p_type_raw, data.len(), now_ms);
         }
     }
 
@@ -189,24 +190,25 @@ pub(super) fn send_fragmented(
 
     let packets = {
         let mut core = core.lock();
-        let dummy = !core.crypt.crypto_init_complete;
-        plan.into_iter()
-            .filter_map(|(offset, len, fragmented)| {
-                let mut p_flags = flags;
-                if fragmented {
-                    p_flags |= PacketFlags::Fragmented;
+        let dummy = !core.crypt.crypto_init_complete();
+        let mut out = Vec::with_capacity(plan.len());
+        for (offset, len, fragmented) in plan {
+            let mut p_flags = flags;
+            if fragmented {
+                p_flags |= PacketFlags::Fragmented;
+            }
+            let chunk = data[offset..offset + len].to_vec();
+            match core.build_and_track_packet(p_type, chunk, p_flags, dummy) {
+                Ok(bytes) => out.push(bytes),
+                Err(err) => {
+                    core.logger
+                        .error("failed to encrypt outbound packet", &[&err.to_string()]);
+                    out.clear();
+                    break;
                 }
-                let chunk = data[offset..offset + len].to_vec();
-                match core.build_and_track_packet(p_type, chunk, p_flags, dummy) {
-                    Ok(bytes) => Some(bytes),
-                    Err(err) => {
-                        core.logger
-                            .warn(&format!("failed to encrypt outbound packet: {err}"), &[]);
-                        None
-                    }
-                }
-            })
-            .collect::<Vec<Vec<u8>>>()
+            }
+        }
+        out
     };
 
     if let Some(tx) = send_tx.lock().as_ref() {
@@ -228,17 +230,14 @@ pub(super) fn send_voice(
             max_size: MAX_VOICE_FRAME_SIZE,
         });
     }
-    if !(0..=u8::MAX as i32).contains(&codec) {
-        return Err(Error::Teamspeak(format!("invalid voice codec: {codec}")));
-    }
     let Some(tx) = send_tx.lock().clone() else {
-        return Err(Error::NotConnected);
+        return Err(Error::not_connected());
     };
 
     let final_bytes = {
         let mut core = core.lock();
         if core.closed {
-            return Err(Error::NotConnected);
+            return Err(Error::not_connected());
         }
 
         let p_id = core.packet_counter[PacketType::Voice as usize];
@@ -258,13 +257,13 @@ pub(super) fn send_voice(
         let header = build_c2s_header_raw(p_id, core.client_id, type_flagged);
 
         let mut final_bytes = Vec::with_capacity(TAG_SIZE + HEADER_SIZE + payload_len);
-        final_bytes.extend_from_slice(&core.crypt.fake_signature);
+        final_bytes.extend_from_slice(core.crypt.fake_signature());
         final_bytes.extend_from_slice(&header);
         final_bytes.extend_from_slice(&voice_payload);
         final_bytes
     };
 
-    tx.send(final_bytes).map_err(|_| Error::NotConnected)?;
+    tx.send(final_bytes).map_err(|_| Error::not_connected())?;
     Ok(())
 }
 
@@ -275,13 +274,13 @@ pub(super) fn send_whisper_payload(
     extra_flags: u8,
 ) -> Result<(), Error> {
     let Some(tx) = send_tx.lock().clone() else {
-        return Err(Error::NotConnected);
+        return Err(Error::not_connected());
     };
 
     let final_bytes = {
         let mut core = core.lock();
         if core.closed {
-            return Err(Error::NotConnected);
+            return Err(Error::not_connected());
         }
 
         let p_id = core.packet_counter[PacketType::VoiceWhisper as usize];
@@ -297,13 +296,13 @@ pub(super) fn send_whisper_payload(
         let header = build_c2s_header_raw(p_id, core.client_id, type_flagged);
 
         let mut final_bytes = Vec::with_capacity(TAG_SIZE + HEADER_SIZE + payload.len());
-        final_bytes.extend_from_slice(&core.crypt.fake_signature);
+        final_bytes.extend_from_slice(core.crypt.fake_signature());
         final_bytes.extend_from_slice(&header);
         final_bytes.extend_from_slice(&payload);
         final_bytes
     };
 
-    tx.send(final_bytes).map_err(|_| Error::NotConnected)?;
+    tx.send(final_bytes).map_err(|_| Error::not_connected())?;
     Ok(())
 }
 
@@ -336,20 +335,8 @@ pub(super) fn send_whisper(
     {
         return Err(Error::Teamspeak("invalid whisper target".to_string()));
     }
-    if !(0..=u8::MAX as i32).contains(&codec) {
-        return Err(Error::Teamspeak(format!("invalid voice codec: {codec}")));
-    }
 
     let ids_len = target_channel_ids.len() * 8 + target_client_ids.len() * 2;
-    let overhead = TAG_SIZE + HEADER_SIZE + WHISPER_HEADER_SIZE + ids_len;
-    let max_frame = MAX_DATAGRAM_SIZE.saturating_sub(overhead);
-    if data.len() > max_frame {
-        return Err(Error::VoiceFrameTooLarge {
-            size: data.len(),
-            max_size: max_frame,
-        });
-    }
-
     let mut payload = Vec::with_capacity(WHISPER_HEADER_SIZE + ids_len + data.len());
     payload.extend_from_slice(&[
         0,
@@ -378,18 +365,6 @@ pub(super) fn send_group_whisper(
     target_id: u64,
     codec: i32,
 ) -> Result<(), Error> {
-    if !(0..=u8::MAX as i32).contains(&codec) {
-        return Err(Error::Teamspeak(format!("invalid voice codec: {codec}")));
-    }
-    let max_frame =
-        MAX_DATAGRAM_SIZE.saturating_sub(TAG_SIZE + HEADER_SIZE + GROUP_WHISPER_HEADER_SIZE);
-    if data.len() > max_frame {
-        return Err(Error::VoiceFrameTooLarge {
-            size: data.len(),
-            max_size: max_frame,
-        });
-    }
-
     let mut payload = Vec::with_capacity(GROUP_WHISPER_HEADER_SIZE + data.len());
     payload.extend_from_slice(&[0, 0, codec as u8, group_type, scope]);
     payload.extend_from_slice(&target_id.to_be_bytes());

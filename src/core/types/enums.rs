@@ -235,33 +235,49 @@ impl From<KickReason> for i32 {
     }
 }
 
-/// Target destination for [`send_plugin_command`](crate::sendPluginCommand).
+/// Target destination for [`send_plugin_command`](crate::sendPluginCommand),
+/// matching `teamspeak-js` `PluginCommandTarget` (`"channel" | "server" | { clientID }`).
 ///
-/// Matches TeamSpeak 3 / 6 wire targetmode:
-/// - `CurrentChannel` (0): broadcast to clients in sender's channel, including sender.
-/// - `Server` (1): broadcast to every client on the server, including sender.
-/// - `Client` (2): send private plugin command to a specific client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Matches TeamSpeak 3 / 6 wire `targetmode`:
+/// - `CurrentChannel` (`targetmode=0`): clients in the sender's channel, including the sender.
+/// - `Server` (`targetmode=1`): every client on the server, including the sender.
+/// - `Client(clid)` (`targetmode=2`, `target=<clid>`): one specific client by id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum PluginCommandTarget {
-    CurrentChannel = 0,
-    Server = 1,
-    Client = 2,
+    /// Clients in the sender's current channel (`targetmode=0`).
+    CurrentChannel,
+    /// Every client on the virtual server (`targetmode=1`).
+    Server,
+    /// One specific connected client by `clid` (`targetmode=2`, `target=<clid>`).
+    Client(i32),
 }
 
 impl PluginCommandTarget {
-    pub const fn from_code(code: i32) -> Option<Self> {
-        match code {
-            0 => Some(Self::CurrentChannel),
-            1 => Some(Self::Server),
-            2 => Some(Self::Client),
-            _ => None,
+    /// Wire `targetmode` code (`0` for `CurrentChannel`, `1` for `Server`, `2` for `Client`).
+    pub const fn target_mode(self) -> i32 {
+        match self {
+            Self::CurrentChannel => 0,
+            Self::Server => 1,
+            Self::Client(_) => 2,
+        }
+    }
+
+    /// Target client id (`clid`) when targeting a specific client.
+    pub const fn client_id(self) -> Option<i32> {
+        match self {
+            Self::Client(clid) => Some(clid),
+            Self::CurrentChannel | Self::Server => None,
         }
     }
 }
 
 impl From<PluginCommandTarget> for i32 {
     fn from(t: PluginCommandTarget) -> Self {
-        t as i32
+        t.target_mode()
     }
 }
 
@@ -892,4 +908,24 @@ impl std::fmt::Display for EventName {
 /// mirroring `teamspeak-js` `isValueOf`.
 pub fn is_value_of<T: PartialEq>(table: &[T], value: &T) -> bool {
     table.contains(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_command_target_wire_mode_and_client_id() {
+        assert_eq!(PluginCommandTarget::CurrentChannel.target_mode(), 0);
+        assert_eq!(PluginCommandTarget::CurrentChannel.client_id(), None);
+        assert_eq!(i32::from(PluginCommandTarget::CurrentChannel), 0);
+
+        assert_eq!(PluginCommandTarget::Server.target_mode(), 1);
+        assert_eq!(PluginCommandTarget::Server.client_id(), None);
+        assert_eq!(i32::from(PluginCommandTarget::Server), 1);
+
+        assert_eq!(PluginCommandTarget::Client(42).target_mode(), 2);
+        assert_eq!(PluginCommandTarget::Client(42).client_id(), Some(42));
+        assert_eq!(i32::from(PluginCommandTarget::Client(42)), 2);
+    }
 }

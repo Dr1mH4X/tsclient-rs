@@ -5,9 +5,9 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 
 use crate::Unsubscribe;
-use crate::core::command::CommandOptions;
+use crate::core::command::{CommandOptions, CommandRequest};
 
-use super::emitter::{EventHub, MAX_KEPT, StreamSubscription};
+use super::emitter::{EventHub, MAX_KEPT};
 use super::errors::StreamError;
 use super::peer::{BoxFuture, PeerHost, PeerInner, ViewerPeer, no_audio_warning};
 use super::types::{
@@ -15,7 +15,7 @@ use super::types::{
     JoinRequestEventName, JoinRequestState, PeerCloseCause, PeerClosed, PublishedStreamEventName,
     StreamEndCause, StreamEnded, StreamInfo, StreamStopOptions, StreamWarning, ViewerIdentity,
 };
-use super::wire::{build_remove_client_command, build_respond_command, build_signal_command};
+use super::wire::{encode_checked_request, respond_request, signal_request};
 
 const MAX_CLOSED_VIEWERS: usize = 1024;
 
@@ -32,6 +32,7 @@ pub(crate) trait PublishHost: Send + Sync {
     fn remember_denied(&self, identity: &ViewerIdentity);
     fn send_command(
         &self,
+        request: CommandRequest,
         cmd: String,
         stream_id: Option<String>,
         options: Option<CommandOptions>,
@@ -109,10 +110,11 @@ impl PeerHost for ViewerPeerHost {
         json: String,
         options: Option<CommandOptions>,
     ) -> BoxFuture<'static, Result<(), StreamError>> {
-        match build_signal_command(&stream_id, peer_id, &json) {
+        let request = signal_request(&stream_id, peer_id, &json);
+        match encode_checked_request(&request) {
             Ok(cmd) => self
                 .publish_host
-                .send_command(cmd, Some(stream_id), options),
+                .send_command(request, cmd, Some(stream_id), options),
             Err(err) => Box::pin(async move { Err(err) }),
         }
     }
@@ -124,22 +126,6 @@ impl PeerHost for ViewerPeerHost {
         _options: Option<CommandOptions>,
     ) -> Option<BoxFuture<'static, Result<(), StreamError>>> {
         None
-    }
-
-    fn send_kick_command(
-        &self,
-        stream_id: String,
-        peer_id: i32,
-        reason: u16,
-        options: Option<CommandOptions>,
-    ) -> Option<BoxFuture<'static, Result<(), StreamError>>> {
-        match build_remove_client_command(&stream_id, peer_id, reason) {
-            Ok(cmd) => Some(
-                self.publish_host
-                    .send_command(cmd, Some(stream_id), options),
-            ),
-            Err(err) => Some(Box::pin(async move { Err(err) })),
-        }
     }
 
     fn on_closed(&self, peer: &Arc<PeerInner>) {
@@ -292,14 +278,25 @@ impl PublishedInner {
                     self.fill_slot_identity(token, identity);
                 }
                 LookupOutcome::Async(fut) => {
-                    let weak = Arc::downgrade(self);
-                    tokio::spawn(async move {
-                        let viewer = fut.await;
-                        if let Some(published) = weak.upgrade() {
-                            published.fill_slot_identity(token, viewer);
-                            published.advance();
-                        }
-                    });
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        let weak = Arc::downgrade(self);
+                        rt.spawn(async move {
+                            let viewer = fut.await;
+                            if let Some(published) = weak.upgrade() {
+                                published.fill_slot_identity(token, viewer);
+                                published.advance();
+                            }
+                        });
+                    } else {
+                        self.fill_slot_identity(
+                            token,
+                            ViewerIdentity {
+                                client_id,
+                                uid: None,
+                                nickname: None,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -473,25 +470,13 @@ impl PublishedStream {
         self.inner.state.lock().ended
     }
 
-    pub fn subscribe(&self) -> StreamSubscription<PublishedStreamEvent> {
-        self.inner.hub.subscribe()
-    }
-
-    /// Subscribe to a single [`PublishedStreamEventName`] bucket without draining other buckets.
-    pub fn subscribe_event(
-        &self,
-        event: PublishedStreamEventName,
-    ) -> StreamSubscription<PublishedStreamEvent> {
-        self.inner.hub.subscribe_bucket(event.bucket())
-    }
-
     /// Register a callback for a single [`PublishedStreamEventName`] bucket.
     pub fn on(
         &self,
         event: PublishedStreamEventName,
         listener: impl Fn(PublishedStreamEvent) + Send + Sync + 'static,
     ) -> Unsubscribe {
-        self.inner.hub.on_bucket(event.bucket(), Arc::new(listener))
+        self.inner.hub.on(event.bucket(), Arc::new(listener))
     }
 
     pub fn viewers(&self) -> Vec<ViewerPeer> {
@@ -604,23 +589,12 @@ impl JoinRequest {
         self.inner.state()
     }
 
-    pub fn subscribe(&self) -> StreamSubscription<JoinRequestEvent> {
-        self.inner.hub.subscribe()
-    }
-
-    pub fn subscribe_event(
-        &self,
-        event: JoinRequestEventName,
-    ) -> StreamSubscription<JoinRequestEvent> {
-        self.inner.hub.subscribe_bucket(event.bucket())
-    }
-
     pub fn on(
         &self,
         event: JoinRequestEventName,
         listener: impl Fn(JoinRequestEvent) + Send + Sync + 'static,
     ) -> Unsubscribe {
-        self.inner.hub.on_bucket(event.bucket(), Arc::new(listener))
+        self.inner.hub.on(event.bucket(), Arc::new(listener))
     }
 
     /// Accept the watch request, send the initial SDP `offer` to the viewer, and return the matching [`ViewerPeer`].
@@ -652,13 +626,14 @@ impl JoinRequest {
         let Some(stream) = self.inner.stream.upgrade() else {
             return Err(StreamError::Disposed);
         };
-        let cmd = build_respond_command(
+        let request = respond_request(
             self.stream_id(),
             self.inner.viewer.client_id,
             &options.message,
             offer,
             true,
-        )?;
+        );
+        let cmd = encode_checked_request(&request)?;
         {
             let mut state = self.inner.state.lock();
             if *state != JoinRequestState::Pending {
@@ -679,6 +654,7 @@ impl JoinRequest {
         let send_res = stream
             .host
             .send_command(
+                request,
                 cmd,
                 Some(self.stream_id().to_string()),
                 Some(options.command.clone()),
@@ -710,13 +686,14 @@ impl JoinRequest {
         let Some(stream) = self.inner.stream.upgrade() else {
             return Err(StreamError::Disposed);
         };
-        let cmd = build_respond_command(
+        let request = respond_request(
             self.stream_id(),
             self.inner.viewer.client_id,
             &options.reason,
             "",
             false,
-        )?;
+        );
+        let cmd = encode_checked_request(&request)?;
         {
             let mut state = self.inner.state.lock();
             if *state != JoinRequestState::Pending {
@@ -730,6 +707,7 @@ impl JoinRequest {
         let send_res = stream
             .host
             .send_command(
+                request,
                 cmd,
                 Some(self.stream_id().to_string()),
                 Some(options.command.clone()),

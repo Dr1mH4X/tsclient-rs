@@ -2,26 +2,13 @@
 
 use crate::core::types::{
     CommandHandler, CommandMiddleware, EventHandler, EventMiddleware, LineMiddleware, LineSender,
-    TypedCommandHandler, TypedCommandMiddleware,
 };
 
-/// Compose legacy raw-string command middlewares (outermost first).
+/// Compose typed `CommandRequest` middlewares (outermost first), matching JS `buildCommandChain`.
 pub fn build_command_chain(
     middlewares: &[Box<dyn CommandMiddleware>],
     base: CommandHandler,
 ) -> CommandHandler {
-    let mut chain = base;
-    for mw in middlewares.iter().rev() {
-        chain = mw.wrap(chain);
-    }
-    chain
-}
-
-/// Compose typed `CommandRequest` middlewares (outermost first), matching JS `buildCommandChain`.
-pub fn build_typed_command_chain(
-    middlewares: &[Box<dyn TypedCommandMiddleware>],
-    base: TypedCommandHandler,
-) -> TypedCommandHandler {
     let mut chain = base;
     for mw in middlewares.iter().rev() {
         chain = mw.wrap(chain);

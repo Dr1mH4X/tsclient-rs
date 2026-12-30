@@ -36,12 +36,13 @@ pub fn generate_temporary_key() -> (Vec<u8>, Vec<u8>) {
 }
 
 /// Sign data with a P-256 private key (SHA-256 hash, ASN.1 DER signature).
-pub fn sign(private_key: &[u8], data: &[u8]) -> Vec<u8> {
+pub fn sign(private_key: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
     use p256::ecdsa::signature::Signer;
     use p256::ecdsa::{Signature, SigningKey};
-    let signing_key = SigningKey::from_slice(private_key).expect("invalid P-256 private key");
+    let signing_key = SigningKey::from_slice(private_key)
+        .map_err(|_| Error::Teamspeak("invalid P-256 private key".into()))?;
     let sig: Signature = signing_key.sign(data);
-    sig.to_der().to_bytes().to_vec()
+    Ok(sig.to_der().to_bytes().to_vec())
 }
 
 /// Verify a P-256 ECDSA signature (SHA-256 hash, ASN.1 DER encoded).
@@ -137,4 +138,28 @@ pub(crate) fn to_le_bytes(bigint: &num_bigint::BigUint) -> [u8; 32] {
     let len = le.len().min(32);
     bytes[..len].copy_from_slice(&le[..len]);
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::crypto::generate_identity_sync;
+
+    #[test]
+    fn sign_and_verify_round_trip() {
+        let id = generate_identity_sync(0).expect("level 0 identity");
+        let msg = b"teamspeak handshake proof";
+        let sig = sign(id.private_key_bytes(), msg).expect("valid P-256 key signs");
+        assert!(verify_sign(id.public_key_bytes(), msg, &sig));
+        assert!(!verify_sign(id.public_key_bytes(), b"tampered", &sig));
+    }
+
+    #[test]
+    fn sign_rejects_invalid_p256_private_keys_without_panicking() {
+        let invalid_keys: [&[u8]; 5] = [&[], &[1u8; 15], &[1u8; 33], &[0u8; 32], &[0xffu8; 32]];
+        for key in invalid_keys {
+            let err = sign(key, b"payload").expect_err("invalid P-256 key must return Err");
+            assert!(matches!(err, Error::Teamspeak(_)));
+        }
+    }
 }

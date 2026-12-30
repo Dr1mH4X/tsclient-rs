@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tsclient_rs::stream::{
-    IceCandidate, PeerEvent, StreamInfo, Streams, StreamsEvent, StreamsOptions, WatchOptions,
+    IceCandidate, PeerEvent, PeerEventName, StreamInfo, Streams, StreamsEvent, StreamsEventName,
+    StreamsOptions, WatchOptions,
 };
 use tsclient_rs::{Client, ClientOptions, generateIdentity};
 
@@ -110,7 +111,7 @@ async fn build_peer() -> Result<
 
 async fn wait_for_stream(
     streams: &Streams,
-    mut events: tsclient_rs::stream::StreamSubscription<StreamsEvent>,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<StreamsEvent>,
 ) -> Option<StreamInfo> {
     if let Ok(id) = std::env::var("STREAM_ID") {
         if let Some(info) = streams.get(&id) {
@@ -144,32 +145,47 @@ async fn wait_for_stream(
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = std::env::var("TEAMSPEAK_ADDR").unwrap_or_else(|_| "127.0.0.1:9987".to_string());
     let mut client = Client::new(
-        generateIdentity(8),
+        generateIdentity(8, None).await?,
         address.clone(),
         "stream-watch".to_string(),
         ClientOptions::default(),
-    );
+    )?;
 
     let streams = Streams::new(&client, StreamsOptions::default());
-    let events = streams.subscribe();
+    let (stream_tx, events) = tokio::sync::mpsc::unbounded_channel();
+    let stream_subs = [StreamsEventName::Started, StreamsEventName::Updated].map(|name| {
+        let tx = stream_tx.clone();
+        streams.on(name, move |ev| {
+            let _ = tx.send(ev);
+        })
+    });
+    drop(stream_tx);
 
     println!("[stream] connecting to {address}");
     client.connect().await?;
-    client.wait_connected(None).await?;
-    client.wait_view_ready(None).await?;
+    client.view().when_ready(None).await?;
 
     if !streams.supported() {
         eprintln!("[stream] server does not advertise STREAM_P2P");
+        for sub in stream_subs {
+            sub.unsubscribe();
+        }
         client.disconnect().await?;
         return Ok(());
     }
 
     let Some(info) = wait_for_stream(&streams, events).await else {
         eprintln!("[stream] no stream found");
+        for sub in stream_subs {
+            sub.unsubscribe();
+        }
         streams.dispose();
         client.disconnect().await?;
         return Ok(());
     };
+    for sub in stream_subs {
+        sub.unsubscribe();
+    }
 
     println!("[stream] watching \"{}\" (id {})", info.name, info.id);
     let view = streams
@@ -208,7 +224,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let event_peer = Arc::clone(&peer);
     let event_view = view.clone();
-    let mut peer_events = view.subscribe();
+    let (peer_tx, mut peer_events) = tokio::sync::mpsc::unbounded_channel();
+    let peer_subs = [
+        PeerEventName::Offer,
+        PeerEventName::Candidate,
+        PeerEventName::Closed,
+    ]
+    .map(|name| {
+        let tx = peer_tx.clone();
+        view.on(name, move |ev| {
+            let _ = tx.send(ev);
+        })
+    });
+    drop(peer_tx);
     let events_task = tokio::spawn(async move {
         while let Some(event) = peer_events.recv().await {
             match event {
@@ -258,6 +286,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {}
     }
 
+    for sub in peer_subs {
+        sub.unsubscribe();
+    }
     events_task.abort();
     let _ = peer.close().await;
     streams.dispose();

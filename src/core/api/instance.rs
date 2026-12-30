@@ -7,7 +7,7 @@ use crate::core::command::ids::{ChannelID, ServerID};
 use crate::core::command::request::{CommandExecutor, CommandOptions, CommandRequest, ParamValue};
 use crate::core::command_name::CommandName;
 use crate::core::errors::{Error, ErrorCode, NoDataError};
-use crate::core::helpers;
+use crate::core::helpers::{self, parse_js_bool, parse_js_duration_secs_ms, parse_js_int};
 
 use super::server::{ServerSettings, raw_property_params};
 
@@ -19,12 +19,12 @@ use super::server::{ServerSettings, raw_property_params};
 )]
 pub struct VirtualServer {
     pub id: ServerID,
-    pub port: u16,
+    pub port: i64,
     pub status: String,
     pub name: String,
-    pub clients_online: Option<u32>,
-    pub query_clients_online: Option<u32>,
-    pub max_clients: Option<u32>,
+    pub clients_online: Option<i64>,
+    pub query_clients_online: Option<i64>,
+    pub max_clients: Option<i64>,
     pub uptime_ms: Option<u64>,
     pub auto_start: Option<bool>,
     pub machine_id: Option<String>,
@@ -53,7 +53,7 @@ pub struct ServerListOptions {
 )]
 pub struct ServerCreated {
     pub id: ServerID,
-    pub port: u16,
+    pub port: i64,
     pub token: String,
 }
 
@@ -78,7 +78,7 @@ pub struct ServerDeleteOptions {
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ServerSnapshot {
-    pub version: u32,
+    pub version: i64,
     pub salt: String,
     pub data: String,
 }
@@ -110,33 +110,29 @@ pub struct ChannelMapping {
     pub new_id: ChannelID,
 }
 
-fn parse_bool(s: &str) -> bool {
-    helpers::parse_i10(s) != 0
-}
-
 fn parse_virtual_server(row: &HashMap<String, String>) -> VirtualServer {
     let str_field = |k: &str| row.get(k).cloned().unwrap_or_default();
-    let opt_u32 = |k: &str| row.get(k).map(|v| helpers::parse_u64_num(v) as u32);
-    let opt_bool = |k: &str| row.get(k).map(|v| parse_bool(v));
+    let opt_int = |k: &str| row.get(k).map(|v| parse_js_int(v));
+    let opt_bool = |k: &str| row.get(k).map(|v| parse_js_bool(v));
     VirtualServer {
         id: helpers::parse_u64(
             row.get("virtualserver_id")
                 .map(String::as_str)
                 .unwrap_or(""),
         ),
-        port: helpers::parse_u16(
+        port: parse_js_int(
             row.get("virtualserver_port")
                 .map(String::as_str)
                 .unwrap_or(""),
-        ) as u16,
+        ),
         status: str_field("virtualserver_status"),
         name: str_field("virtualserver_name"),
-        clients_online: opt_u32("virtualserver_clientsonline"),
-        query_clients_online: opt_u32("virtualserver_queryclientsonline"),
-        max_clients: opt_u32("virtualserver_maxclients"),
+        clients_online: opt_int("virtualserver_clientsonline"),
+        query_clients_online: opt_int("virtualserver_queryclientsonline"),
+        max_clients: opt_int("virtualserver_maxclients"),
         uptime_ms: row
             .get("virtualserver_uptime")
-            .map(|v| (helpers::parse_f64(v) * 1000.0).max(0.0).round() as u64),
+            .map(|v| parse_js_duration_secs_ms(v)),
         auto_start: opt_bool("virtualserver_autostart"),
         machine_id: row.get("virtualserver_machine_id").cloned(),
         uid: str_field("virtualserver_unique_identifier"),
@@ -169,23 +165,23 @@ pub async fn create_server<C: CommandExecutor + ?Sized>(
     client: &C,
     name: &str,
     settings: &ServerSettings,
-    options: Option<CommandOptions>,
+    options: Option<&CommandOptions>,
 ) -> Result<ServerCreated, Error> {
     let mut req =
         CommandRequest::named(CommandName::ServerCreate).param("virtualserver_name", name);
     req.params.extend(raw_property_params(settings));
-    let rows = client.send(req, options).await?;
+    let rows = client.send(req, options.cloned()).await?;
     let row = rows
         .first()
         .filter(|r| !r.get("sid").map(String::as_str).unwrap_or("").is_empty())
         .ok_or_else(|| Error::NoData(NoDataError::new("servercreate")))?;
     Ok(ServerCreated {
         id: helpers::parse_u64(row.get("sid").map(String::as_str).unwrap_or("")),
-        port: helpers::parse_u16(
+        port: parse_js_int(
             row.get("virtualserver_port")
                 .map(String::as_str)
                 .unwrap_or(""),
-        ) as u16,
+        ),
         token: row.get("token").cloned().unwrap_or_default(),
     })
 }
@@ -194,10 +190,10 @@ pub async fn create_server<C: CommandExecutor + ?Sized>(
 pub async fn start_server<C: CommandExecutor + ?Sized>(
     client: &C,
     sid: ServerID,
-    options: Option<CommandOptions>,
+    options: Option<&CommandOptions>,
 ) -> Result<(), Error> {
     let req = CommandRequest::named(CommandName::ServerStart).param("sid", sid);
-    client.send(req, options).await?;
+    client.send(req, options.cloned()).await?;
     Ok(())
 }
 
@@ -245,10 +241,10 @@ pub async fn stop_instance<C: CommandExecutor + ?Sized>(
 pub async fn send_global_message<C: CommandExecutor + ?Sized>(
     client: &C,
     message: &str,
-    options: Option<CommandOptions>,
+    options: Option<&CommandOptions>,
 ) -> Result<(), Error> {
     let req = CommandRequest::named(CommandName::GM).param("msg", message);
-    client.send(req, options).await?;
+    client.send(req, options.cloned()).await?;
     Ok(())
 }
 
@@ -267,8 +263,7 @@ pub async fn create_server_snapshot<C: CommandExecutor + ?Sized>(
         .filter(|r| !r.get("data").map(String::as_str).unwrap_or("").is_empty())
         .ok_or_else(|| Error::NoData(NoDataError::new("serversnapshotcreate")))?;
     Ok(ServerSnapshot {
-        version: helpers::parse_u64_num(row.get("version").map(String::as_str).unwrap_or(""))
-            as u32,
+        version: parse_js_int(row.get("version").map(String::as_str).unwrap_or("")),
         salt: row.get("salt").cloned().unwrap_or_default(),
         data: row.get("data").cloned().unwrap_or_default(),
     })
@@ -327,7 +322,12 @@ mod tests {
         }
 
         fn last_line(&self) -> String {
-            self.lines.lock().unwrap().last().cloned().unwrap()
+            self.lines
+                .lock()
+                .expect("lines lock")
+                .last()
+                .cloned()
+                .expect("recorded line")
         }
     }
 
@@ -339,21 +339,34 @@ mod tests {
             _options: Option<CommandOptions>,
         ) -> Result<Vec<HashMap<String, String>>, Error> {
             let line = encode_request(&request, |s| s.to_string())?;
-            self.lines.lock().unwrap().push(line);
-            self.response.lock().unwrap().clone()
+            self.lines.lock().expect("lines lock").push(line);
+            self.response.lock().expect("response lock").clone()
         }
     }
 
     #[tokio::test]
     async fn list_servers_encodes_flags_and_handles_empty_1281() {
-        let exec = FakeExec::new(Ok(vec![HashMap::from([
-            ("virtualserver_id".into(), "1".into()),
-            ("virtualserver_port".into(), "9987".into()),
-            ("virtualserver_status".into(), "online".into()),
-            ("virtualserver_name".into(), "Main".into()),
-            ("virtualserver_uptime".into(), "12".into()),
-            ("virtualserver_autostart".into(), "1".into()),
-        ])]));
+        let exec = FakeExec::new(Ok(vec![
+            HashMap::from([
+                ("virtualserver_id".into(), "1".into()),
+                ("virtualserver_port".into(), "9987".into()),
+                ("virtualserver_status".into(), "online".into()),
+                ("virtualserver_name".into(), "Main".into()),
+                ("virtualserver_clientsonline".into(), "1".into()),
+                ("virtualserver_queryclientsonline".into(), "0".into()),
+                ("virtualserver_maxclients".into(), "32".into()),
+                ("virtualserver_uptime".into(), "12".into()),
+                ("virtualserver_autostart".into(), "1".into()),
+                ("virtualserver_machine_id".into(), "".into()),
+                ("virtualserver_unique_identifier".into(), "uid=".into()),
+                ("guest_can_create_channels".into(), "1".into()),
+            ]),
+            HashMap::from([
+                ("virtualserver_id".into(), "2".into()),
+                ("virtualserver_port".into(), "9988".into()),
+                ("virtualserver_status".into(), "offline".into()),
+            ]),
+        ]));
         let servers = list_servers(
             &exec,
             ServerListOptions {
@@ -363,16 +376,27 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .expect("list_servers");
         assert_eq!(exec.last_line(), "serverlist -uid -all");
-        assert_eq!(servers.len(), 1);
+        assert_eq!(servers.len(), 2);
         assert_eq!(servers[0].id, 1);
         assert_eq!(servers[0].port, 9987);
+        assert_eq!(servers[0].clients_online, Some(1));
+        assert_eq!(servers[0].query_clients_online, Some(0));
+        assert_eq!(servers[0].max_clients, Some(32));
         assert_eq!(servers[0].uptime_ms, Some(12_000));
         assert_eq!(servers[0].auto_start, Some(true));
+        assert_eq!(servers[0].machine_id.as_deref(), Some(""));
+        assert_eq!(servers[0].guest_can_create_channels, Some(true));
+        assert_eq!(servers[1].id, 2);
+        assert_eq!(servers[1].port, 9988);
+        assert_eq!(servers[1].name, "");
+        assert_eq!(servers[1].clients_online, None);
+        assert_eq!(servers[1].auto_start, None);
+        assert_eq!(servers[1].machine_id, None);
 
         let empty = FakeExec::new(Err(Error::ServerError {
-            id: "1281".into(),
+            code: 1281,
             server_message: "database empty result set".into(),
             extra_message: None,
             failed_permission_id: None,
@@ -381,9 +405,61 @@ mod tests {
         assert!(
             list_servers(&empty, ServerListOptions::default())
                 .await
-                .unwrap()
+                .expect("1281 empty server list")
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn list_servers_avoids_parse_i10_bool_and_integer_narrowing() {
+        let exec = FakeExec::new(Ok(vec![
+            HashMap::from([
+                ("virtualserver_id".into(), "1".into()),
+                ("virtualserver_port".into(), "70000".into()),
+                ("virtualserver_status".into(), "online".into()),
+                ("virtualserver_clientsonline".into(), "4294967296".into()),
+                (
+                    "virtualserver_queryclientsonline".into(),
+                    "9007199254740991".into(),
+                ),
+                ("virtualserver_maxclients".into(), "-1".into()),
+                ("virtualserver_uptime".into(), "0.5".into()),
+                ("virtualserver_autostart".into(), "0.5".into()),
+                (
+                    "guest_can_create_channels".into(),
+                    "99999999999999999999999".into(),
+                ),
+                ("guest_can_create_homebase".into(), "0x10".into()),
+                ("virtualserver_weblist_enabled".into(), "1e400".into()),
+            ]),
+            HashMap::from([
+                ("virtualserver_id".into(), "2".into()),
+                ("virtualserver_port".into(), "9987".into()),
+                ("virtualserver_status".into(), "offline".into()),
+                ("virtualserver_autostart".into(), "1abc".into()),
+                ("guest_can_create_channels".into(), "-0".into()),
+                ("guest_can_create_homebase".into(), "NaN".into()),
+                ("virtualserver_weblist_enabled".into(), "inf".into()),
+            ]),
+        ]));
+
+        let servers = list_servers(&exec, ServerListOptions::default())
+            .await
+            .expect("list_servers narrowing");
+        assert_eq!(servers[0].port, 70_000);
+        assert_eq!(servers[0].clients_online, Some(4_294_967_296));
+        assert_eq!(servers[0].query_clients_online, Some(9_007_199_254_740_991));
+        assert_eq!(servers[0].max_clients, Some(-1));
+        assert_eq!(servers[0].uptime_ms, Some(500));
+        assert_eq!(servers[0].auto_start, Some(true));
+        assert_eq!(servers[0].guest_can_create_channels, Some(true));
+        assert_eq!(servers[0].guest_can_create_homebase, Some(true));
+        assert_eq!(servers[0].weblist_enabled, Some(true));
+
+        assert_eq!(servers[1].auto_start, Some(false));
+        assert_eq!(servers[1].guest_can_create_channels, Some(false));
+        assert_eq!(servers[1].guest_can_create_homebase, Some(false));
+        assert_eq!(servers[1].weblist_enabled, Some(false));
     }
 
     #[tokio::test]
@@ -397,7 +473,7 @@ mod tests {
         settings.insert("virtualserver_maxclients", 64u32);
         let created = create_server(&create_exec, "Alpha", &settings, None)
             .await
-            .unwrap();
+            .expect("create_server");
         assert_eq!(
             create_exec.last_line(),
             "servercreate virtualserver_name=Alpha virtualserver_maxclients=64"
@@ -406,8 +482,17 @@ mod tests {
         assert_eq!(created.port, 9988);
         assert_eq!(created.token, "abc");
 
+        let missing_sid =
+            FakeExec::new(Ok(vec![HashMap::from([("unrelated".into(), "1".into())])]));
+        assert!(matches!(
+            create_server(&missing_sid, "Alpha", &settings, None).await,
+            Err(Error::NoData(_))
+        ));
+
         let void_exec = FakeExec::new(Ok(Vec::new()));
-        start_server(&void_exec, 2, None).await.unwrap();
+        start_server(&void_exec, 2, None)
+            .await
+            .expect("start_server");
         assert_eq!(void_exec.last_line(), "serverstart sid=2");
 
         stop_server(
@@ -419,11 +504,23 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .expect("stop_server");
         assert_eq!(
             void_exec.last_line(),
             "serverstop sid=2 reasonmsg=maintenance"
         );
+
+        stop_server(
+            &void_exec,
+            2,
+            ServerStopOptions {
+                reason: Some(String::new()),
+                ..ServerStopOptions::default()
+            },
+        )
+        .await
+        .expect("stop_server empty reason");
+        assert_eq!(void_exec.last_line(), "serverstop sid=2");
 
         delete_server(
             &void_exec,
@@ -434,17 +531,17 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .expect("delete_server");
         assert_eq!(void_exec.last_line(), "serverdelete sid=2 -noevent");
 
         stop_instance(&void_exec, ServerStopOptions::default())
             .await
-            .unwrap();
+            .expect("stop_instance");
         assert_eq!(void_exec.last_line(), "serverprocessstop");
 
         send_global_message(&void_exec, "hello all", None)
             .await
-            .unwrap();
+            .expect("send_global_message");
         assert_eq!(void_exec.last_line(), "gm msg=hello\\sall");
 
         let snap_exec = FakeExec::new(Ok(vec![HashMap::from([
@@ -460,10 +557,16 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .expect("create_server_snapshot");
         assert_eq!(snap_exec.last_line(), "serversnapshotcreate password=pw");
         assert_eq!(snap.version, 3);
         assert_eq!(snap.salt, "s1");
+
+        let missing_data = FakeExec::new(Ok(vec![HashMap::from([("version".into(), "3".into())])]));
+        assert!(matches!(
+            create_server_snapshot(&missing_data, ServerSnapshotOptions::default()).await,
+            Err(Error::NoData(_))
+        ));
 
         let deploy_exec = FakeExec::new(Ok(vec![HashMap::from([
             ("ocid".into(), "1".into()),
@@ -480,7 +583,7 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .expect("deploy_server_snapshot");
         assert_eq!(
             deploy_exec.last_line(),
             "serversnapshotdeploy password=pw -keepfiles -mapping version=3 salt=s1 data=ZGF0YQ=="

@@ -5,6 +5,7 @@ use super::super::*;
 #[tokio::test]
 async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correlated_conn_info() {
     use crate::ErrorCode;
+    use crate::core::api;
     use crate::core::types::{
         BanAddOptions, BanClientOptions, BanClientsOptions, BanCriteria, BanListOptions,
         BatchOptions, ChannelCreateProperties, ChannelGroupClientListOptions, ClientsKickOptions,
@@ -12,18 +13,19 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
     };
 
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "test".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let sent_ref = Arc::clone(&sent);
     let inner_ref = Arc::clone(&client.inner);
     let handler_ref = Arc::clone(&client.handler);
 
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
+    client.set_test_line_sink(move |cmd: String| {
         sent_ref.lock().push(cmd.clone());
         let rc = crate::core::command::parse_command(&cmd)
             .and_then(|c| c.params.get("return_code").cloned())
@@ -136,8 +138,7 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
             } else if cmd.starts_with("clientgetdbidfromuid ") {
                 inner.handle_command_lines(
                     &format!(
-                        "notifyclientdbidfromuid cluid=other= cldbid=999\n\
-                         notifyclientdbidfromuid cluid=u7= cldbid=77\n\
+                        "notifyclientdbidfromuid cluid=u7= cldbid=77\n\
                          error id=0 msg=ok return_code={rc}"
                     ),
                     &sender,
@@ -240,67 +241,104 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
             &sender,
         );
     }
-    assert_eq!(client.view_status(), ViewStatus::Live);
+    assert_eq!(client.view().status(), ViewStatus::Live);
 
     // 1. Password verifications (1028 / 781 -> false, other errors propagated).
-    assert!(client.verify_server_password("secret").await.unwrap());
-    assert!(!client.verify_server_password("wrong").await.unwrap());
-    assert!(client.verify_channel_password(3, "secret").await.unwrap());
-    assert!(!client.verify_channel_password(3, "wrong").await.unwrap());
     assert!(
-        client
-            .verify_channel_password(9, "wrong")
+        crate::client::api::voice::verify_server_password(&client, "secret", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !crate::client::api::voice::verify_server_password(&client, "wrong", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        crate::client::api::voice::verify_channel_password(&client, 3, "secret", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !crate::client::api::voice::verify_channel_password(&client, 3, "wrong", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        crate::client::api::voice::verify_channel_password(&client, 9, "wrong", None)
             .await
             .unwrap_err()
             .is_server_error_code(ErrorCode::ChannelInvalidID)
     );
 
     // 2. Server connection info (seconds -> ms).
-    let srv_conn = client.get_server_connection_info().await.unwrap();
+    let srv_conn = api::get_connection_info(&client, None).await.unwrap();
     assert_eq!(srv_conn.connected_time_ms, 120_000);
     assert_eq!(srv_conn.packets_sent, 99);
     assert!((srv_conn.ping_ms - 15.5).abs() < 1e-9);
 
     // 3. Channel find (768 & 1281 -> empty, 2568 -> Err) & create_channel (direct + fallback).
-    assert_eq!(client.find_channels("Music").await.unwrap().len(), 2);
-    assert!(client.find_channels("none768").await.unwrap().is_empty());
-    assert!(client.find_channels("empty1281").await.unwrap().is_empty());
+    assert_eq!(
+        api::find_channels(&client, "Music", None)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
     assert!(
-        client
-            .find_channels("denied")
+        api::find_channels(&client, "none768", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        api::find_channels(&client, "empty1281", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        api::find_channels(&client, "denied", None)
             .await
             .unwrap_err()
             .is_server_error_code(ErrorCode::PermissionsClientInsufficient)
     );
     assert_eq!(
-        client
-            .create_channel(&ChannelCreateProperties::new("Direct"))
+        api::create_channel(&client, &ChannelCreateProperties::new("Direct"), None)
             .await
             .unwrap(),
         42
     );
     assert_eq!(
-        client
-            .create_channel(&ChannelCreateProperties::new("Recovered"))
+        api::create_channel(&client, &ChannelCreateProperties::new("Recovered"), None)
             .await
             .unwrap(),
         55
     );
 
     // 4. Correlated get_client_connection_info (error arrived before notifyconnectioninfo) + lookups.
-    let cli_conn = client.get_client_connection_info(7).await.unwrap();
+    let cli_conn = api::get_client_connection_info(&client, 7, None)
+        .await
+        .unwrap();
     assert_eq!(cli_conn.id, 7);
     assert!((cli_conn.ping_ms - 22.5).abs() < 1e-9);
     assert_eq!(cli_conn.connected_time_ms, 5000);
     assert_eq!(cli_conn.port, Some(40000));
-    assert_eq!(client.get_client_dbid_by_uid("u7=").await.unwrap(), 77);
     assert_eq!(
-        client.get_client_name_by_dbid(77).await.unwrap().name,
+        api::get_client_dbid_by_uid(&client, "u7=", None)
+            .await
+            .unwrap(),
+        77
+    );
+    assert_eq!(
+        api::get_client_name_by_dbid(&client, 77, None)
+            .await
+            .unwrap()
+            .name,
         "Alice"
     );
     assert_eq!(
-        client
-            .get_client_name_by_uid("u7=")
+        api::get_client_name_by_uid(&client, "u7=", None)
             .await
             .unwrap()
             .database_id,
@@ -308,17 +346,15 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
     );
 
     // 5. Server/channel group creation: full notifyservergrouplist feeds BOTH command caller AND ViewStore!
-    let created_sg = client
-        .create_server_group("VoiceList", GroupType::Regular)
+    let created_sg = api::create_server_group(&client, "VoiceList", GroupType::Regular, None)
         .await
         .unwrap();
     assert_eq!(created_sg, 14);
-    assert!(client.server_group(14).is_some());
-    assert!(client.server_group(6).is_some());
+    assert!(client.view().server_groups().iter().any(|g| g.id == 14));
+    assert!(client.view().server_groups().iter().any(|g| g.id == 6));
 
     // Empty reply recovery picks exact type (Regular -> 19, not Template 1 or Query 20).
-    let recovered_sg = client
-        .create_server_group("Fallback", GroupType::Regular)
+    let recovered_sg = api::create_server_group(&client, "Fallback", GroupType::Regular, None)
         .await
         .unwrap();
     assert_eq!(recovered_sg, 19);
@@ -326,92 +362,100 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
     // copy_server_group onto existing target != 0 returns target directly without list fallback.
     let sent_before_copy = sent.lock().len();
     assert_eq!(
-        client
-            .copy_server_group(6, 7, "Existing", GroupType::Regular)
+        api::copy_server_group(&client, 6, 7, "Existing", GroupType::Regular, None)
             .await
             .unwrap(),
         7
     );
     assert_eq!(sent.lock().len(), sent_before_copy + 1);
 
-    let created_cg = client
-        .create_channel_group("Mods", GroupType::Regular)
+    let created_cg = api::create_channel_group(&client, "Mods", GroupType::Regular, None)
         .await
         .unwrap();
     assert_eq!(created_cg, 21);
-    assert!(client.channel_group(21).is_some());
+    assert!(client.view().channel_groups().iter().any(|g| g.id == 21));
 
     // 6. 1281 empty fallbacks on group memberships and bans.
     assert!(
-        client
-            .list_server_group_clients(6, true)
+        api::list_server_group_clients(
+            &client,
+            6,
+            crate::ServerGroupClientListOptions {
+                names: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        api::get_server_groups_by_client(&client, 77, None)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        client
-            .get_server_groups_by_client(77)
+        api::list_channel_group_clients(&client, ChannelGroupClientListOptions::default(), None)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        client
-            .list_channel_group_clients(ChannelGroupClientListOptions::default())
+        api::list_bans(&client, BanListOptions::default(), None)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        client
-            .list_bans(BanListOptions::default())
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        client
-            .find_bans(&BanCriteria {
+        api::find_bans(
+            &client,
+            &BanCriteria {
                 ip: Some("1.2.3.4".into()),
                 ..BanCriteria::default()
-            })
-            .await
-            .unwrap()
-            .is_empty()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
 
     // 7. Bans: add_ban returns None on voice & Some(id) when reported; ban_client / ban_clients parse multiple ids.
     assert_eq!(
-        client
-            .add_ban(&BanAddOptions {
+        api::add_ban(
+            &client,
+            &BanAddOptions {
                 uid: Some("voice".into()),
                 ..BanAddOptions::default()
-            })
-            .await
-            .unwrap(),
+            },
+            None,
+        )
+        .await
+        .unwrap(),
         None
     );
     assert_eq!(
-        client
-            .add_ban(&BanAddOptions {
+        api::add_ban(
+            &client,
+            &BanAddOptions {
                 uid: Some("withid".into()),
                 ..BanAddOptions::default()
-            })
-            .await
-            .unwrap(),
+            },
+            None,
+        )
+        .await
+        .unwrap(),
         Some(88)
     );
     assert_eq!(
-        client
-            .ban_client(5, &BanClientOptions::default())
+        api::ban_client(&client, 5, &BanClientOptions::default(), None)
             .await
             .unwrap(),
         vec![31, 32]
     );
     assert_eq!(
-        client
-            .ban_clients(&[5, 6], &BanClientsOptions::default())
+        api::ban_clients(&client, &[5, 6], &BanClientsOptions::default(), None)
             .await
             .unwrap(),
         vec![31, 32]
@@ -419,27 +463,32 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
 
     // 8. Empty batch slices send zero commands.
     let count_before_empty = sent.lock().len();
-    client
-        .move_clients(&[], 1, &ClientsMoveOptions::default())
+    api::move_clients(&client, &[], 1, &ClientsMoveOptions::default(), None)
         .await
         .unwrap();
-    client
-        .kick_clients(&[], KickReason::Channel, &ClientsKickOptions::default())
+    api::kick_clients(
+        &client,
+        &[],
+        KickReason::Channel,
+        &ClientsKickOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    crate::client::api::voice::mute_clients(&client, &[], None)
         .await
         .unwrap();
-    client.mute_clients(&[]).await.unwrap();
-    client.unmute_clients(&[]).await.unwrap();
-    client
-        .add_clients_to_server_group(6, &[], BatchOptions::default())
+    crate::client::api::voice::unmute_clients(&client, &[], None)
         .await
         .unwrap();
-    client
-        .remove_clients_from_server_group(6, &[], BatchOptions::default())
+    api::add_clients_to_server_group(&client, 6, &[], BatchOptions::default(), None)
+        .await
+        .unwrap();
+    api::remove_clients_from_server_group(&client, 6, &[], BatchOptions::default(), None)
         .await
         .unwrap();
     assert!(
-        client
-            .ban_clients(&[], &BanClientsOptions::default())
+        api::ban_clients(&client, &[], &BanClientsOptions::default(), None)
             .await
             .unwrap()
             .is_empty()
@@ -449,12 +498,15 @@ async fn batch_2_apis_error_fallbacks_group_recovery_view_coexistence_and_correl
 
 #[tokio::test]
 async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
+    use crate::core::api;
+
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "db-bot".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     {
         let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
@@ -470,7 +522,7 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
     let sender = Arc::new(client.handler.lock().create_packet_sender());
 
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
+    client.set_test_line_sink(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let db_mode_ref = Arc::clone(&db_mode_ref);
         let inner_ref = Arc::clone(&inner_ref);
@@ -656,16 +708,13 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
 
     // Reject page_size == 0 before sending.
     assert!(
-        client
-            .iterate_client_database(crate::PagingOptions { page_size: 0 })
-            .is_err()
+        api::iterate_client_database(&client, crate::PagingOptions { page_size: 0 }, None).is_err()
     );
     assert!(sent.lock().is_empty());
 
     // 1. Paging walks until 1281.
-    let mut pager = client
-        .iterate_client_database(crate::PagingOptions { page_size: 2 })
-        .unwrap();
+    let mut pager =
+        api::iterate_client_database(&client, crate::PagingOptions { page_size: 2 }, None).unwrap();
     let mut ids = Vec::new();
     while let Some(entry) = pager.next().await.unwrap() {
         ids.push(entry.database_id);
@@ -674,33 +723,30 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
 
     // 2. Short first page (server capped to 2 despite page_size=100) keeps going and stops on page of len 1.
     *db_mode.lock() = "short_cap".into();
-    let all = client
-        .list_all_client_database(crate::PagingOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        all.iter().map(|e| e.database_id).collect::<Vec<_>>(),
-        vec![1, 2, 3, 4, 5]
-    );
+    let mut short_pager =
+        api::iterate_client_database(&client, crate::PagingOptions::default(), None).unwrap();
+    let mut all_ids = Vec::new();
+    while let Some(entry) = short_pager.next().await.unwrap() {
+        all_ids.push(entry.database_id);
+    }
+    assert_eq!(all_ids, vec![1, 2, 3, 4, 5]);
 
     // 3. Stagnant server ignoring `start` stops after 2 requests instead of infinite looping.
     *db_mode.lock() = "stagnant".into();
     let before = sent.lock().len();
-    let stagnant = client
-        .list_all_client_database(crate::PagingOptions { page_size: 2 })
-        .await
-        .unwrap();
-    assert_eq!(
-        stagnant.iter().map(|e| e.database_id).collect::<Vec<_>>(),
-        vec![1, 2]
-    );
+    let mut stag_pager =
+        api::iterate_client_database(&client, crate::PagingOptions { page_size: 2 }, None).unwrap();
+    let mut stagnant_ids = Vec::new();
+    while let Some(entry) = stag_pager.next().await.unwrap() {
+        stagnant_ids.push(entry.database_id);
+    }
+    assert_eq!(stagnant_ids, vec![1, 2]);
     assert_eq!(sent.lock().len() - before, 2);
 
     // 4. Non-1281 error propagates mid-walk.
     *db_mode.lock() = "err_page2".into();
-    let mut err_pager = client
-        .iterate_client_database(crate::PagingOptions { page_size: 2 })
-        .unwrap();
+    let mut err_pager =
+        api::iterate_client_database(&client, crate::PagingOptions { page_size: 2 }, None).unwrap();
     assert_eq!(err_pager.next_page().await.unwrap().unwrap().len(), 2);
     assert!(
         err_pager
@@ -710,53 +756,61 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
             .is_server_error_code(crate::ErrorCode::PermissionsClientInsufficient)
     );
 
-    // 5. list_client_database with -count + find / info / edit / delete.
+    // 5. list_client_database (never sends -count) + find / info / edit / delete.
     *db_mode.lock() = "count".into();
-    let counted = client
-        .list_client_database(crate::ClientDatabasePageOptions {
+    let listed = api::list_client_database(
+        &client,
+        crate::ClientDatabasePageOptions {
             start: Some(0),
             limit: Some(10),
-            count: true,
-        })
-        .await
-        .unwrap();
-    assert_eq!(counted[0].total_count, Some(42));
-    assert_eq!(counted[0].login_name.as_deref(), Some("svc"));
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed[0].login_name.as_deref(), Some("svc"));
 
     assert_eq!(
-        client.find_client_database("Alice%").await.unwrap(),
+        api::find_client_database(&client, "Alice%", None)
+            .await
+            .unwrap(),
         vec![9, 12]
     );
     assert!(
-        client
-            .find_client_database_by_uid("nobody")
+        api::find_client_database_by_uid(&client, "nobody", None)
             .await
             .unwrap()
             .is_empty()
     );
-    let info = client.get_client_database_info(14).await.unwrap();
+    let info = api::get_client_database_info(&client, 14, None)
+        .await
+        .unwrap();
     assert_eq!(info.database_id, 14);
     assert_eq!(info.avatar_hash.as_deref(), Some("abc"));
     assert_eq!(info.total_bytes_uploaded, Some(10));
-    client
-        .edit_client_database(
-            14,
-            &crate::ClientDatabaseEditOptions {
-                description: Some("note".into()),
-            },
-        )
+    api::edit_client_database(
+        &client,
+        14,
+        &crate::ClientDatabaseEditOptions {
+            description: Some("note".into()),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    api::delete_client_database(&client, 14, None)
         .await
         .unwrap();
-    client.delete_client_database(14).await.unwrap();
 
     // 6. Custom properties (including 512 and 1281 empty fallbacks).
-    client
-        .set_custom_property(1, "zz_a", "hello world")
+    api::set_custom_property(&client, 1, "zz_a", "hello world", None)
         .await
         .unwrap();
-    client.delete_custom_property(1, "zz_a").await.unwrap();
+    api::delete_custom_property(&client, 1, "zz_a", None)
+        .await
+        .unwrap();
     assert_eq!(
-        client.get_custom_properties(1).await.unwrap(),
+        api::list_custom_properties(&client, 1, None).await.unwrap(),
         vec![
             crate::CustomProperty {
                 ident: "zz_a".into(),
@@ -768,29 +822,41 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
             },
         ]
     );
-    assert!(client.get_custom_properties(2).await.unwrap().is_empty());
-    assert!(client.list_custom_properties(3).await.unwrap().is_empty());
+    assert!(
+        api::list_custom_properties(&client, 2, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        api::list_custom_properties(&client, 3, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
-        client.find_custom_property("q", "%").await.unwrap().len(),
+        api::find_custom_property(&client, "q", "%", None)
+            .await
+            .unwrap()
+            .len(),
         2
     );
     assert!(
-        client
-            .find_custom_property("none", "%")
+        api::find_custom_property(&client, "none", "%", None)
             .await
             .unwrap()
             .is_empty()
     );
 
     // 7. who_am_i & get_version.
-    let me = client.who_am_i().await.unwrap();
+    let me = api::who_am_i(&client, None).await.unwrap();
     assert_eq!(me.client_id, 42);
     assert_eq!(me.channel_id, 3);
     assert_eq!(me.database_id, 9);
     assert_eq!(me.server_uuid.as_deref(), Some("ef59"));
     assert_eq!(me.origin_server_id, 2);
 
-    let ver = client.get_version().await.unwrap();
+    let ver = api::get_version(&client, None).await.unwrap();
     assert_eq!(ver.version, "6.0.0-beta13.1");
     assert_eq!(ver.build, 12345);
     assert_eq!(ver.platform, "Linux");
@@ -798,12 +864,15 @@ async fn batch4_client_db_paging_custom_properties_and_whoami_end_to_end() {
 
 #[tokio::test]
 async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_end() {
+    use crate::core::api;
+
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "cred-bot".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     {
         let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
@@ -819,7 +888,7 @@ async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_en
     let sender = Arc::new(client.handler.lock().create_packet_sender());
 
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
+    client.set_test_line_sink(move |cmd: String| {
         let empty_ref = Arc::clone(&empty_ref);
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
@@ -948,145 +1017,171 @@ async fn batch4_credentials_temp_passwords_messages_complaints_and_log_end_to_en
             value: String::new(),
         },
     ];
-    let tok = client
-        .add_privilege_key(
-            &crate::PrivilegeKeyOptions::server_group(6)
-                .with_description("admin")
-                .with_custom_set(custom_set.clone()),
-        )
-        .await
-        .unwrap();
+    let tok = api::add_privilege_key(
+        &client,
+        &crate::PrivilegeKeyOptions::server_group(6)
+            .with_description("admin")
+            .with_custom_set(custom_set.clone()),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(tok, "TOK-123");
-    let keys = client.list_privilege_keys().await.unwrap();
+    let keys = api::list_privilege_keys(&client, None).await.unwrap();
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].server_group_id, Some(6));
     assert_eq!(keys[0].custom_set, custom_set);
-    client.use_privilege_key(&tok).await.unwrap();
-    client.delete_privilege_key(&tok).await.unwrap();
+    api::use_privilege_key(&client, &tok, None).await.unwrap();
+    api::delete_privilege_key(&client, &tok, None)
+        .await
+        .unwrap();
 
     // Temp passwords
-    client
-        .add_temp_password(&crate::TempPasswordOptions {
+    api::add_temp_password(
+        &client,
+        &crate::TempPasswordOptions {
             password: "temp123".into(),
             description: "guest".into(),
             duration_ms: 500,
             target_channel_id: Some(2),
             target_channel_password: Some("secret".into()),
-        })
-        .await
-        .unwrap();
+        },
+        None,
+    )
+    .await
+    .unwrap();
     assert!(
         sent.lock().last().unwrap().contains(
             "pw=temp123 desc=guest duration=1 tcid=2 tcpw=5en6G6MezRroT3XKqkdPOmY\\/BfQ="
         )
     );
-    let tps = client.list_temp_passwords().await.unwrap();
+    let tps = api::list_temp_passwords(&client, None).await.unwrap();
     assert_eq!(tps.len(), 1);
     assert_eq!(tps[0].password, "temp123");
     assert_eq!(tps[0].target_channel_password, "chanpw");
-    client.delete_temp_password("temp123").await.unwrap();
-
-    // API keys & query login
-    let created = client
-        .add_api_key(
-            crate::ApiKeyScope::Manage,
-            crate::ApiKeyOptions {
-                lifetime_days: Some(0),
-                owner_database_id: Some(8),
-            },
-        )
+    api::delete_temp_password(&client, "temp123", None)
         .await
         .unwrap();
+
+    // API keys & query login
+    let created = api::add_api_key(
+        &client,
+        crate::ApiKeyScope::Manage,
+        crate::ApiKeyOptions {
+            lifetime_days: Some(0),
+            owner_database_id: Some(8),
+        },
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(created.key, "SECRET-KEY");
     assert_eq!(created.expires_at_ms, None);
     assert_eq!(created.remaining_ms, None);
-    let filtered = client
-        .list_api_keys(crate::ApiKeyListOptions {
+    let listed_keys = api::list_api_keys(
+        &client,
+        crate::ApiKeyListOptions {
             owner: Some(crate::ApiKeyOwner::All),
-            scope: Some(crate::ApiKeyScope::Manage),
             start: Some(0),
             limit: Some(10),
-            count: false,
-        })
-        .await
-        .unwrap();
-    assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0].id, 4);
-    client.delete_api_key(4).await.unwrap();
-    assert_eq!(client.set_query_login("my bot").await.unwrap(), "+3ESzOM3");
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed_keys.len(), 2);
+    assert_eq!(listed_keys[0].id, 3);
+    assert_eq!(listed_keys[1].id, 4);
+    api::delete_api_key(&client, 4, None).await.unwrap();
+    assert_eq!(
+        crate::client::api::voice::set_query_login(&client, "my bot", None)
+            .await
+            .unwrap(),
+        "+3ESzOM3"
+    );
 
     // Offline messages
-    let msgs = client.list_messages().await.unwrap();
+    let msgs = api::list_messages(&client, None).await.unwrap();
     assert_eq!(msgs.len(), 1);
     assert!(!msgs[0].is_read);
-    let full_msg = client.get_message(5).await.unwrap();
+    let full_msg = api::get_message(&client, 5, None).await.unwrap();
     assert_eq!(full_msg.message, "Hello world");
     assert!(full_msg.is_read);
-    client
-        .send_offline_message("u1=", "Re: Hi", "Back soon")
+    api::send_offline_message(&client, "u1=", "Re: Hi", "Back soon", None)
         .await
         .unwrap();
-    client
-        .update_message_flag(5, crate::MessageFlags { read: true })
+    api::update_message_flag(&client, 5, crate::MessageFlags { read: true }, None)
         .await
         .unwrap();
-    client.delete_message(5).await.unwrap();
+    api::delete_message(&client, 5, None).await.unwrap();
 
     // Complaints
-    let comps = client
-        .list_complaints(crate::ComplaintListOptions {
+    let comps = api::list_complaints(
+        &client,
+        crate::ComplaintListOptions {
             target_client_db_id: Some(7),
-        })
-        .await
-        .unwrap();
+        },
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(comps.len(), 1);
     assert_eq!(comps[0].message, "spam");
-    client.add_complaint(7, "spam").await.unwrap();
-    client.delete_complaint(7, 3).await.unwrap();
-    client.delete_all_complaints(7).await.unwrap();
+    api::add_complaint(&client, 7, "spam", None).await.unwrap();
+    api::delete_complaint(&client, 7, 3, None).await.unwrap();
+    api::delete_all_complaints(&client, 7, None).await.unwrap();
 
     // Server log
-    let log = client
-        .view_log(crate::LogViewOptions {
+    let log = api::view_log(
+        &client,
+        crate::LogViewOptions {
             lines: Some(2),
             reverse: true,
             instance: false,
             begin_pos: Some(0),
-        })
-        .await
-        .unwrap();
+        },
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(log.lines, vec!["line one", "line two"]);
     assert_eq!(log.last_position, 14_982);
     assert_eq!(log.file_size, 15_302);
-    client
-        .add_log(crate::LogLevel::Info, "bot started")
+    api::add_log(&client, crate::LogLevel::Info, "bot started", None)
         .await
         .unwrap();
 
-    // 1281 empty fallbacks across credentials, messages, complaints, and logview.
+    // 1281 empty fallbacks across credentials, messages, complaints; view_log rethrows 1281 (JS parity).
     empty_mode.store(true, std::sync::atomic::Ordering::Release);
-    assert!(client.list_privilege_keys().await.unwrap().is_empty());
-    assert!(client.list_temp_passwords().await.unwrap().is_empty());
     assert!(
-        client
-            .list_api_keys(crate::ApiKeyListOptions::default())
+        api::list_privilege_keys(&client, None)
             .await
             .unwrap()
             .is_empty()
     );
-    assert!(client.list_messages().await.unwrap().is_empty());
     assert!(
-        client
-            .list_complaints(crate::ComplaintListOptions::default())
+        api::list_temp_passwords(&client, None)
             .await
             .unwrap()
             .is_empty()
     );
-    assert_eq!(
-        client
-            .view_log(crate::LogViewOptions::default())
+    assert!(
+        api::list_api_keys(&client, crate::ApiKeyListOptions::default(), None)
             .await
-            .unwrap(),
-        crate::LogPage::default()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(api::list_messages(&client, None).await.unwrap().is_empty());
+    assert!(
+        api::list_complaints(&client, crate::ComplaintListOptions::default(), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        api::view_log(&client, crate::LogViewOptions::default(), None)
+            .await
+            .unwrap_err()
+            .is_server_error_code(crate::ErrorCode::DatabaseEmptyResult)
     );
 }

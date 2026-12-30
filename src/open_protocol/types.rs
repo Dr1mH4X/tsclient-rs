@@ -370,7 +370,6 @@ pub struct OutboundPluginCommand {
     pub plugin: &'static str,
     pub data: String,
     pub target: PluginCommandTarget,
-    pub target_id: Option<i32>,
     pub receipt: SendReceipt,
 }
 
@@ -408,7 +407,6 @@ pub enum OpenProtocolEvent {
     SendFailed {
         plugin: &'static str,
         target: PluginCommandTarget,
-        target_id: Option<i32>,
         error: String,
     },
 }

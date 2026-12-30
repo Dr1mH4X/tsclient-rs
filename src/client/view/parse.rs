@@ -9,13 +9,10 @@ use crate::core::types::{
 
 // ---- Channel rows, diff parsing, and group row parsing -------------------------
 
-/// Parse one `channellist` row; returns `None` when `cid` is missing or 0.
-pub fn parse_channel(params: &HashMap<String, String>) -> Option<ChannelInfo> {
-    let id = parse_u64(params.get("cid")?);
-    if id == 0 {
-        return None;
-    }
-    Some(parse_channel_info(id, params))
+/// Parse one `channellist` row; missing or invalid `cid` reads as `0`.
+pub fn parse_channel(params: &HashMap<String, String>) -> ChannelInfo {
+    let id = params.get("cid").map(|v| parse_u64(v)).unwrap_or(0);
+    parse_channel_info(id, params)
 }
 
 /// Parse one `channelinfo` row (`channelinfo` omits `cid`, so the caller passes it in).
@@ -62,7 +59,7 @@ pub(crate) fn build_created_channel(id: u64, changes: &ChannelChanges) -> Channe
     apply_channel_changes(&base, changes)
 }
 
-/// Parse only the channel attribute keys present in the row into [`ChannelChanges`]; clearable fields produce [`Patch::Clear`] for empty / 0 / negative values.
+/// Parse only the channel attribute keys present in the row into [`ChannelChanges`]; clearable fields (`icon_id`, `empty_for_ms`) produce [`Patch::Clear`] for 0 / negative values.
 pub fn parse_channel_changes(params: &HashMap<String, String>) -> ChannelChanges {
     let mut c = ChannelChanges::default();
 
@@ -82,34 +79,34 @@ pub fn parse_channel_changes(params: &HashMap<String, String>) -> ChannelChanges
         c.name = Some(v.clone());
     }
     if let Some(v) = params.get("channel_topic") {
-        c.topic = Patch::Set(v.clone());
+        c.topic = Some(v.clone());
     }
     if let Some(v) = params.get("channel_description") {
         c.description = Patch::Set(v.clone());
     }
     if let Some(v) = params.get("channel_flag_password") {
-        c.password_protected = Patch::Set(parse_flag(v));
+        c.has_password = Some(parse_flag(v));
     }
     if let Some(v) = params.get("channel_flag_default") {
-        c.is_default = Patch::Set(parse_flag(v));
+        c.is_default = Some(parse_flag(v));
     }
     if let Some(v) = params.get("channel_flag_permanent") {
-        c.is_permanent = Patch::Set(parse_flag(v));
+        c.is_permanent = Some(parse_flag(v));
     }
     if let Some(v) = params.get("channel_flag_semi_permanent") {
-        c.is_semi_permanent = Patch::Set(parse_flag(v));
+        c.is_semi_permanent = Some(parse_flag(v));
     }
     if let Some(v) = params.get("channel_codec") {
-        c.codec = Patch::Set(parse_i32_num(v));
+        c.codec = Some(parse_i32_num(v));
     }
     if let Some(v) = params.get("channel_codec_quality") {
-        c.codec_quality = Patch::Set(parse_i32_num(v));
+        c.codec_quality = Some(parse_i32_num(v));
     }
     if let Some(v) = params.get("channel_maxclients") {
-        c.max_clients = Patch::Set(parse_i32_num(v));
+        c.max_clients = Some(parse_i32_num(v));
     }
     if let Some(v) = params.get("channel_maxfamilyclients") {
-        c.max_family_clients = Patch::Set(parse_i32_num(v));
+        c.max_family_clients = Some(parse_i32_num(v));
     }
     if let Some(v) = params.get("channel_flag_maxclients_unlimited") {
         c.is_max_clients_unlimited = Patch::Set(parse_flag(v));
@@ -130,7 +127,7 @@ pub fn parse_channel_changes(params: &HashMap<String, String>) -> ChannelChanges
         c.needed_subscribe_power = Patch::Set(parse_i32_num(v));
     }
     if let Some(v) = params.get("channel_needed_talk_power") {
-        c.needed_talk_power = Patch::Set(parse_i32_num(v));
+        c.needed_talk_power = Some(parse_i32_num(v));
     }
     if let Some(v) = params.get("channel_icon_id") {
         c.icon_id = match parse_icon_id(v) {
@@ -139,11 +136,7 @@ pub fn parse_channel_changes(params: &HashMap<String, String>) -> ChannelChanges
         };
     }
     if let Some(v) = params.get("channel_unique_identifier") {
-        c.uid = if v.is_empty() {
-            Patch::Clear
-        } else {
-            Patch::Set(v.clone())
-        };
+        c.uid = Some(v.clone());
     }
     if let Some(v) = params.get("channel_codec_latency_factor") {
         c.codec_latency_factor = Patch::Set(parse_i32_num(v));
@@ -161,11 +154,7 @@ pub fn parse_channel_changes(params: &HashMap<String, String>) -> ChannelChanges
         c.is_forced_silence = Patch::Set(parse_flag(v));
     }
     if let Some(v) = params.get("channel_banner_gfx_url") {
-        c.banner_url = if v.is_empty() {
-            Patch::Clear
-        } else {
-            Patch::Set(v.clone())
-        };
+        c.banner_url = Patch::Set(v.clone());
     }
     if let Some(v) = params.get("channel_banner_mode") {
         c.banner_mode = Patch::Set(parse_i32_num(v));
@@ -199,23 +188,41 @@ pub fn apply_channel_changes(entry: &ChannelInfo, changes: &ChannelChanges) -> C
     if let Some(v) = &changes.name {
         next.name = v.clone();
     }
+    if let Some(v) = &changes.topic {
+        next.topic = v.clone();
+    }
+    if let Some(v) = changes.has_password {
+        next.has_password = v;
+    }
+    if let Some(v) = changes.is_default {
+        next.is_default = v;
+    }
+    if let Some(v) = changes.is_permanent {
+        next.is_permanent = v;
+    }
+    if let Some(v) = changes.is_semi_permanent {
+        next.is_semi_permanent = v;
+    }
+    if let Some(v) = changes.codec {
+        next.codec = v;
+    }
+    if let Some(v) = changes.codec_quality {
+        next.codec_quality = v;
+    }
+    if let Some(v) = changes.max_clients {
+        next.max_clients = v;
+    }
+    if let Some(v) = changes.max_family_clients {
+        next.max_family_clients = v;
+    }
+    if let Some(v) = changes.needed_talk_power {
+        next.needed_talk_power = v;
+    }
+    if let Some(v) = &changes.uid {
+        next.uid = v.clone();
+    }
 
-    changes.topic.apply_to(&mut next.topic);
     changes.description.apply_to(&mut next.description);
-    changes
-        .password_protected
-        .apply_to(&mut next.password_protected);
-    changes.is_default.apply_to(&mut next.is_default);
-    changes.is_permanent.apply_to(&mut next.is_permanent);
-    changes
-        .is_semi_permanent
-        .apply_to(&mut next.is_semi_permanent);
-    changes.codec.apply_to(&mut next.codec);
-    changes.codec_quality.apply_to(&mut next.codec_quality);
-    changes.max_clients.apply_to(&mut next.max_clients);
-    changes
-        .max_family_clients
-        .apply_to(&mut next.max_family_clients);
     changes
         .is_max_clients_unlimited
         .apply_to(&mut next.is_max_clients_unlimited);
@@ -232,11 +239,7 @@ pub fn apply_channel_changes(entry: &ChannelInfo, changes: &ChannelChanges) -> C
     changes
         .needed_subscribe_power
         .apply_to(&mut next.needed_subscribe_power);
-    changes
-        .needed_talk_power
-        .apply_to(&mut next.needed_talk_power);
     changes.icon_id.apply_to(&mut next.icon_id);
-    changes.uid.apply_to(&mut next.uid);
     changes
         .codec_latency_factor
         .apply_to(&mut next.codec_latency_factor);
@@ -255,14 +258,10 @@ pub fn apply_channel_changes(entry: &ChannelInfo, changes: &ChannelChanges) -> C
     next
 }
 
-/// Parse one `servergrouplist` / `notifyservergrouplist` row; returns `None` when `sgid` is missing or 0.
-pub fn parse_server_group(params: &HashMap<String, String>) -> Option<ServerGroup> {
-    let id = parse_u64(params.get("sgid")?);
-    if id == 0 {
-        return None;
-    }
-    Some(ServerGroup {
-        id,
+/// Parse one `servergrouplist` / `notifyservergrouplist` row; missing or invalid `sgid` reads as `0`.
+pub fn parse_server_group(params: &HashMap<String, String>) -> ServerGroup {
+    ServerGroup {
+        id: params.get("sgid").map(|v| parse_u64(v)).unwrap_or(0),
         name: params.get("name").cloned().unwrap_or_default(),
         group_type: params
             .get("type")
@@ -290,17 +289,13 @@ pub fn parse_server_group(params: &HashMap<String, String>) -> Option<ServerGrou
             .get("n_member_removep")
             .map(|v| parse_i32_num(v))
             .unwrap_or_default(),
-    })
+    }
 }
 
-/// Parse one `channelgrouplist` / `notifychannelgrouplist` row; returns `None` when `cgid` is missing or 0.
-pub fn parse_channel_group(params: &HashMap<String, String>) -> Option<ChannelGroup> {
-    let id = parse_u64(params.get("cgid")?);
-    if id == 0 {
-        return None;
-    }
-    Some(ChannelGroup {
-        id,
+/// Parse one `channelgrouplist` / `notifychannelgrouplist` row; missing or invalid `cgid` reads as `0`.
+pub fn parse_channel_group(params: &HashMap<String, String>) -> ChannelGroup {
+    ChannelGroup {
+        id: params.get("cgid").map(|v| parse_u64(v)).unwrap_or(0),
         name: params.get("name").cloned().unwrap_or_default(),
         group_type: params
             .get("type")
@@ -328,23 +323,23 @@ pub fn parse_channel_group(params: &HashMap<String, String>) -> Option<ChannelGr
             .get("n_member_removep")
             .map(|v| parse_i32_num(v))
             .unwrap_or_default(),
-    })
+    }
 }
 
 // ---- Client rows, diff parsing, and merging (aligned with JS `parseClient` / `parseClientChanges` / `applyClientChanges`) ----
 
-/// Parse a full [`ClientInfo`] from a `clientlist` or `notifycliententerview` row; returns `None` when `clid` is missing or 0.
-pub fn parse_client(params: &HashMap<String, String>) -> Option<ClientInfo> {
-    let id = parse_client_id(params)?;
+/// Parse a full [`ClientInfo`] from a `clientlist` or `notifycliententerview` row; missing or invalid `clid` reads as `0`.
+pub fn parse_client(params: &HashMap<String, String>) -> ClientInfo {
+    let id = parse_client_id(params);
     let base = ClientInfo {
         id,
         ..ClientInfo::default()
     };
     let changes = parse_client_changes(params);
-    Some(apply_client_changes(&base, &changes))
+    apply_client_changes(&base, &changes)
 }
 
-/// Parse only the client attribute keys present in the row into [`ClientChanges`]; clearable fields produce [`Patch::Clear`] for empty / 0 values.
+/// Parse only the client attribute keys present in the row into [`ClientChanges`]; clearable fields (`icon_id`, timestamps) produce [`Patch::Clear`] for 0 / invalid values.
 pub fn parse_client_changes(params: &HashMap<String, String>) -> ClientChanges {
     let mut c = ClientChanges::default();
 
@@ -441,11 +436,7 @@ pub fn parse_client_changes(params: &HashMap<String, String>) -> ClientChanges {
         c.meta_data = Patch::Set(v.clone());
     }
     if let Some(v) = params.get("client_flag_avatar") {
-        c.avatar_hash = if v.is_empty() {
-            Patch::Clear
-        } else {
-            Patch::Set(v.clone())
-        };
+        c.avatar_hash = Patch::Set(v.clone());
     }
     if let Some(v) = params.get("client_icon_id") {
         c.icon_id = match parse_icon_id(v) {
@@ -592,89 +583,43 @@ pub(crate) fn parse_icon_id(value: &str) -> Option<u32> {
     crate::core::command::ids::parse_icon_id(Some(value))
 }
 
-fn parse_client_id(params: &HashMap<String, String>) -> Option<i32> {
-    let raw = params.get("clid")?;
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let id = raw.parse::<u16>().ok().map(i32::from)?;
-    (id != 0).then_some(id)
+fn parse_client_id(params: &HashMap<String, String>) -> i32 {
+    params
+        .get("clid")
+        .map(|raw| i32::from(crate::core::helpers::parse_js_u16(raw)))
+        .unwrap_or(0)
 }
 
 fn parse_i32_num(value: &str) -> i32 {
-    if value.is_empty() {
-        return 0;
-    }
-    if let Ok(v) = value.parse::<i32>() {
-        return v;
-    }
-    match value.parse::<f64>() {
-        Ok(v) if v.is_finite() => v as i32,
-        _ => 0,
-    }
+    crate::core::helpers::parse_js_i32(value)
 }
 
 fn parse_i64_num(value: &str) -> i64 {
-    if value.is_empty() {
-        return 0;
-    }
-    if let Ok(v) = value.parse::<i64>() {
-        return v;
-    }
-    match value.parse::<f64>() {
-        Ok(v) if v.is_finite() => v as i64,
-        _ => 0,
-    }
+    crate::core::helpers::parse_js_int(value)
 }
 
 pub(crate) fn parse_duration_secs_ms(value: &str) -> u64 {
-    if value.is_empty() {
-        return 0;
-    }
-    if let Ok(v) = value.parse::<i64>() {
-        return if v <= 0 {
-            0
-        } else {
-            (v as u64).saturating_mul(1000)
-        };
-    }
-    match value.parse::<f64>() {
-        Ok(v) if v.is_finite() && v > 0.0 => (v * 1000.0).round() as u64,
-        _ => 0,
-    }
+    crate::core::helpers::parse_js_duration_secs_ms(value)
 }
 
 fn parse_empty_for_ms(value: &str) -> Option<u64> {
-    if value.is_empty() {
-        return Some(0);
+    let n = crate::core::helpers::parse_js_num(value);
+    if n < 0.0 {
+        return None;
     }
-    if let Ok(v) = value.parse::<i64>() {
-        return if v < 0 {
-            None
-        } else {
-            Some((v as u64).saturating_mul(1000))
-        };
+    if !n.is_finite() {
+        return Some(u64::MAX);
     }
-    if let Ok(v) = value.parse::<f64>()
-        && v.is_finite()
-    {
-        return if v < 0.0 {
-            None
-        } else {
-            Some((v * 1000.0).round() as u64)
-        };
+    let ms = n * 1000.0;
+    if !ms.is_finite() || ms >= u64::MAX as f64 {
+        Some(u64::MAX)
+    } else {
+        Some(ms.round() as u64)
     }
-    Some(0)
 }
 
 fn parse_flag(value: &str) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-    match value.parse::<f64>() {
-        Ok(v) if !v.is_nan() => v != 0.0,
-        _ => false,
-    }
+    crate::core::helpers::parse_js_bool(value)
 }
 
 fn parse_server_groups(value: &str) -> Vec<u64> {

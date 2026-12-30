@@ -10,45 +10,47 @@ use tsclient_rs::*;
 
 #[tokio::main]
 async fn main() -> Result<(), tsclient_rs::Error> {
-    let identity = generateIdentity(8);
+    let identity = generate_identity(8, None).await?;
 
     let mut client = Client::new(
         identity,
         "127.0.0.1:9987".to_string(),
         "MyBot".to_string(),
         ClientOptions::default(),
-    );
+    )?;
 
-    client.on_text_message(Arc::new(|event| {
-        if let Event::TextMessage(ref msg) = event {
-            println!("Received: {}", msg.message);
-        }
-    }));
+    client.on(
+        EventName::TextMessage,
+        Arc::new(|event| {
+            if let Event::TextMessage(ref msg) = event {
+                println!("Received: {}", msg.message);
+            }
+        }),
+    );
 
     // Per-client state changes (mute, away, groups) arrive as events, so a
     // consumer never has to poll the view.
-    client.on_client_updated(Arc::new(|event| {
-        if let Event::ClientUpdated(ev) = event {
-            if ev.changes.input_muted == Patch::Set(true) {
-                let name = ev
-                    .current
-                    .as_ref()
-                    .map(|c| c.nickname.as_str())
-                    .unwrap_or("unknown");
-                println!("{name} (clid={}) muted their microphone", ev.id);
+    client.on(
+        EventName::ClientUpdated,
+        Arc::new(|event| {
+            if let Event::ClientUpdated(ev) = event {
+                if ev.changes.input_muted == Patch::Set(true) {
+                    println!("client (clid={}) muted their microphone", ev.id);
+                }
             }
-        }
-    }));
+        }),
+    );
 
     client.connect().await?;
     client.wait_connected(None).await?;
-    client.wait_view_ready(None).await?;
+    let view = client.view();
+    view.when_ready(None).await?;
     println!("Connected, CLID: {}", client.client_id());
 
     // The welcome view is available even when the server denies an explicit
     // channellist or clientlist command to a guest.
-    let channels = client.channels();
-    let clients = client.clients();
+    let channels = view.channels();
+    let clients = view.clients();
     println!(
         "{} channels, {} visible clients",
         channels.len(),
@@ -79,30 +81,33 @@ use tsclient_rs::*;
 
 #[tokio::main]
 async fn main() -> Result<(), tsclient_rs::Error> {
-    let identity = generateIdentity(8);
+    let identity = generate_identity(8, None).await?;
     let mut client = Client::new(
         identity,
         "127.0.0.1:9987".to_string(),
         "MyBot".to_string(),
         ClientOptions::default(),
-    );
+    )?;
 
     // Receive voice data
-    client.on_voice_data(Arc::new(|event| {
-        if let Event::VoiceData(ref vd) = event {
-            println!(
-                "Voice from client {} (session {}), seq: {}, codec: {}, whisper: {}, bytes: {}, at: {:?}",
-                vd.client_id,
-                vd.session,
-                vd.seq,
-                vd.codec,
-                vd.whisper,
-                vd.data.len(),
-                vd.received_at,
-            );
-            // vd.data contains Opus-encoded audio frames (empty on end-of-speech tail frame)
-        }
-    }));
+    client.on(
+        EventName::VoiceData,
+        Arc::new(|event| {
+            if let Event::VoiceData(ref vd) = event {
+                println!(
+                    "Voice from client {} (session {}), seq: {}, codec: {}, whisper: {}, bytes: {}, at: {:?}",
+                    vd.client_id,
+                    vd.session,
+                    vd.seq,
+                    vd.codec,
+                    vd.whisper,
+                    vd.data.len(),
+                    vd.received_at,
+                );
+                // vd.data contains Opus-encoded audio frames (empty on end-of-speech tail frame)
+            }
+        }),
+    );
 
     client.connect().await?;
     client.wait_connected(None).await?;
@@ -138,17 +143,17 @@ async fn main() -> Result<(), tsclient_rs::Error> {
 ```rust
 use tsclient_rs::*;
 
-// Generate a new identity with security level 8
-let identity = generateIdentity(8);
+// Generate a new identity with security level 8 (async, or `generate_identity_sync(8)?`)
+let identity = generate_identity(8, None).await?;
 
-// Export to string for persistent storage
-let exported = identity.export_string();
+// Export to string for persistent storage (`base64(private_key):offset`)
+let exported = identity.export();
 
 // Import from a previously exported string
-let restored = identityFromString(&exported);
+let restored = identity_from_string(&exported)?;
 
-// Get UID from public key (SHA-1 default for TS3; SHA-256 for TS6)
-let ts3_uid = getUidFromPublicKey(&identity.public_key);
+// Get UID from public key (SHA-1 for TS3; SHA-256 for TS6)
+let ts3_uid = uid_from_public_key(identity.public_key(), UidAlgorithm::Sha1);
 let ts6_uid = identity.uid(UidAlgorithm::Sha256);
 
 // After connecting, `client.uid()` automatically uses the server's UID algorithm:
@@ -161,86 +166,114 @@ let ts6_uid = identity.uid(UidAlgorithm::Sha256);
 ```rust
 use tsclient_rs::*;
 
-// Send text message (target_mode: 1=private, 2=channel, 3=server)
-sendTextMessage(&client, 1, target_client_id, "Hello!").await?;
+// Send text messages (private, channel, or server)
+send_private_message(&client, target_client_id, "Hello!", None).await?;
+send_channel_message(&client, "Hello channel!", None).await?;
+send_server_message(&client, "Hello server!", None).await?;
 
 // Move client to a channel
-clientMove(&client, clid, channel_id, "").await?;
+move_client(&client, clid, channel_id, &ClientMoveOptions::default(), None).await?;
 
 // Poke a client
-poke(&client, clid, "Wake up!").await?;
+poke_client(&client, clid, "Wake up!", None).await?;
 
 // Kick a client
-clientKick(&client, clid, KickReason::Server, "Goodbye").await?;
+kick_client(
+    &client,
+    clid,
+    KickReason::Server,
+    &ClientKickOptions {
+        reason_message: Some("Goodbye".into()),
+    },
+    None,
+)
+.await?;
 
 // Ban a client (duration_ms=None or Some(0) for permanent)
-let ban_ids = banClient(
+let ban_ids = ban_client(
     &client,
     clid,
     &BanClientOptions {
         duration_ms: Some(3_600_000),
         reason: Some("Spamming".into()),
     },
-).await?;
+    None,
+)
+.await?;
 
-// List all channels (defaults to -topic -flags -voice -limits -icon -secondsempty -banners)
-let channels = listChannels(&client, ChannelListOptions::default()).await?;
+// List all channels (sends -topic -flags -voice -limits -icon -secondsempty -banners)
+let channels = list_channels(&client, None).await?;
 
-// List server & channel groups (or read cached groups from view via client.server_groups())
-let server_groups = listServerGroups(&client).await?;
-let channel_groups = listChannelGroups(&client).await?;
+// List server & channel groups (or read cached groups from client.view().server_groups())
+let server_groups = list_server_groups(&client, None).await?;
+let channel_groups = list_channel_groups(&client, None).await?;
 
 // Get detailed channel configuration (includes description)
-let channel_info = getChannelInfo(&client, channel_id).await?;
+let channel_info = get_channel_info(&client, channel_id, None).await?;
 
 // Fetch only a channel's description via channelgetdescription
-let description = getChannelDescription(&client, channel_id).await?;
+let description = get_channel_description(&client, channel_id, None).await?;
 
 // Subscribe / unsubscribe channels explicitly (never auto-called on welcome)
-subscribeChannel(&client, channel_id).await?;
-unsubscribeChannel(&client, channel_id).await?;
-subscribeAllChannels(&client).await?;
-unsubscribeAllChannels(&client).await?;
+subscribe_channel(&client, channel_id, None).await?;
+unsubscribe_channel(&client, channel_id, None).await?;
+subscribe_all_channels(&client, None).await?;
+unsubscribe_all_channels(&client, None).await?;
 
 // List online clients with optional flags (default includes `-uid`)
-let clients = listClients(&client, ClientListOptions::default()).await?;
+let clients = list_clients(&client, ClientListOptions::default(), None).await?;
 
 // Search online clients by nickname substring
-let matches = findClients(&client, "Alice", ClientFindOptions::default()).await?;
+let matches = find_clients(&client, "Alice", ClientFindOptions::default(), None).await?;
 
 // Cross-channel lookup by clid or uid
-let uid_info = getClientUidInfoById(&client, clid).await?;
-let sessions = getClientIds(&client, &uid_info.uid).await?;
+let uid_info = get_client_uid_info_by_id(&client, clid, None).await?;
+let sessions = get_client_ids(&client, &uid_info.uid, None).await?;
 
-// Get detailed client info
-let info = getClientInfo(&client, clid).await?;
+// Get detailed raw client properties (`clientinfo`)
+let props = get_client_properties(&client, clid, None).await?;
 
-// Execute raw command with response
-let response = client.exec_command_with_response("serverconnectinfo", 5000).await?;
+// Execute a raw command line with custom timeout
+let response = client
+    .exec_with_options(
+        "serverconnectinfo",
+        Some(CommandOptions {
+            timeout_ms: Some(5_000),
+            ..Default::default()
+        }),
+    )
+    .await?;
 
-// Build and execute custom protocol command with automatic parameter escaping
-client.send_raw_command("requeststreaminfo", &[("clid", "42")]).await?;
+// Build and execute a structured protocol command with automatic parameter escaping
+client
+    .send(
+        CommandRequest::new("requeststreaminfo").param("clid", 42),
+        None,
+    )
+    .await?;
 
 // Fire-and-forget command
-client.send_command_no_wait("clientupdate").await?;
+client.exec_no_wait("clientupdate", None).await?;
 
-// Send plugin command (target: CurrentChannel=0, Server=1, Client=2)
-sendPluginCommand(
+// Send plugin command (target: CurrentChannel, Server, or Client(clid))
+send_plugin_command(
     &client,
     "my_plugin",
     "payload_data",
     PluginCommandTarget::CurrentChannel,
     None,
-).await?;
+)
+.await?;
 
 // Send private plugin command to a specific client
-sendPluginCommand(
+send_plugin_command(
     &client,
     "my_plugin",
     "private_data",
-    PluginCommandTarget::Client,
-    Some(clid),
-).await?;
+    PluginCommandTarget::Client(clid),
+    None,
+)
+.await?;
 ```
 
 ## Plugin Command Listening
@@ -249,14 +282,17 @@ sendPluginCommand(
 use std::sync::Arc;
 use tsclient_rs::*;
 
-client.on_plugin_command(Arc::new(|event| {
-    if let Event::PluginCommand(ref cmd) = event {
-        println!(
-            "Plugin command '{}' from {} (clid={}, uid={}): {}",
-            cmd.name, cmd.invoker_name, cmd.invoker_id, cmd.invoker_uid, cmd.data
-        );
-    }
-}));
+client.on(
+    EventName::PluginCommand,
+    Arc::new(|event| {
+        if let Event::PluginCommand(ref cmd) = event {
+            println!(
+                "Plugin command '{}' from {} (clid={}, uid={}): {}",
+                cmd.name, cmd.invoker_name, cmd.invoker_id, cmd.invoker_uid, cmd.data
+            );
+        }
+    }),
+);
 ```
 
 ## Channel Events
@@ -265,32 +301,44 @@ client.on_plugin_command(Arc::new(|event| {
 use std::sync::Arc;
 use tsclient_rs::*;
 
-client.on_channel_created(Arc::new(|event| {
-    if let Event::ChannelCreated(ref ev) = event {
-        println!(
-            "channel {} '{}' created under {} by {} (topic={:?})",
-            ev.channel_id, ev.channel.name, ev.parent_id, ev.invoker_name, ev.channel.topic
-        );
-    }
-}));
-client.on_channel_edited(Arc::new(|event| {
-    if let Event::ChannelEdited(ref ev) = event {
-        if let Patch::Set(ref topic) = ev.changes.topic {
-            println!("channel {} topic updated to '{topic}'", ev.channel_id);
+client.on(
+    EventName::ChannelCreated,
+    Arc::new(|event| {
+        if let Event::ChannelCreated(ref ev) = event {
+            println!(
+                "channel {} created under {} by {} (name={:?})",
+                ev.channel_id, ev.parent_id, ev.invoker_name, ev.changes.name
+            );
         }
-    }
-}));
-client.on_channel_deleted(Arc::new(|event| {
-    if let Event::ChannelDeleted(ref ev) = event {
-        let name = ev.previous.as_ref().map(|c| c.name.as_str()).unwrap_or("?");
-        println!("channel {} '{}' deleted by {}", ev.channel_id, name, ev.invoker_name);
-    }
-}));
-client.on_client_chat_composing(Arc::new(|event| {
-    if let Event::ClientChatComposing(ref ev) = event {
-        println!("client {} ({}) is typing a private message", ev.client_id, ev.uid);
-    }
-}));
+    }),
+);
+client.on(
+    EventName::ChannelEdited,
+    Arc::new(|event| {
+        if let Event::ChannelEdited(ref ev) = event {
+            if let Some(ref topic) = ev.changes.topic {
+                println!("channel {} topic updated to '{topic}'", ev.channel_id);
+            }
+        }
+    }),
+);
+client.on(
+    EventName::ChannelDeleted,
+    Arc::new(|event| {
+        if let Event::ChannelDeleted(ref ev) = event {
+            let name = ev.previous.as_ref().map(|c| c.name.as_str()).unwrap_or("?");
+            println!("channel {} '{}' deleted by {}", ev.channel_id, name, ev.invoker_name);
+        }
+    }),
+);
+client.on(
+    EventName::ClientChatComposing,
+    Arc::new(|event| {
+        if let Event::ClientChatComposing(ref ev) = event {
+            println!("client {} ({}) is typing a private message", ev.client_id, ev.uid);
+        }
+    }),
+);
 ```
 
 ## OpenProtocol (`open-protocol` feature)
@@ -301,34 +349,73 @@ See [`examples/open_protocol_bot.rs`](../examples/open_protocol_bot.rs) (`cargo 
 
 ```rust
 use std::io::Cursor;
+use tsclient_rs::*;
 
-// Initialize file upload
-let upload_info = client.file_transfer_init_upload(
-    channel_id,      // Channel ID
-    "/path/to/file", // Server path
-    "",              // Password (empty if none)
-    file_size,       // File size
-    true,            // Overwrite existing file
-).await?;
-
-// Upload file data
+// One-shot upload / download (uses client.remote_host() by default)
 let file_data = std::fs::read("local_file.txt")?;
-let cursor = Cursor::new(file_data);
-uploadFileData("127.0.0.1", &upload_info, cursor).await?;
-
-// Initialize file download
-let download_info = client.file_transfer_init_download(
+upload_file(
+    &client,
     channel_id,
     "/path/to/file",
-    "",
-).await?;
+    file_data.clone(),
+    &UploadFileOptions {
+        overwrite: true,
+        ..Default::default()
+    },
+)
+.await?;
+let downloaded = download_file(
+    &client,
+    channel_id,
+    "/path/to/file",
+    DownloadFileOptions::default(),
+)
+.await?;
 
-// Download file data
+// Or run negotiation and TCP data transfer manually
+let upload_info = init_file_upload(
+    &client,
+    channel_id,
+    "/path/to/file",
+    file_data.len() as u64,
+    &FileUploadOptions {
+        overwrite: true,
+        ..Default::default()
+    },
+)
+.await?;
+upload_file_data(
+    "127.0.0.1",
+    &upload_info,
+    Cursor::new(file_data),
+    &FileTransferOptions::default(),
+)
+.await?;
+
+let download_info = init_file_download(
+    &client,
+    channel_id,
+    "/path/to/file",
+    &FileDownloadOptions::default(),
+)
+.await?;
 let mut output = Vec::new();
-downloadFileData("127.0.0.1", &download_info, &mut output).await?;
+download_file_data(
+    "127.0.0.1",
+    &download_info,
+    &mut output,
+    &FileTransferOptions::default(),
+)
+.await?;
 
 // Delete server file
-fileTransferDeleteFile(&client, channel_id, "/path/to/file", "").await?;
+delete_file(
+    &client,
+    channel_id,
+    &["/path/to/file".to_string()],
+    &FileOptions::default(),
+)
+.await?;
 ```
 
 ## Options
@@ -343,45 +430,62 @@ let mut client = Client::new(
         default_channel: Some("Lobby".into()),
         privilege_key: Some("one-time-token".into()),
         meta_data: Some("bot-v1".into()),
-        platform: Some("Linux".into()),
+        client_version: Some(versions::Windows_3_X_X_5680278000.into()),
         reconnect: Some(ReconnectOptions::default()),
         ..Default::default()
     },
-);
+)?;
 
-client.on_connected(Arc::new(|event| {
-    if let Event::Connected(c) = event {
-        println!("connected (reconnected={})", c.reconnected);
-    }
-}));
-client.on_disconnected(Arc::new(|event| {
-    if let Event::Disconnected(d) = event {
-        println!(
-            "disconnected (error={:?}, will_reconnect={})",
-            d.error, d.will_reconnect
-        );
-    }
-}));
+client.on(
+    EventName::Connected,
+    Arc::new(|event| {
+        if let Event::Connected(c) = event {
+            println!("connected (reconnected={})", c.reconnected);
+        }
+    }),
+);
+client.on(
+    EventName::Disconnected,
+    Arc::new(|event| {
+        if let Event::Disconnected(d) = event {
+            println!(
+                "disconnected (error={:?}, will_reconnect={})",
+                d.error, d.will_reconnect
+            );
+        }
+    }),
+);
 ```
 
 ## Middleware
 
+Install `command_middleware` (typed `CommandRequest`), `line_middleware` (encoded `CommandLine`), or `event_middleware` on `ClientOptions` when constructing `Client`:
+
 ```rust
+use std::sync::Arc;
 use tsclient_rs::*;
 
 struct LogMiddleware;
 
-impl CommandMiddleware for LogMiddleware {
-    fn wrap(&self, next: CommandHandler) -> CommandHandler {
-        Arc::new(move |cmd: String| {
-            println!(">> {cmd}");
-            let next = next.clone();
-            Box::pin(async move { next(cmd).await })
+impl LineMiddleware for LogMiddleware {
+    fn wrap(&self, next: LineSender) -> LineSender {
+        Arc::new(move |line: CommandLine, options: LineOptions| {
+            println!(">> {}", line.text);
+            let next = Arc::clone(&next);
+            Box::pin(async move { next(line, options).await })
         })
     }
 }
 
-client.use_command_middleware(vec![Box::new(LogMiddleware)]);
+let client = Client::new(
+    identity,
+    "127.0.0.1:9987".to_string(),
+    "MyBot".to_string(),
+    ClientOptions {
+        line_middleware: vec![Box::new(LogMiddleware)],
+        ..Default::default()
+    },
+)?;
 ```
 
 ## Read-only channel icon debugging
@@ -398,67 +502,73 @@ File transfer reuses the current connection host (`client.remote_host()`) by def
 
 ## Reading server permissions and managing them
 
-Use `client.list_permissions()` for the full server permission catalog, or `client.get_own_permission("i_client_move_power")` / `client.get_own_permissions(&[...])` for the effective permissions of the current connection. For server groups, channel groups, channels, clients, and channel clients, pass a unified `PermissionKey` (`u32` or `&str`) to add, delete, or query:
+Use `list_permissions(&client, None)` for the full server permission catalog, or `get_own_permission(&client, "i_client_move_power", None)` / `get_own_permissions(&client, &[...], None)` for the effective permissions of the current connection. For server groups, channel groups, channels, clients, and channel clients, pass a unified `PermissionKey` (`u32` or `&str`) to add, delete, or query:
 
 ```rust
 use tsclient_rs::*;
 
 // Query the catalog and own effective permissions
-let catalogue = client.list_permissions().await?;
-let own = client.get_own_permission("i_client_talk_power").await?;
+let catalogue = list_permissions(&client, None).await?;
+let own = get_own_permission(&client, "i_client_talk_power", None).await?;
 
-// Set permissions on a server group in bulk and read back the named list
-client
-    .add_server_group_permissions(
-        6,
-        &[ServerGroupPermissionValue::new("i_client_talk_power", 75, false, false)],
-        BatchOptions { continue_on_error: true },
-    )
-    .await?;
-let perms = client
-    .list_server_group_permissions(6, PermissionListOptions { permsid: true })
-    .await?;
+// Set permissions on a server group in bulk and read back the list
+add_server_group_permissions(
+    &client,
+    6,
+    &[ServerGroupPermissionValue::new("i_client_talk_power", 75, false, false)],
+    BatchOptions { continue_on_error: true },
+    None,
+)
+.await?;
+let perms = list_server_group_permissions(&client, 6, None).await?;
 
 // Page through the offline client database
-let mut pager = client.iterate_client_database(PagingOptions::default())?;
+let mut pager = iterate_client_database(&client, PagingOptions::default(), None)?;
 while let Some(entry) = pager.next().await? {
     println!("cldbid={} nick={}", entry.database_id, entry.nickname);
 }
 
 // Create a privilege key and a temp password with custom properties
-let token = client
-    .add_privilege_key(
-        &PrivilegeKeyOptions::server_group(6)
-            .with_description("Admin invite")
-            .with_custom_set(vec![CustomProperty {
-                ident: "account".into(),
-                value: "ops-1".into(),
-            }]),
-    )
-    .await?;
-client
-    .add_temp_password(&TempPasswordOptions {
+let token = add_privilege_key(
+    &client,
+    &PrivilegeKeyOptions::server_group(6)
+        .with_description("Admin invite")
+        .with_custom_set(vec![CustomProperty {
+            ident: "account".into(),
+            value: "ops-1".into(),
+        }]),
+    None,
+)
+.await?;
+add_temp_password(
+    &client,
+    &TempPasswordOptions {
         password: "guest-pass".into(),
         description: "Temporary access".into(),
         duration_ms: 3_600_000,
         target_channel_id: Some(1),
         target_channel_password: None,
-    })
-    .await?;
+    },
+    None,
+)
+.await?;
 
 // Read server logs and the offline mailbox
-let log_page = client
-    .view_log(LogViewOptions {
+let log_page = view_log(
+    &client,
+    LogViewOptions {
         lines: Some(20),
         reverse: true,
         instance: false,
         begin_pos: None,
-    })
-    .await?;
-let inbox = client.list_messages().await?;
+    },
+    None,
+)
+.await?;
+let inbox = list_messages(&client, None).await?;
 ```
 
-`Error::ServerError` exposes the server's `extra_message` (use `flood_wait_ms(&err)` to parse the 524 wait in milliseconds). The command runner handles flood rejections that include a wait; timeouts and rejections without a wait return directly and never resend a command whose result is unknown.
+`Error::ServerError` exposes the server's `extra_message` (use `flood_wait_ms(&err)` to parse the `524` wait in milliseconds). `ErrorCode::ClientIsFlooding` (`524`) rejects immediately without auto-retry; callers decide whether to sleep and retry.
 
 ## TS6 screen-sharing control plane (`stream` feature)
 

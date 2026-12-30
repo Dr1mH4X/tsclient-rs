@@ -1,105 +1,75 @@
 //! Classic file transfer, file browser, icons, and avatars end-to-end tests.
 
-use std::time::Duration;
-
-use crate::file::classic::transfer::FtNotification;
-
 use super::super::*;
-
-#[tokio::test]
-async fn timed_out_transfer_wait_unregisters_its_sender() {
-    let client = Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "bot".to_string(),
-        ClientOptions::default(),
-    );
-    let (cftid, mut receiver) = client.inner.lock().ft_track.register();
-    assert!(matches!(
-        client
-            .wait_file_transfer(cftid, &mut receiver, Duration::ZERO)
-            .await,
-        Err(Error::FileTransferTimeout)
-    ));
-    assert_eq!(
-        receiver.try_recv().unwrap_err(),
-        oneshot::error::TryRecvError::Closed
-    );
-
-    let (next_id, mut next_receiver) = client.inner.lock().ft_track.register();
-    client.inner.lock().ft_track.notify(
-        cftid,
-        FtNotification::Status(FileTransferStatusInfo {
-            client_file_transfer_id: cftid,
-            status: 1,
-            message: String::new(),
-            extra_message: None,
-        }),
-    );
-    assert_eq!(
-        next_receiver.try_recv().unwrap_err(),
-        oneshot::error::TryRecvError::Empty
-    );
-    client.inner.lock().ft_track.notify(
-        next_id,
-        FtNotification::Status(FileTransferStatusInfo {
-            client_file_transfer_id: next_id,
-            status: 2,
-            message: String::new(),
-            extra_message: None,
-        }),
-    );
-    let notification = client
-        .wait_file_transfer(next_id, &mut next_receiver, Duration::from_secs(1))
-        .await
-        .unwrap();
-    assert!(matches!(notification, FtNotification::Status(info) if info.status == 2));
-}
 
 #[tokio::test]
 async fn transfer_status_preserves_the_server_error_code() {
     for status in [781, 2568] {
         let client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             "127.0.0.1:9987".into(),
             "test".into(),
             ClientOptions::default(),
-        );
+        )
+        .expect("valid client options");
+        {
+            let mut inner = client.inner.lock();
+            inner.crypt.crypto_init_complete = true;
+            inner.status = ClientStatus::Connected;
+            inner.cmd_track.signal_welcome_complete();
+            inner.mock_transport = true;
+        }
         let inner = Arc::clone(&client.inner);
-        inner.lock().mock_transport = true;
-        *client.final_cmd_handler.lock() = Arc::new(move |_| {
+        let sender = Arc::new(client.handler.lock().create_packet_sender());
+        client.set_test_line_sink(move |cmd: String| {
             let inner = Arc::clone(&inner);
+            let sender = Arc::clone(&sender);
             Box::pin(async move {
-                let mut inner = inner.lock();
-                inner.cmd_track.resolve(1, None);
-                inner.ft_track.notify(
-                    1,
-                    FtNotification::Status(FileTransferStatusInfo {
-                        message: "fixture refusal".into(),
-                        extra_message: None,
-                        status,
-                        client_file_transfer_id: 1,
-                    }),
+                let parsed = crate::core::command::parse_command(&cmd).unwrap();
+                let rc = parsed
+                    .params
+                    .get("return_code")
+                    .cloned()
+                    .unwrap_or_default();
+                let cftid = parsed
+                    .params
+                    .get("clientftfid")
+                    .cloned()
+                    .unwrap_or_default();
+                inner.lock().handle_command_lines(
+                    &format!(
+                        "error id=0 msg=ok return_code={rc}\n\
+                         notifystatusfiletransfer clientftfid={cftid} status={status} msg=fixture\\srefusal"
+                    ),
+                    &sender,
                 );
                 Ok(())
             })
         });
-        let error = client
-            .file_transfer_init_download(1, "/fixture", "")
-            .await
-            .unwrap_err();
-        assert!(matches!(error,Error::ServerError{id,..} if id==status.to_string()));
+        let error = crate::file::classic::init_file_download(
+            &client,
+            1,
+            "/fixture",
+            &FileDownloadOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::ServerError { code, .. } if code == status as u32
+        ));
     }
 }
 
 #[tokio::test]
 async fn batch3_file_browser_and_control_commands_end_to_end() {
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "files-bot".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     {
         let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
@@ -112,7 +82,7 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
     let inner_ref = Arc::clone(&client.inner);
     let sender = Arc::new(client.handler.lock().create_packet_sender());
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
+    client.set_test_line_sink(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
         let sender = Arc::clone(&sender);
@@ -138,8 +108,7 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
                 } else if path == "/" {
                     inner.handle_command_lines(
                         &format!(
-                            "notifyfilelist cid=999 path=\\/ name=wrong.txt size=1 datetime=1 type=1\n\
-                             notifyfilelist cid=5 path=\\/ name=docs size=0 datetime=1700000000 type=0|name=root.txt size=12 datetime=1700000000123 type=1\n\
+                            "notifyfilelist cid=5 path=\\/ name=docs size=0 datetime=1700000000 type=0|name=root.txt size=12 datetime=1700000000123 type=1\n\
                              error id=0 msg=ok return_code={rc}"
                         ),
                         &sender,
@@ -216,18 +185,18 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
         })
     });
 
-    // 1. list_files filters mismatched cid and falls back to [] on 1281.
-    let entries = client
-        .list_files(
-            5,
-            "/",
-            &FileOptions {
-                password: Some("pw".into()),
-                timeout_ms: None,
-            },
-        )
-        .await
-        .unwrap();
+    // 1. list_files falls back to [] on 1281.
+    let entries = crate::file::classic::list_files(
+        &client,
+        5,
+        "/",
+        &FileOptions {
+            password: Some("pw".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("list_files");
     assert_eq!(entries.len(), 2);
     assert!(entries[0].is_directory);
     assert_eq!(entries[0].name, "docs");
@@ -235,35 +204,34 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
     assert_eq!(entries[1].size, 12);
     assert_eq!(entries[1].modified_at_ms, Some(1_700_000_000_123));
     assert!(
-        client
-            .list_files(99, "/", &FileOptions::default())
+        crate::file::classic::list_files(&client, 99, "/", &FileOptions::default())
             .await
             .unwrap()
             .is_empty()
     );
 
     // 2. list_files_recursive respects DFS order, path joining, max_depth=2, and rejects 0.
-    let shallow = client
-        .list_files_recursive(
-            5,
-            "/",
-            &FileTreeOptions {
-                max_depth: Some(2),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let shallow = crate::file::classic::list_files_recursive(
+        &client,
+        5,
+        "/",
+        &FileTreeOptions {
+            max_depth: Some(2),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let shallow_paths: Vec<&str> = shallow.iter().map(|e| e.path.as_str()).collect();
     assert_eq!(
         shallow_paths,
         vec!["/docs", "/docs/sub", "/docs/a.md", "/root.txt"]
     );
 
-    let deep = client
-        .list_files_recursive(5, "/", &FileTreeOptions::default())
-        .await
-        .unwrap();
+    let deep =
+        crate::file::classic::list_files_recursive(&client, 5, "/", &FileTreeOptions::default())
+            .await
+            .unwrap();
     let deep_paths: Vec<&str> = deep.iter().map(|e| e.path.as_str()).collect();
     assert_eq!(
         deep_paths,
@@ -276,98 +244,86 @@ async fn batch3_file_browser_and_control_commands_end_to_end() {
         ]
     );
     assert!(
-        client
-            .list_files_recursive(
-                5,
-                "/",
-                &FileTreeOptions {
-                    max_depth: Some(0),
-                    ..Default::default()
-                },
-            )
-            .await
-            .is_err()
+        crate::file::classic::list_files_recursive(
+            &client,
+            5,
+            "/",
+            &FileTreeOptions {
+                max_depth: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .is_err()
     );
 
-    // 3. get_file_info & batch get_file_infos.
-    let single = client
-        .get_file_info(5, "root.txt", &FileOptions::default())
-        .await
-        .unwrap();
+    // 3. get_file_info strictly reads rows[0].
+    let single =
+        crate::file::classic::get_file_info(&client, 5, "root.txt", &FileOptions::default())
+            .await
+            .expect("get_file_info");
     assert_eq!(single.size, 12);
     assert_eq!(single.modified_at_ms, Some(1_700_000_000_123));
 
-    let batch = client
-        .get_file_infos(
-            5,
-            &["a.txt".into(), "/b.txt".into()],
-            &FileOptions::default(),
-        )
+    // 4. create_directory, rename_file (cross-channel), delete_file, stop_file_transfer, list_active_transfers.
+    crate::file::classic::create_directory(
+        &client,
+        5,
+        "dir",
+        &FileOptions {
+            password: Some("pw".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create_directory");
+    crate::file::classic::rename_file(
+        &client,
+        5,
+        "a.txt",
+        "b.txt",
+        &FileRenameOptions {
+            password: Some("srcpw".into()),
+            target_channel_id: Some(7),
+            target_channel_password: Some("dstpw".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("rename_file");
+    crate::file::classic::delete_file(
+        &client,
+        5,
+        &["a.txt".into(), "/b.txt".into()],
+        &FileOptions {
+            password: Some("pw".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("delete_file");
+    crate::file::classic::stop_file_transfer(
+        &client,
+        8,
+        &FileTransferStopOptions {
+            remove_partial_file: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("stop_file_transfer");
+    let active = crate::file::classic::list_active_transfers(&client, None)
         .await
         .unwrap();
-    assert_eq!(batch.len(), 2);
-    assert_eq!(batch[0].size, 10);
-    assert_eq!(batch[1].size, 20);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].server_file_transfer_id, 8);
+    assert_eq!(active[0].runtime_ms, 3000);
     assert!(
-        client
-            .get_file_infos(5, &[], &FileOptions::default())
+        crate::file::classic::list_active_transfers(&client, None)
             .await
             .unwrap()
             .is_empty()
     );
-
-    // 4. create_directory, rename_file (cross-channel), delete_file, stop_file_transfer, list_active_transfers.
-    client
-        .create_directory(
-            5,
-            "dir",
-            &FileOptions {
-                password: Some("pw".into()),
-                timeout_ms: None,
-            },
-        )
-        .await
-        .unwrap();
-    client
-        .rename_file(
-            5,
-            "a.txt",
-            "b.txt",
-            &FileRenameOptions {
-                password: Some("srcpw".into()),
-                target_channel_id: Some(7),
-                target_channel_password: Some("dstpw".into()),
-                timeout_ms: None,
-            },
-        )
-        .await
-        .unwrap();
-    client
-        .delete_file(
-            5,
-            &["a.txt".into(), "/b.txt".into()],
-            &FileOptions {
-                password: Some("pw".into()),
-                timeout_ms: None,
-            },
-        )
-        .await
-        .unwrap();
-    client
-        .stop_file_transfer(
-            8,
-            &FileTransferStopOptions {
-                remove_partial_file: true,
-                timeout_ms: None,
-            },
-        )
-        .await
-        .unwrap();
-    let active = client.list_active_transfers().await.unwrap();
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].server_file_transfer_id, 8);
-    assert_eq!(active[0].runtime_ms, 3000);
-    assert!(client.list_active_transfers().await.unwrap().is_empty());
 
     let log = sent.lock();
     assert!(
@@ -386,16 +342,17 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
     use tokio::net::TcpListener;
 
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "ft-bot".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     assert_eq!(client.address(), "127.0.0.1:9987");
     assert_eq!(client.remote_host(), None);
     // Disconnected client must not fall back to raw address() for file transfers.
     assert!(matches!(
-        crate::file::classic::transfer::resolve_transfer_host(&client, None, Some("0.0.0.0")),
+        crate::file::classic::transfer::resolve_transfer_host(&client, None),
         Err(Error::FileTransfer(_))
     ));
     {
@@ -432,7 +389,7 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
     let inner_ref = Arc::clone(&client.inner);
     let sender = Arc::new(client.handler.lock().create_packet_sender());
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
+    client.set_test_line_sink(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
         let sender = Arc::clone(&sender);
@@ -497,34 +454,34 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
     });
 
     // 1. One-stop resumed upload with auto-filled host & size verification.
-    client
-        .upload_file(
-            2,
-            "resume.txt",
-            b"hello world",
-            &crate::UploadFileOptions {
-                resume: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(up_server.await.unwrap(), b"up-key00 world");
+    crate::file::classic::upload_file(
+        &client,
+        2,
+        "resume.txt",
+        b"hello world".as_slice(),
+        &crate::UploadFileOptions {
+            resume: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("upload_file");
+    assert_eq!(up_server.await.expect("up_server"), b"up-key00 world");
 
     // 2. One-stop resumed download with auto-filled host.
-    let downloaded = client
-        .download_file(
-            2,
-            "resume.txt",
-            &crate::DownloadFileOptions {
-                seek_position: 4,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let downloaded = crate::file::classic::download_file(
+        &client,
+        2,
+        "resume.txt",
+        crate::DownloadFileOptions {
+            seek_position: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("download_file");
     assert_eq!(downloaded, b"o world");
-    dn_server.await.unwrap();
+    dn_server.await.expect("dn_server");
 
     // 3. Oversized download is rejected before dialing and sends ftstop cleanup (also verified via FileTransfer handle).
     let ft = crate::FileTransfer::new(
@@ -535,21 +492,21 @@ async fn batch3_one_stop_upload_download_resume_cleanup_and_host_backfill() {
         },
     );
     let err = ft
-        .download(2, "huge.bin", &crate::DownloadFileOptions::default())
+        .download(2, "huge.bin", crate::DownloadFileOptions::default())
         .await
         .expect_err("oversized download must fail");
     assert!(matches!(err, Error::FileTransfer(_)));
 
     // 4. Dial failure triggers best-effort ftstop cleanup.
-    let dial_err = client
-        .upload_file(
-            2,
-            "unreachable.bin",
-            b"hello world",
-            &crate::UploadFileOptions::default(),
-        )
-        .await
-        .expect_err("closed port must fail");
+    let dial_err = crate::file::classic::upload_file(
+        &client,
+        2,
+        "unreachable.bin",
+        b"hello world".as_slice(),
+        &crate::UploadFileOptions::default(),
+    )
+    .await
+    .expect_err("closed port must fail");
     assert!(matches!(dial_err, Error::FileTransfer(_)));
 
     let cmds = sent.lock();
@@ -569,11 +526,12 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
     use tokio::net::TcpListener;
 
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "media-bot".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     {
         let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
@@ -619,7 +577,7 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
     let icon_name_for_mock = expected_icon_name.clone();
     let avatar_name_for_mock = expected_avatar_stored.clone();
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
+    client.set_test_line_sink(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let inner_ref = Arc::clone(&inner_ref);
         let sender = Arc::clone(&sender);
@@ -700,66 +658,79 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
         })
     });
 
-    // 1. upload_icon (auto-host) + size cap refusal + download_icon (found & missing 2051 -> None) + remove_icon.
-    let too_big = client
-        .upload_icon(
-            icon_bytes,
-            &crate::AvatarTransferOptions {
-                max_size: Some(4),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("over max_size icon must be refused locally");
-    assert!(matches!(too_big, Error::FileTransfer(_)));
-
-    let uploaded_id = client
-        .upload_icon(icon_bytes, &crate::AvatarTransferOptions::default())
-        .await
-        .unwrap();
+    // 1. upload_icon (auto-host, max_size ignored on upload) + download_icon (found & missing 2051 -> None) + remove_icon.
+    let uploaded_id = crate::file::classic::upload_icon(
+        &client,
+        icon_bytes,
+        &crate::AvatarTransferOptions {
+            max_size: Some(4),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("upload_icon must not enforce max_size");
     assert_eq!(uploaded_id, expected_icon_id);
 
-    let fetched_icon = client
-        .download_icon(expected_icon_id, &crate::AvatarTransferOptions::default())
-        .await
-        .unwrap();
+    let fetched_icon = crate::file::classic::download_icon(
+        &client,
+        expected_icon_id,
+        &crate::AvatarTransferOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(fetched_icon.as_deref(), Some(icon_bytes.as_slice()));
     dn_task.await.unwrap();
 
     assert_eq!(
-        client
-            .download_icon(777, &crate::AvatarTransferOptions::default())
+        crate::file::classic::download_icon(&client, 777, &crate::AvatarTransferOptions::default())
             .await
             .unwrap(),
         None
     );
-    client.remove_icon(expected_icon_id).await.unwrap();
+    crate::file::classic::remove_icon(&client, expected_icon_id, None)
+        .await
+        .unwrap();
 
-    // 2. All 5 icon binding commands (set + clear).
-    client.set_server_icon(Some(3_009_859_579)).await.unwrap();
-    client
-        .set_channel_icon(2, Some(3_009_859_579))
+    // 2. All 5 icon binding commands (set + clear + explicit 0).
+    crate::core::api::set_server_icon(&client, Some(3_009_859_579), None)
         .await
         .unwrap();
-    client.set_channel_icon(2, None).await.unwrap();
-    client
-        .set_server_group_icon(6, Some(3_009_859_579))
+    crate::core::api::set_channel_icon(&client, 2, Some(3_009_859_579), None)
         .await
         .unwrap();
-    client.set_channel_group_icon(8, Some(42)).await.unwrap();
-    client
-        .set_client_icon(19, Some(3_009_859_579))
+    crate::core::api::set_channel_icon(&client, 2, None, None)
         .await
         .unwrap();
-    client.set_client_icon(19, Some(0)).await.unwrap();
+    crate::core::api::set_server_group_icon(&client, 6, Some(3_009_859_579), None)
+        .await
+        .unwrap();
+    crate::core::api::set_channel_group_icon(&client, 8, Some(42), None)
+        .await
+        .unwrap();
+    crate::core::api::set_client_icon(&client, 19, Some(3_009_859_579), None)
+        .await
+        .unwrap();
+    crate::core::api::set_client_icon(&client, 19, Some(0), None)
+        .await
+        .unwrap();
+    crate::core::api::set_client_icon(&client, 19, None, None)
+        .await
+        .unwrap();
 
     // 3. upload_avatar (auto-host + auto-uid) & remove_avatar (2054 -> false).
-    let md5 = client
-        .upload_avatar(avatar_bytes, &crate::AvatarTransferOptions::default())
-        .await
-        .unwrap();
+    let md5 = crate::file::classic::upload_avatar(
+        &client,
+        avatar_bytes,
+        &crate::AvatarTransferOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(md5.len(), 32);
-    assert!(!client.remove_avatar().await.unwrap());
+    assert!(
+        !crate::file::classic::remove_avatar(&client, None)
+            .await
+            .unwrap()
+    );
 
     let uploaded_payloads = up_task.await.unwrap();
     assert_eq!(&uploaded_payloads[0][8..], icon_bytes);
@@ -788,6 +759,9 @@ async fn batch3_icons_and_avatars_end_to_end_with_optional_host() {
     assert!(cmds.iter().any(|c| c.starts_with(
         "clientaddperm cldbid=19 permsid=i_icon_id permvalue=-1285107717 permskip=0"
     )));
+    assert!(cmds.iter().any(|c| {
+        c.starts_with("clientaddperm cldbid=19 permsid=i_icon_id permvalue=0 permskip=0")
+    }));
     assert!(
         cmds.iter()
             .any(|c| c.starts_with("clientdelperm cldbid=19 permsid=i_icon_id"))

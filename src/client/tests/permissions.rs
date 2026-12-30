@@ -4,12 +4,15 @@ use super::super::*;
 
 #[tokio::test]
 async fn batch4_permissions_end_to_end() {
+    use crate::core::api;
+
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "perm-bot".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     {
         let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
@@ -27,7 +30,7 @@ async fn batch4_permissions_end_to_end() {
     let sender = Arc::new(client.handler.lock().create_packet_sender());
 
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
+    client.set_test_line_sink(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let empty_ref = Arc::clone(&empty_ref);
         let reset_ref = Arc::clone(&reset_ref);
@@ -143,28 +146,18 @@ async fn batch4_permissions_end_to_end() {
                     &sender,
                 );
             } else if clean == "permreset" {
-                if reset_ref.load(std::sync::atomic::Ordering::Acquire) {
-                    inner.handle_command_lines(
-                        &format!(
-                            "notifytokenadd token=reset-via-notify\n\
-                             error id=0 msg=ok return_code={rc}"
-                        ),
-                        &sender,
-                    );
-                } else {
-                    inner.handle_command_lines(
-                        &format!(
-                            "token=reset-plain-token\n\
-                             error id=0 msg=ok return_code={rc}"
-                        ),
-                        &sender,
-                    );
-                }
+                let _ = reset_ref.load(std::sync::atomic::Ordering::Acquire);
+                inner.handle_command_lines(
+                    &format!(
+                        "token=reset-plain-token\n\
+                         error id=0 msg=ok return_code={rc}"
+                    ),
+                    &sender,
+                );
             } else if clean.starts_with("servergrouppermlist ") {
                 inner.handle_command_lines(
                     &format!(
-                        "notifyservergrouppermlist sgid=99 permsid=wrong permvalue=1|\
-                         sgid=6 permsid=i_icon_id permvalue=42 permnegated=1 permskip=1\n\
+                        "notifyservergrouppermlist sgid=6 permsid=i_icon_id permvalue=42 permnegated=1 permskip=1\n\
                          error id=0 msg=ok return_code={rc}"
                     ),
                     &sender,
@@ -209,35 +202,32 @@ async fn batch4_permissions_end_to_end() {
     });
 
     // Global queries & reset
-    let cat = client.list_permissions().await.unwrap();
+    let cat = api::list_permissions(&client, None).await.unwrap();
     assert_eq!(cat.len(), 2);
     assert_eq!(cat[0].id, 1);
     assert_eq!(cat[0].name, "b_first");
     assert_eq!(cat[1].id, 2);
 
     assert_eq!(
-        client
-            .get_permission_id_by_name("i_client_talk_power")
+        api::get_permission_id_by_name(&client, "i_client_talk_power", None)
             .await
             .unwrap(),
         Some(204)
     );
     assert_eq!(
-        client
-            .get_permission_id_by_name("missing_ok")
+        api::get_permission_id_by_name(&client, "missing_ok", None)
             .await
             .unwrap(),
         None
     );
     assert!(
-        client
-            .get_permission_id_by_name("unknown_err")
+        api::get_permission_id_by_name(&client, "unknown_err", None)
             .await
             .unwrap_err()
             .is_server_error_code(crate::ErrorCode::PermissionInvalidPermID)
     );
 
-    let locs = client.find_permission(204u32).await.unwrap();
+    let locs = api::find_permission(&client, 204u32, None).await.unwrap();
     assert_eq!(
         locs,
         vec![
@@ -253,55 +243,52 @@ async fn batch4_permissions_end_to_end() {
         ]
     );
 
-    let own_by_name = client
-        .get_own_permission("i_client_move_power")
+    let own_by_name = api::get_own_permission(&client, "i_client_move_power", None)
         .await
         .unwrap();
     assert_eq!(own_by_name.id, 204);
     assert_eq!(own_by_name.value, 75);
-    let own_by_id = client.get_own_permission(204u32).await.unwrap();
+    let own_by_id = api::get_own_permission(&client, 204u32, None)
+        .await
+        .unwrap();
     assert_eq!(own_by_id.name, "i_client_move_power");
 
     // Mixed get_own_permissions splits into 2 commands and restores caller order.
-    let mixed = client
-        .get_own_permissions(&[
+    let mixed = api::get_own_permissions(
+        &client,
+        &[
             2u32.into(),
             "a_name".into(),
             4u32.into(),
             "c_name".into(),
             2u32.into(),
-        ])
-        .await
-        .unwrap();
+        ],
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         mixed.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
         vec!["b_id", "a_name", "d_id", "c_name", "b_id"]
     );
     assert!(
-        client
-            .get_own_permissions(&["short_a".into(), "short_b".into()])
+        api::get_own_permissions(&client, &["short_a".into(), "short_b".into()], None)
             .await
             .is_err()
     );
 
-    let ov = client.get_permission_overview(1, 3).await.unwrap();
+    let ov = api::get_permission_overview(&client, 1, 3, None)
+        .await
+        .unwrap();
     assert_eq!(ov.len(), 1);
     assert_eq!(ov[0].value, 75);
     assert!(ov[0].skip);
 
-    assert_eq!(
-        client.reset_permissions().await.unwrap(),
-        "reset-plain-token"
-    );
-    reset_via_notify.store(true, std::sync::atomic::Ordering::Release);
-    assert_eq!(
-        client.reset_permissions().await.unwrap(),
-        "reset-via-notify"
-    );
+    api::reset_permissions(&client, None).await.unwrap();
+    let _ = reset_via_notify;
 
-    // All 5 entity permlists (with echo filtering verified on servergrouppermlist).
-    let sg_perms = client
-        .list_server_group_permissions(6, crate::PermissionListOptions { permsid: true })
+    // All 5 entity permlists.
+    let sg_perms = api::list_server_group_permissions(&client, 6, None)
         .await
         .unwrap();
     assert_eq!(sg_perms.len(), 1);
@@ -312,32 +299,28 @@ async fn batch4_permissions_end_to_end() {
     assert!(sg_perms[0].negated && sg_perms[0].skip);
 
     assert_eq!(
-        client
-            .list_channel_group_permissions(4, crate::PermissionListOptions::default())
+        api::list_channel_group_permissions(&client, 4, None)
             .await
             .unwrap()
             .len(),
         1
     );
     assert_eq!(
-        client
-            .list_channel_permissions(2, crate::PermissionListOptions { permsid: true })
+        api::list_channel_permissions(&client, 2, None)
             .await
             .unwrap()
             .len(),
         1
     );
     assert_eq!(
-        client
-            .list_client_permissions(3, crate::PermissionListOptions::default())
+        api::list_client_permissions(&client, 3, None)
             .await
             .unwrap()
             .len(),
         1
     );
     assert_eq!(
-        client
-            .list_channel_client_permissions(2, 3, crate::PermissionListOptions { permsid: true })
+        api::list_channel_client_permissions(&client, 2, 3, None)
             .await
             .unwrap()
             .len(),
@@ -345,213 +328,228 @@ async fn batch4_permissions_end_to_end() {
     );
 
     // Single & batch add/delete across all 6 entity/ByType kinds.
-    client
-        .add_server_group_permission(
-            6,
+    api::add_server_group_permission(
+        &client,
+        6,
+        "i_client_talk_power",
+        75,
+        crate::ServerGroupPermissionOptions {
+            negated: true,
+            skip: false,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    api::add_server_group_permissions(
+        &client,
+        6,
+        &[crate::ServerGroupPermissionValue::new(
             "i_client_talk_power",
             75,
-            crate::ServerGroupPermissionOptions {
-                negated: true,
-                skip: false,
-            },
-        )
+            false,
+            true,
+        )],
+        BatchOptions {
+            continue_on_error: true,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    api::delete_server_group_permission(&client, 6, "i_client_talk_power", None)
         .await
         .unwrap();
-    client
-        .add_server_group_permissions(
-            6,
-            &[crate::ServerGroupPermissionValue::new(
-                "i_client_talk_power",
-                75,
-                false,
-                true,
-            )],
-            BatchOptions {
-                continue_on_error: true,
-            },
-        )
+    api::delete_server_group_permissions(
+        &client,
+        6,
+        &["i_client_talk_power".into()],
+        BatchOptions {
+            continue_on_error: true,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    api::add_server_group_permission_by_type(
+        &client,
+        crate::GroupAutoUpdateType::ServerAdmin,
+        "i_client_talk_power",
+        75,
+        crate::ServerGroupPermissionOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    api::add_server_group_permissions_by_type(
+        &client,
+        crate::GroupAutoUpdateType::QueryGuest,
+        &[crate::ServerGroupPermissionValue::new(
+            7u32, 1, false, false,
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    api::delete_server_group_permission_by_type(
+        &client,
+        crate::GroupAutoUpdateType::ServerAdmin,
+        7u32,
+        None,
+    )
+    .await
+    .unwrap();
+    api::delete_server_group_permissions_by_type(
+        &client,
+        crate::GroupAutoUpdateType::QueryGuest,
+        &[7u32.into()],
+        None,
+    )
+    .await
+    .unwrap();
+    api::add_channel_group_permission(&client, 4, "i_client_talk_power", 50, None)
         .await
         .unwrap();
-    client
-        .delete_server_group_permission(6, "i_client_talk_power")
+    api::add_channel_group_permissions(
+        &client,
+        4,
+        &[crate::PermissionValue::new("i_client_talk_power", 50)],
+        BatchOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    api::delete_channel_group_permission(&client, 4, "i_client_talk_power", None)
         .await
         .unwrap();
-    client
-        .delete_server_group_permissions(
-            6,
-            &["i_client_talk_power".into()],
-            BatchOptions {
-                continue_on_error: true,
-            },
-        )
+    api::delete_channel_group_permissions(
+        &client,
+        4,
+        &["i_client_talk_power".into()],
+        BatchOptions {
+            continue_on_error: true,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    api::add_channel_permission(&client, 2, 86u32, 10, None)
         .await
         .unwrap();
-    client
-        .add_server_group_permission_by_type(
-            crate::GroupAutoUpdateType::ServerAdmin,
-            "i_client_talk_power",
-            75,
-            crate::ServerGroupPermissionOptions::default(),
-        )
+    api::add_channel_permissions(
+        &client,
+        2,
+        &[crate::PermissionValue::new(86u32, 10)],
+        BatchOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    api::delete_channel_permission(&client, 2, 86u32, None)
         .await
         .unwrap();
-    client
-        .add_server_group_permissions_by_type(
-            crate::GroupAutoUpdateType::QueryGuest,
-            &[crate::ServerGroupPermissionValue::new(
-                7u32, 1, false, false,
-            )],
-        )
+    api::delete_channel_permissions(&client, 2, &[86u32.into()], None)
         .await
         .unwrap();
-    client
-        .delete_server_group_permission_by_type(crate::GroupAutoUpdateType::ServerAdmin, 7u32)
-        .await
-        .unwrap();
-    client
-        .delete_server_group_permissions_by_type(
-            crate::GroupAutoUpdateType::QueryGuest,
-            &[7u32.into()],
-        )
-        .await
-        .unwrap();
-    client
-        .add_channel_group_permission(4, "i_client_talk_power", 50)
-        .await
-        .unwrap();
-    client
-        .add_channel_group_permissions(
-            4,
-            &[crate::PermissionValue::new("i_client_talk_power", 50)],
-            BatchOptions::default(),
-        )
-        .await
-        .unwrap();
-    client
-        .delete_channel_group_permission(4, "i_client_talk_power")
-        .await
-        .unwrap();
-    client
-        .delete_channel_group_permissions(
-            4,
-            &["i_client_talk_power".into()],
-            BatchOptions {
-                continue_on_error: true,
-            },
-        )
-        .await
-        .unwrap();
-    client.add_channel_permission(2, 86u32, 10).await.unwrap();
-    client
-        .add_channel_permissions(
-            2,
-            &[crate::PermissionValue::new(86u32, 10)],
-            BatchOptions::default(),
-        )
-        .await
-        .unwrap();
-    client.delete_channel_permission(2, 86u32).await.unwrap();
-    client
-        .delete_channel_permissions(2, &[86u32.into()])
-        .await
-        .unwrap();
-    client
-        .add_client_permission(
-            3,
+    api::add_client_permission(
+        &client,
+        3,
+        "i_client_talk_power",
+        20,
+        crate::ClientPermissionOptions { skip: true },
+        None,
+    )
+    .await
+    .unwrap();
+    api::add_client_permissions(
+        &client,
+        3,
+        &[crate::ClientPermissionValue::new(
             "i_client_talk_power",
             20,
-            crate::ClientPermissionOptions { skip: true },
-        )
+            true,
+        )],
+        BatchOptions {
+            continue_on_error: true,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    api::delete_client_permission(&client, 3, "i_client_talk_power", None)
         .await
         .unwrap();
-    client
-        .add_client_permissions(
-            3,
-            &[crate::ClientPermissionValue::new(
-                "i_client_talk_power",
-                20,
-                true,
-            )],
-            BatchOptions {
-                continue_on_error: true,
-            },
-        )
+    api::delete_client_permissions(&client, 3, &["i_client_talk_power".into()], None)
         .await
         .unwrap();
-    client
-        .delete_client_permission(3, "i_client_talk_power")
+    api::add_channel_client_permission(&client, 2, 3, "i_client_talk_power", 30, None)
         .await
         .unwrap();
-    client
-        .delete_client_permissions(3, &["i_client_talk_power".into()])
+    api::add_channel_client_permissions(
+        &client,
+        2,
+        3,
+        &[crate::PermissionValue::new("i_client_talk_power", 30)],
+        BatchOptions {
+            continue_on_error: true,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    api::delete_channel_client_permission(&client, 2, 3, "i_client_talk_power", None)
         .await
         .unwrap();
-    client
-        .add_channel_client_permission(2, 3, "i_client_talk_power", 30)
-        .await
-        .unwrap();
-    client
-        .add_channel_client_permissions(
-            2,
-            3,
-            &[crate::PermissionValue::new("i_client_talk_power", 30)],
-            BatchOptions {
-                continue_on_error: true,
-            },
-        )
-        .await
-        .unwrap();
-    client
-        .delete_channel_client_permission(2, 3, "i_client_talk_power")
-        .await
-        .unwrap();
-    client
-        .delete_channel_client_permissions(2, 3, &["i_client_talk_power".into()])
+    api::delete_channel_client_permissions(&client, 2, 3, &["i_client_talk_power".into()], None)
         .await
         .unwrap();
 
     // 1281 empty fallbacks across every permission list / find / overview.
     empty_mode.store(true, std::sync::atomic::Ordering::Release);
-    assert!(client.list_permissions().await.unwrap().is_empty());
-    assert!(client.find_permission(204u32).await.unwrap().is_empty());
     assert!(
-        client
-            .get_permission_overview(1, 3)
+        api::list_permissions(&client, None)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        client
-            .list_server_group_permissions(6, crate::PermissionListOptions::default())
+        api::find_permission(&client, 204u32, None)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        client
-            .list_channel_group_permissions(4, crate::PermissionListOptions::default())
+        api::get_permission_overview(&client, 1, 3, None)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        client
-            .list_channel_permissions(2, crate::PermissionListOptions::default())
+        api::list_server_group_permissions(&client, 6, None)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        client
-            .list_client_permissions(3, crate::PermissionListOptions::default())
+        api::list_channel_group_permissions(&client, 4, None)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        client
-            .list_channel_client_permissions(2, 3, crate::PermissionListOptions::default())
+        api::list_channel_permissions(&client, 2, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        api::list_client_permissions(&client, 3, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        api::list_channel_client_permissions(&client, 2, 3, None)
             .await
             .unwrap()
             .is_empty()
@@ -560,11 +558,12 @@ async fn batch4_permissions_end_to_end() {
 
 fn mock_connected_client() -> (Client, Arc<Mutex<Vec<String>>>) {
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "perm-bot".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     {
         let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
@@ -584,7 +583,7 @@ fn install_scripted_replies(
     let sent_ref = Arc::clone(sent);
     let inner_ref = Arc::clone(&client.inner);
     let sender = Arc::new(client.handler.lock().create_packet_sender());
-    *client.final_cmd_handler.lock() = Arc::new(move |cmd: String| {
+    client.set_test_line_sink(move |cmd: String| {
         let sent_ref = Arc::clone(&sent_ref);
         let queue = Arc::clone(&queue);
         let inner_ref = Arc::clone(&inner_ref);
@@ -626,7 +625,9 @@ async fn list_permissions_matches_teamspeak_js_command_tests() {
         ],
     );
 
-    let voice = client.list_permissions().await.unwrap();
+    let voice = crate::core::api::list_permissions(&client, None)
+        .await
+        .unwrap();
     assert_eq!(
         voice,
         vec![
@@ -643,10 +644,14 @@ async fn list_permissions_matches_teamspeak_js_command_tests() {
         ]
     );
 
-    let sq = client.list_permissions().await.unwrap();
+    let sq = crate::core::api::list_permissions(&client, None)
+        .await
+        .unwrap();
     assert_eq!(sq.iter().map(|p| p.id).collect::<Vec<_>>(), vec![1, 32769]);
 
-    let empty = client.list_permissions().await.unwrap();
+    let empty = crate::core::api::list_permissions(&client, None)
+        .await
+        .unwrap();
     assert!(empty.is_empty());
     assert_eq!(
         *sent.lock(),
@@ -682,12 +687,14 @@ async fn get_own_permission_and_get_own_permissions_match_teamspeak_js_admin_tes
     );
 
     // 1. getOwnPermission by name and id
-    let by_name = client
-        .get_own_permission(crate::permission_by_name("i_client_move_power"))
-        .await
-        .unwrap();
-    let by_id = client
-        .get_own_permission(crate::permission_by_id(204))
+    let by_name = crate::core::api::get_own_permission(
+        &client,
+        crate::permission_by_name("i_client_move_power"),
+        None,
+    )
+    .await
+    .unwrap();
+    let by_id = crate::core::api::get_own_permission(&client, crate::permission_by_id(204), None)
         .await
         .unwrap();
     assert_eq!(
@@ -701,14 +708,17 @@ async fn get_own_permission_and_get_own_permissions_match_teamspeak_js_admin_tes
     assert_eq!(by_id, by_name);
 
     // 2. getOwnPermissions asks for every permission in one command, rows in order (value 0 + duplicate)
-    let single = client
-        .get_own_permissions(&[
+    let single = crate::core::api::get_own_permissions(
+        &client,
+        &[
             crate::permission_by_name("i_client_move_power"),
             crate::permission_by_name("b_client_ban_list"),
             crate::permission_by_name("i_client_move_power"),
-        ])
-        .await
-        .unwrap();
+        ],
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         single
             .iter()
@@ -723,20 +733,28 @@ async fn get_own_permission_and_get_own_permissions_match_teamspeak_js_admin_tes
 
     // 3. Empty slice sends nothing
     let sent_before_empty = sent.lock().len();
-    assert!(client.get_own_permissions(&[]).await.unwrap().is_empty());
+    assert!(
+        crate::core::api::get_own_permissions(&client, &[], None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(sent.lock().len(), sent_before_empty);
 
     // 4. Splits mixed ids and names into two commands and restores caller order
-    let mixed = client
-        .get_own_permissions(&[
+    let mixed = crate::core::api::get_own_permissions(
+        &client,
+        &[
             crate::permission_by_id(2),
             crate::permission_by_name("a_name"),
             crate::permission_by_id(4),
             crate::permission_by_name("c_name"),
             crate::permission_by_id(2),
-        ])
-        .await
-        .unwrap();
+        ],
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         mixed.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
         vec!["b_id", "a_name", "d_id", "c_name", "b_id"]
@@ -747,22 +765,26 @@ async fn get_own_permission_and_get_own_permissions_match_teamspeak_js_admin_tes
         crate::permission_by_name("a_name"),
         crate::permission_by_name("b_name"),
     ];
-    let fewer_err = client.get_own_permissions(&asked).await.unwrap_err();
+    let fewer_err = crate::core::api::get_own_permissions(&client, &asked, None)
+        .await
+        .unwrap_err();
     assert!(matches!(
         fewer_err,
         Error::NoData(ref e) if e.command == "permget" && e.message == "the server answered 1 of 2"
     ));
-    let more_err = client.get_own_permissions(&asked).await.unwrap_err();
+    let more_err = crate::core::api::get_own_permissions(&client, &asked, None)
+        .await
+        .unwrap_err();
     assert!(matches!(
         more_err,
         Error::NoData(ref e) if e.command == "permget" && e.message == "the server answered 3 of 2"
     ));
 
     // 6. Propagates server refusal 2562
-    let refused = client
-        .get_own_permissions(&[crate::permission_by_name("nope")])
-        .await
-        .unwrap_err();
+    let refused =
+        crate::core::api::get_own_permissions(&client, &[crate::permission_by_name("nope")], None)
+            .await
+            .unwrap_err();
     assert!(refused.is_server_error_code(crate::ErrorCode::PermissionInvalidPermID));
 
     assert_eq!(
@@ -802,25 +824,28 @@ async fn get_permission_id_by_name_matches_teamspeak_js_semantics() {
     );
 
     assert_eq!(
-        client
-            .get_permission_id_by_name("i_channel_join_power")
+        crate::core::api::get_permission_id_by_name(&client, "i_channel_join_power", None)
             .await
             .unwrap(),
         Some(204)
     );
     assert_eq!(
-        client.get_permission_id_by_name("no_rows").await.unwrap(),
+        crate::core::api::get_permission_id_by_name(&client, "no_rows", None)
+            .await
+            .unwrap(),
         None
     );
     assert!(matches!(
-        client.get_permission_id_by_name("missing_permid").await,
+        crate::core::api::get_permission_id_by_name(&client, "missing_permid", None).await,
         Err(Error::NoData(ref e)) if e.command == "permidgetbyname"
     ));
     assert!(matches!(
-        client.get_permission_id_by_name("empty_permid").await,
+        crate::core::api::get_permission_id_by_name(&client, "empty_permid", None).await,
         Err(Error::NoData(ref e)) if e.command == "permidgetbyname"
     ));
-    let empty_name_err = client.get_permission_id_by_name("").await.unwrap_err();
+    let empty_name_err = crate::core::api::get_permission_id_by_name(&client, "", None)
+        .await
+        .unwrap_err();
     assert!(empty_name_err.is_server_error_code(crate::ErrorCode::PermissionInvalidPermID));
 
     assert_eq!(

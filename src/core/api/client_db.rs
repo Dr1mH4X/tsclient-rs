@@ -4,12 +4,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::Client;
-use crate::Error;
-use crate::ErrorCode;
-use crate::core::command::{build_command_ordered, build_command_owned};
+use crate::core::command::request::{CommandExecutor, CommandOptions, CommandRequest};
+use crate::core::command_name::CommandName;
+use crate::core::errors::{Error, ErrorCode, NoDataError};
 use crate::core::helpers;
-
-use super::{CMD_TIMEOUT_MS, QUERY_TIMEOUT_MS};
 
 /// Default page size for `iterate_client_database` (matches `teamspeak-js` `DEFAULT_PAGE_SIZE = 100`).
 pub const DEFAULT_CLIENT_DB_PAGE_SIZE: u64 = 100;
@@ -43,8 +41,6 @@ pub struct ClientDatabaseEntry {
     pub month_bytes_uploaded: Option<u64>,
     /// Downloaded bytes this month (`client_month_bytes_downloaded`), only on `clientdbinfo`.
     pub month_bytes_downloaded: Option<u64>,
-    /// Total record count reported by the server when `clientdblist` is called with `-count` (`count`).
-    pub total_count: Option<u64>,
 }
 
 /// `list_client_database` paging arguments (`clientdblist`).
@@ -58,8 +54,6 @@ pub struct ClientDatabasePageOptions {
     pub start: Option<u64>,
     /// Maximum entries per page (`duration`).
     pub limit: Option<u64>,
-    /// Whether to request the total count (`-count`).
-    pub count: bool,
 }
 
 /// Paging traversal config (aligned with `teamspeak-js` `PagingOptions`).
@@ -115,18 +109,18 @@ pub struct CustomPropertyMatch {
     pub value: String,
 }
 
-// ---- Parsing & command builders --------------------------------------------
+// ---- Parsing & request builders --------------------------------------------
 
 pub(crate) fn parse_database_entry(row: &HashMap<String, String>) -> ClientDatabaseEntry {
     let get = |k: &str| row.get(k).map(String::as_str).unwrap_or("");
-    let opt_u64 = |k: &str| row.get(k).map(|s| helpers::parse_u64_num(s));
+    let opt_u64 = |k: &str| row.get(k).map(|s| helpers::parse_js_u64_num(s));
     ClientDatabaseEntry {
         database_id: helpers::parse_u64(get("cldbid")),
         uid: get("client_unique_identifier").to_string(),
         nickname: get("client_nickname").to_string(),
         created_at_ms: crate::client::view::parse_timestamp_ms(get("client_created")),
         last_connected_at_ms: crate::client::view::parse_timestamp_ms(get("client_lastconnected")),
-        total_connections: helpers::parse_u64_num(get("client_totalconnections")),
+        total_connections: helpers::parse_js_u64_num(get("client_totalconnections")),
         description: get("client_description").to_string(),
         last_ip: get("client_lastip").to_string(),
         login_name: row.get("client_login_name").cloned(),
@@ -135,34 +129,30 @@ pub(crate) fn parse_database_entry(row: &HashMap<String, String>) -> ClientDatab
         total_bytes_downloaded: opt_u64("client_total_bytes_downloaded"),
         month_bytes_uploaded: opt_u64("client_month_bytes_uploaded"),
         month_bytes_downloaded: opt_u64("client_month_bytes_downloaded"),
-        total_count: opt_u64("count"),
     }
 }
 
-pub(crate) fn build_list_client_database_command(options: ClientDatabasePageOptions) -> String {
-    let mut params: Vec<(String, String)> = Vec::new();
+pub(crate) fn build_list_client_database_request(
+    options: ClientDatabasePageOptions,
+) -> CommandRequest {
+    let mut req = CommandRequest::named(CommandName::ClientDBList);
     if let Some(start) = options.start {
-        params.push(("start".into(), start.to_string()));
+        req = req.param("start", start);
     }
     if let Some(limit) = options.limit {
-        params.push(("duration".into(), limit.to_string()));
+        req = req.param("duration", limit);
     }
-    if options.count {
-        params.push(("-count".into(), String::new()));
-    }
-    build_command_owned("clientdblist", &params)
+    req
 }
 
 /// Read one page of offline client database records (`clientdblist`); 1281 returns an empty list.
-pub async fn list_client_database(
-    client: &Client,
+pub async fn list_client_database<C: CommandExecutor + ?Sized>(
+    client: &C,
     options: ClientDatabasePageOptions,
+    command_options: Option<&CommandOptions>,
 ) -> Result<Vec<ClientDatabaseEntry>, Error> {
-    let cmd = build_list_client_database_command(options);
-    let rows = match client
-        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
-        .await
-    {
+    let req = build_list_client_database_request(options);
+    let rows = match client.send(req, command_options.cloned()).await {
         Ok(rows) => rows,
         Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
             return Ok(Vec::new());
@@ -176,9 +166,10 @@ pub async fn list_client_database(
 /// - stop on server error 1281 (empty result) or an empty page;
 /// - stop when the server returns a shorter page (a short first page alone does not stop it, so server-side cap truncation still works);
 /// - stop when the next page's first `database_id` is not greater than the previous page's last, which protects against a server that ignores `start`.
-pub struct ClientDatabasePager<'a> {
-    client: &'a Client,
+pub struct ClientDatabasePager<'a, C: CommandExecutor + ?Sized = Client> {
+    client: &'a C,
     page_size: u64,
+    command_options: Option<CommandOptions>,
     start: u64,
     full_page: usize,
     last_db_id: Option<u64>,
@@ -186,8 +177,12 @@ pub struct ClientDatabasePager<'a> {
     buffered: VecDeque<ClientDatabaseEntry>,
 }
 
-impl<'a> ClientDatabasePager<'a> {
-    pub(crate) fn new(client: &'a Client, options: PagingOptions) -> Result<Self, Error> {
+impl<'a, C: CommandExecutor + ?Sized> ClientDatabasePager<'a, C> {
+    pub(crate) fn new(
+        client: &'a C,
+        options: PagingOptions,
+        command_options: Option<&CommandOptions>,
+    ) -> Result<Self, Error> {
         if options.page_size == 0 {
             return Err(Error::Teamspeak(
                 "a page size must be a positive integer".into(),
@@ -196,6 +191,7 @@ impl<'a> ClientDatabasePager<'a> {
         Ok(Self {
             client,
             page_size: options.page_size,
+            command_options: command_options.cloned(),
             start: 0,
             full_page: 0,
             last_db_id: None,
@@ -214,8 +210,8 @@ impl<'a> ClientDatabasePager<'a> {
             ClientDatabasePageOptions {
                 start: Some(self.start),
                 limit: Some(self.page_size),
-                count: false,
             },
+            self.command_options.as_ref(),
         )
         .await?;
         if entries.is_empty() {
@@ -260,41 +256,28 @@ impl<'a> ClientDatabasePager<'a> {
 }
 
 /// Create an offline client database pager (aligned with upstream `iterateClientDatabase`); `page_size == 0` errors immediately.
-pub fn iterate_client_database<'a>(
-    client: &'a Client,
+pub fn iterate_client_database<'a, C: CommandExecutor + ?Sized>(
+    client: &'a C,
     options: PagingOptions,
-) -> Result<ClientDatabasePager<'a>, Error> {
-    ClientDatabasePager::new(client, options)
+    command_options: Option<&CommandOptions>,
+) -> Result<ClientDatabasePager<'a, C>, Error> {
+    ClientDatabasePager::new(client, options, command_options)
 }
 
-/// Convenience helper that reads every offline client database record (drives [`iterate_client_database`]).
-pub async fn list_all_client_database(
-    client: &Client,
-    options: PagingOptions,
-) -> Result<Vec<ClientDatabaseEntry>, Error> {
-    iterate_client_database(client, options)?
-        .collect_all()
-        .await
+pub(crate) fn build_find_client_database_request(pattern: &str, by_uid: bool) -> CommandRequest {
+    CommandRequest::named(CommandName::ClientDBFind)
+        .param("pattern", pattern)
+        .flag("-uid", by_uid)
 }
 
-pub(crate) fn build_find_client_database_command(pattern: &str, by_uid: bool) -> String {
-    if by_uid {
-        build_command_ordered("clientdbfind", &[("pattern", pattern), ("-uid", "")])
-    } else {
-        build_command_ordered("clientdbfind", &[("pattern", pattern)])
-    }
-}
-
-async fn find_client_database_inner(
-    client: &Client,
+async fn find_client_database_inner<C: CommandExecutor + ?Sized>(
+    client: &C,
     pattern: &str,
     by_uid: bool,
+    options: Option<&CommandOptions>,
 ) -> Result<Vec<u64>, Error> {
-    let cmd = build_find_client_database_command(pattern, by_uid);
-    let rows = match client
-        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
-        .await
-    {
+    let req = build_find_client_database_request(pattern, by_uid);
+    let rows = match client.send(req, options.cloned()).await {
         Ok(rows) => rows,
         Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
             return Ok(Vec::new());
@@ -308,117 +291,103 @@ async fn find_client_database_inner(
 }
 
 /// Find offline client `cldbid`s by nickname wildcard (SQL `%`) (`clientdbfind`); 1281 returns an empty list.
-pub async fn find_client_database(client: &Client, pattern: &str) -> Result<Vec<u64>, Error> {
-    find_client_database_inner(client, pattern, false).await
+pub async fn find_client_database<C: CommandExecutor + ?Sized>(
+    client: &C,
+    pattern: &str,
+    options: Option<&CommandOptions>,
+) -> Result<Vec<u64>, Error> {
+    find_client_database_inner(client, pattern, false, options).await
 }
 
 /// Find offline client `cldbid`s by UID wildcard (SQL `LIKE`, `-uid`) (`clientdbfind -uid`); 1281 returns an empty list.
-pub async fn find_client_database_by_uid(
-    client: &Client,
+pub async fn find_client_database_by_uid<C: CommandExecutor + ?Sized>(
+    client: &C,
     pattern: &str,
+    options: Option<&CommandOptions>,
 ) -> Result<Vec<u64>, Error> {
-    find_client_database_inner(client, pattern, true).await
-}
-
-pub(crate) fn build_get_client_database_info_command(client_db_id: u64) -> String {
-    build_command_ordered("clientdbinfo", &[("cldbid", &client_db_id.to_string())])
+    find_client_database_inner(client, pattern, true, options).await
 }
 
 /// Read the full database record for one offline client (`clientdbinfo`).
-pub async fn get_client_database_info(
-    client: &Client,
+pub async fn get_client_database_info<C: CommandExecutor + ?Sized>(
+    client: &C,
     client_db_id: u64,
+    options: Option<&CommandOptions>,
 ) -> Result<ClientDatabaseEntry, Error> {
-    let cmd = build_get_client_database_info_command(client_db_id);
-    let rows = client
-        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
-        .await?;
+    let req = CommandRequest::named(CommandName::ClientDBInfo).param("cldbid", client_db_id);
+    let rows = client.send(req, options.cloned()).await?;
     let first = rows
         .first()
-        .ok_or_else(|| Error::NoData(crate::core::errors::NoDataError::new("clientdbinfo")))?;
+        .ok_or_else(|| Error::NoData(NoDataError::new("clientdbinfo")))?;
     let mut entry = parse_database_entry(first);
     entry.database_id = client_db_id;
     Ok(entry)
 }
 
-pub(crate) fn build_edit_client_database_command(
+pub(crate) fn build_edit_client_database_request(
     client_db_id: u64,
     edit: &ClientDatabaseEditOptions,
-) -> String {
-    let mut params = vec![("cldbid".into(), client_db_id.to_string())];
+) -> CommandRequest {
+    let mut req = CommandRequest::named(CommandName::ClientDBEdit).param("cldbid", client_db_id);
     if let Some(ref desc) = edit.description {
-        params.push(("client_description".into(), desc.clone()));
+        req = req.param("client_description", desc.as_str());
     }
-    build_command_owned("clientdbedit", &params)
+    req
 }
 
 /// Edit an offline client database record (`clientdbedit`).
-pub async fn edit_client_database(
-    client: &Client,
+pub async fn edit_client_database<C: CommandExecutor + ?Sized>(
+    client: &C,
     client_db_id: u64,
     edit: &ClientDatabaseEditOptions,
+    options: Option<&CommandOptions>,
 ) -> Result<(), Error> {
-    let cmd = build_edit_client_database_command(client_db_id, edit);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
-}
-
-pub(crate) fn build_delete_client_database_command(client_db_id: u64) -> String {
-    build_command_ordered("clientdbdelete", &[("cldbid", &client_db_id.to_string())])
+    let req = build_edit_client_database_request(client_db_id, edit);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 /// Permanently delete an offline client database record (`clientdbdelete`).
-pub async fn delete_client_database(client: &Client, client_db_id: u64) -> Result<(), Error> {
-    let cmd = build_delete_client_database_command(client_db_id);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
+pub async fn delete_client_database<C: CommandExecutor + ?Sized>(
+    client: &C,
+    client_db_id: u64,
+    options: Option<&CommandOptions>,
+) -> Result<(), Error> {
+    let req = CommandRequest::named(CommandName::ClientDBDelete).param("cldbid", client_db_id);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 // ---- Custom properties -----------------------------------------------------
 
-pub(crate) fn build_set_custom_property_command(
-    client_db_id: u64,
-    ident: &str,
-    value: &str,
-) -> String {
-    build_command_ordered(
-        "customset",
-        &[
-            ("cldbid", &client_db_id.to_string()),
-            ("ident", ident),
-            ("value", value),
-        ],
-    )
-}
-
 /// Set or overwrite client custom properties (`customset`).
-pub async fn set_custom_property(
-    client: &Client,
+pub async fn set_custom_property<C: CommandExecutor + ?Sized>(
+    client: &C,
     client_db_id: u64,
     ident: &str,
     value: &str,
+    options: Option<&CommandOptions>,
 ) -> Result<(), Error> {
-    let cmd = build_set_custom_property_command(client_db_id, ident, value);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
-}
-
-pub(crate) fn build_delete_custom_property_command(client_db_id: u64, ident: &str) -> String {
-    build_command_ordered(
-        "customdelete",
-        &[("cldbid", &client_db_id.to_string()), ("ident", ident)],
-    )
+    let req = CommandRequest::named(CommandName::CustomSet)
+        .param("cldbid", client_db_id)
+        .param("ident", ident)
+        .param("value", value);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 /// Delete client custom properties (`customdelete`).
-pub async fn delete_custom_property(
-    client: &Client,
+pub async fn delete_custom_property<C: CommandExecutor + ?Sized>(
+    client: &C,
     client_db_id: u64,
     ident: &str,
+    options: Option<&CommandOptions>,
 ) -> Result<(), Error> {
-    let cmd = build_delete_custom_property_command(client_db_id, ident);
-    client.exec_command(&cmd, CMD_TIMEOUT_MS).await
-}
-
-pub(crate) fn build_get_custom_properties_command(client_db_id: u64) -> String {
-    build_command_ordered("custominfo", &[("cldbid", &client_db_id.to_string())])
+    let req = CommandRequest::named(CommandName::CustomDelete)
+        .param("cldbid", client_db_id)
+        .param("ident", ident);
+    client.send(req, options.cloned()).await?;
+    Ok(())
 }
 
 pub(crate) fn parse_custom_properties(rows: &[HashMap<String, String>]) -> Vec<CustomProperty> {
@@ -431,15 +400,13 @@ pub(crate) fn parse_custom_properties(rows: &[HashMap<String, String>]) -> Vec<C
 }
 
 /// Read all custom properties of a client (`custominfo`); the server reports 512 or 1281 when there are none, both mapped to `Ok(vec![])`.
-pub async fn get_custom_properties(
-    client: &Client,
+pub async fn list_custom_properties<C: CommandExecutor + ?Sized>(
+    client: &C,
     client_db_id: u64,
+    options: Option<&CommandOptions>,
 ) -> Result<Vec<CustomProperty>, Error> {
-    let cmd = build_get_custom_properties_command(client_db_id);
-    let rows = match client
-        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
-        .await
-    {
+    let req = CommandRequest::named(CommandName::CustomInfo).param("cldbid", client_db_id);
+    let rows = match client.send(req, options.cloned()).await {
         Ok(rows) => rows,
         Err(err)
             if err.is_server_error_code(ErrorCode::DatabaseEmptyResult)
@@ -450,18 +417,6 @@ pub async fn get_custom_properties(
         Err(err) => return Err(err),
     };
     Ok(parse_custom_properties(&rows))
-}
-
-/// Upstream-aligned alias of [`get_custom_properties`] (JS `listCustomProperties`).
-pub async fn list_custom_properties(
-    client: &Client,
-    client_db_id: u64,
-) -> Result<Vec<CustomProperty>, Error> {
-    get_custom_properties(client, client_db_id).await
-}
-
-pub(crate) fn build_find_custom_property_command(ident: &str, pattern: &str) -> String {
-    build_command_ordered("customsearch", &[("ident", ident), ("pattern", pattern)])
 }
 
 pub(crate) fn parse_custom_property_matches(
@@ -477,16 +432,16 @@ pub(crate) fn parse_custom_property_matches(
 }
 
 /// Search all client custom properties by key `ident` and value wildcard `pattern` (`customsearch`); 1281 returns an empty list.
-pub async fn find_custom_property(
-    client: &Client,
+pub async fn find_custom_property<C: CommandExecutor + ?Sized>(
+    client: &C,
     ident: &str,
     pattern: &str,
+    options: Option<&CommandOptions>,
 ) -> Result<Vec<CustomPropertyMatch>, Error> {
-    let cmd = build_find_custom_property_command(ident, pattern);
-    let rows = match client
-        .exec_command_with_response(&cmd, QUERY_TIMEOUT_MS)
-        .await
-    {
+    let req = CommandRequest::named(CommandName::CustomSearch)
+        .param("ident", ident)
+        .param("pattern", pattern);
+    let rows = match client.send(req, options.cloned()).await {
         Ok(rows) => rows,
         Err(err) if err.is_server_error_code(ErrorCode::DatabaseEmptyResult) => {
             return Ok(Vec::new());
@@ -499,6 +454,67 @@ pub async fn find_custom_property(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::command::encode_request;
+    use std::sync::Mutex;
+
+    type MockReply = Result<Vec<HashMap<String, String>>, Error>;
+
+    struct FakeExec {
+        lines: Mutex<Vec<String>>,
+        options: Mutex<Vec<Option<CommandOptions>>>,
+        responses: Mutex<VecDeque<MockReply>>,
+    }
+
+    impl FakeExec {
+        fn with_responses(
+            responses: impl IntoIterator<Item = Result<Vec<HashMap<String, String>>, Error>>,
+        ) -> Self {
+            Self {
+                lines: Mutex::new(Vec::new()),
+                options: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses.into_iter().collect()),
+            }
+        }
+
+        fn ok_empty() -> Self {
+            Self::with_responses([])
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.lines.lock().expect("lines lock").clone()
+        }
+
+        fn last_line(&self) -> String {
+            self.lines
+                .lock()
+                .expect("lines lock")
+                .last()
+                .cloned()
+                .expect("at least one command sent")
+        }
+
+        fn options(&self) -> Vec<Option<CommandOptions>> {
+            self.options.lock().expect("options lock").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CommandExecutor for FakeExec {
+        async fn send(
+            &self,
+            request: CommandRequest,
+            options: Option<CommandOptions>,
+        ) -> Result<Vec<HashMap<String, String>>, Error> {
+            let line = encode_request(&request, helpers::hash_password)?;
+            self.lines.lock().expect("lines lock").push(line);
+            self.options.lock().expect("options lock").push(options);
+            self.responses
+                .lock()
+                .expect("responses lock")
+                .pop_front()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        }
+    }
 
     fn row(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -507,71 +523,205 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn client_db_command_encoding_and_row_parsing() {
-        assert_eq!(
-            build_list_client_database_command(ClientDatabasePageOptions::default()),
-            "clientdblist"
-        );
-        assert_eq!(
-            build_list_client_database_command(ClientDatabasePageOptions {
+    fn page(ids: &[u64]) -> Vec<HashMap<String, String>> {
+        ids.iter()
+            .map(|id| {
+                row(&[
+                    ("cldbid", &id.to_string()),
+                    ("client_nickname", &format!("c{id}")),
+                ])
+            })
+            .collect()
+    }
+
+    fn server_error(code: ErrorCode) -> Error {
+        Error::ServerError {
+            code: code.code(),
+            server_message: "refused".into(),
+            extra_message: None,
+            failed_permission_id: None,
+            failed_permission: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn list_client_database_never_sends_count_and_parses_entries() {
+        let exec = FakeExec::with_responses([
+            Ok(vec![row(&[
+                ("cldbid", "3"),
+                ("client_login_name", "svc"),
+                ("client_nickname", "admin"),
+            ])]),
+            Ok(Vec::new()),
+            Err(server_error(ErrorCode::DatabaseEmptyResult)),
+        ]);
+
+        let list_entries = list_client_database(&exec, ClientDatabasePageOptions::default(), None)
+            .await
+            .expect("default list_client_database");
+        assert_eq!(exec.last_line(), "clientdblist");
+        assert!(!exec.last_line().contains("-count"));
+        assert_eq!(list_entries.len(), 1);
+        assert_eq!(list_entries[0].database_id, 3);
+        assert_eq!(list_entries[0].login_name.as_deref(), Some("svc"));
+        assert_eq!(list_entries[0].avatar_hash, None);
+        assert_eq!(list_entries[0].total_bytes_uploaded, None);
+
+        list_client_database(
+            &exec,
+            ClientDatabasePageOptions {
                 start: Some(10),
                 limit: Some(50),
-                count: true,
-            }),
-            "clientdblist start=10 duration=50 -count"
+            },
+            None,
+        )
+        .await
+        .expect("paged list_client_database");
+        assert_eq!(exec.last_line(), "clientdblist start=10 duration=50");
+        assert!(!exec.last_line().contains("-count"));
+
+        assert!(
+            list_client_database(&exec, ClientDatabasePageOptions::default(), None)
+                .await
+                .expect("1281 -> empty")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn iterate_client_database_walks_pages_and_forwards_command_options() {
+        let empty = FakeExec::ok_empty();
+        assert!(iterate_client_database(&empty, PagingOptions { page_size: 0 }, None).is_err());
+
+        // Stops on 1281 and forwards CommandOptions to every page.
+        let exec = FakeExec::with_responses([
+            Ok(page(&[1, 2])),
+            Ok(page(&[3, 4])),
+            Err(server_error(ErrorCode::DatabaseEmptyResult)),
+        ]);
+        let cmd_opts = CommandOptions {
+            timeout_ms: Some(1234),
+            ..CommandOptions::default()
+        };
+        let ids: Vec<u64> =
+            iterate_client_database(&exec, PagingOptions { page_size: 2 }, Some(&cmd_opts))
+                .expect("valid pager")
+                .collect_all()
+                .await
+                .expect("collect pages")
+                .into_iter()
+                .map(|e| e.database_id)
+                .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        assert_eq!(
+            exec.lines(),
+            vec![
+                "clientdblist start=0 duration=2",
+                "clientdblist start=2 duration=2",
+                "clientdblist start=4 duration=2",
+            ]
         );
         assert_eq!(
-            build_find_client_database_command("Alice%", false),
-            "clientdbfind pattern=Alice%"
-        );
-        assert_eq!(
-            build_find_client_database_command("Q/vfU/I2Vc%", true),
-            "clientdbfind pattern=Q\\/vfU\\/I2Vc% -uid"
-        );
-        assert_eq!(
-            build_get_client_database_info_command(14),
-            "clientdbinfo cldbid=14"
-        );
-        assert_eq!(
-            build_edit_client_database_command(
-                14,
-                &ClientDatabaseEditOptions {
-                    description: Some("VIP member".into()),
-                }
-            ),
-            "clientdbedit cldbid=14 client_description=VIP\\smember"
-        );
-        assert_eq!(
-            build_edit_client_database_command(
-                14,
-                &ClientDatabaseEditOptions {
-                    description: Some(String::new()),
-                }
-            ),
-            "clientdbedit cldbid=14 client_description="
-        );
-        assert_eq!(
-            build_delete_client_database_command(14),
-            "clientdbdelete cldbid=14"
+            exec.options()
+                .iter()
+                .map(|o| o.as_ref().and_then(|c| c.timeout_ms))
+                .collect::<Vec<_>>(),
+            vec![Some(1234), Some(1234), Some(1234)]
         );
 
-        // Info row: avatar hash & traffic totals present; login_name absent.
-        let info = parse_database_entry(&row(&[
-            ("cldbid", "14"),
-            ("client_unique_identifier", "uid14="),
-            ("client_nickname", "Bob"),
-            ("client_created", "1700000000"),
-            ("client_lastconnected", "1700003600"),
-            ("client_totalconnections", "7"),
-            ("client_description", "desc"),
-            ("client_lastip", "10.0.0.2"),
-            ("client_flag_avatar", "d41d8cd98f00b204e9800998ecf8427e"),
-            ("client_total_bytes_uploaded", "10"),
-            ("client_total_bytes_downloaded", "20"),
-            ("client_month_bytes_uploaded", "3"),
-            ("client_month_bytes_downloaded", "4"),
-        ]));
+        // Short first page asks again (handles server-side page capping), stops on shorter subsequent page.
+        let capped =
+            FakeExec::with_responses([Ok(page(&[1, 2])), Ok(page(&[3, 4])), Ok(page(&[5]))]);
+        let capped_ids: Vec<u64> = iterate_client_database(&capped, PagingOptions::default(), None)
+            .expect("capped pager")
+            .collect_all()
+            .await
+            .expect("collect capped")
+            .into_iter()
+            .map(|e| e.database_id)
+            .collect();
+        assert_eq!(capped_ids, vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            capped.lines(),
+            vec![
+                "clientdblist start=0 duration=100",
+                "clientdblist start=2 duration=100",
+                "clientdblist start=4 duration=100",
+            ]
+        );
+
+        // Stagnant start protection stops when next page does not advance database_id.
+        let stagnant = FakeExec::with_responses([Ok(page(&[1, 2])), Ok(page(&[1, 2]))]);
+        let stagnant_ids: Vec<u64> =
+            iterate_client_database(&stagnant, PagingOptions { page_size: 2 }, None)
+                .expect("stagnant pager")
+                .collect_all()
+                .await
+                .expect("collect stagnant")
+                .into_iter()
+                .map(|e| e.database_id)
+                .collect();
+        assert_eq!(stagnant_ids, vec![1, 2]);
+        assert_eq!(stagnant.lines().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn client_db_find_info_edit_delete_encode_and_parse_wire_format() {
+        let exec = FakeExec::with_responses([
+            Ok(vec![row(&[("cldbid", "11")]), row(&[("cldbid", "12")])]),
+            Ok(vec![row(&[("cldbid", "14")])]),
+            Err(server_error(ErrorCode::DatabaseEmptyResult)),
+            Ok(vec![row(&[
+                ("cldbid", "0"),
+                ("client_unique_identifier", "uid14="),
+                ("client_nickname", "Bob"),
+                ("client_created", "1700000000"),
+                ("client_lastconnected", "1700003600"),
+                ("client_totalconnections", "7"),
+                ("client_description", "desc"),
+                ("client_lastip", "10.0.0.2"),
+                ("client_flag_avatar", "d41d8cd98f00b204e9800998ecf8427e"),
+                ("client_total_bytes_uploaded", "10"),
+                ("client_total_bytes_downloaded", "20"),
+                ("client_month_bytes_uploaded", "3"),
+                ("client_month_bytes_downloaded", "4"),
+            ])]),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+        ]);
+
+        assert_eq!(
+            find_client_database(&exec, "Alice%", None)
+                .await
+                .expect("find_client_database"),
+            vec![11, 12]
+        );
+        assert_eq!(exec.last_line(), "clientdbfind pattern=Alice%");
+
+        assert_eq!(
+            find_client_database_by_uid(&exec, "Q/vfU/I2Vc%", None)
+                .await
+                .expect("find_client_database_by_uid"),
+            vec![14]
+        );
+        assert_eq!(
+            exec.last_line(),
+            "clientdbfind pattern=Q\\/vfU\\/I2Vc% -uid"
+        );
+
+        assert!(
+            find_client_database(&exec, "nobody", None)
+                .await
+                .expect("1281 -> empty")
+                .is_empty()
+        );
+
+        let info = get_client_database_info(&exec, 14, None)
+            .await
+            .expect("get_client_database_info");
+        assert_eq!(exec.last_line(), "clientdbinfo cldbid=14");
         assert_eq!(info.database_id, 14);
         assert_eq!(info.created_at_ms, Some(1_700_000_000_000));
         assert_eq!(info.last_connected_at_ms, Some(1_700_003_600_000));
@@ -586,43 +736,87 @@ mod tests {
         assert_eq!(info.month_bytes_uploaded, Some(3));
         assert_eq!(info.month_bytes_downloaded, Some(4));
 
-        // List row: login_name & count present; info-only fields remain None.
-        let list_entry = parse_database_entry(&row(&[
-            ("cldbid", "3"),
-            ("client_login_name", "svc"),
-            ("client_nickname", "admin"),
-            ("count", "42"),
-        ]));
-        assert_eq!(list_entry.login_name.as_deref(), Some("svc"));
-        assert_eq!(list_entry.total_count, Some(42));
-        assert_eq!(list_entry.avatar_hash, None);
-        assert_eq!(list_entry.total_bytes_uploaded, None);
+        assert!(matches!(
+            get_client_database_info(&exec, 14, None).await,
+            Err(Error::NoData(_))
+        ));
+
+        edit_client_database(
+            &exec,
+            14,
+            &ClientDatabaseEditOptions {
+                description: Some("VIP member".into()),
+            },
+            None,
+        )
+        .await
+        .expect("edit_client_database");
+        assert_eq!(
+            exec.last_line(),
+            "clientdbedit cldbid=14 client_description=VIP\\smember"
+        );
+
+        edit_client_database(
+            &exec,
+            14,
+            &ClientDatabaseEditOptions {
+                description: Some(String::new()),
+            },
+            None,
+        )
+        .await
+        .expect("edit_client_database clear");
+        assert_eq!(
+            exec.last_line(),
+            "clientdbedit cldbid=14 client_description="
+        );
+
+        delete_client_database(&exec, 14, None)
+            .await
+            .expect("delete_client_database");
+        assert_eq!(exec.last_line(), "clientdbdelete cldbid=14");
     }
 
-    #[test]
-    fn custom_property_command_encoding_and_parsing() {
-        assert_eq!(
-            build_set_custom_property_command(8, "forum_nickname", "John Doe"),
-            "customset cldbid=8 ident=forum_nickname value=John\\sDoe"
-        );
-        assert_eq!(
-            build_delete_custom_property_command(8, "forum_nickname"),
-            "customdelete cldbid=8 ident=forum_nickname"
-        );
-        assert_eq!(
-            build_get_custom_properties_command(8),
-            "custominfo cldbid=8"
-        );
-        assert_eq!(
-            build_find_custom_property_command("forum_nickname", "%Doe%"),
-            "customsearch ident=forum_nickname pattern=%Doe%"
-        );
-
-        assert_eq!(
-            parse_custom_properties(&[
+    #[tokio::test]
+    async fn custom_property_apis_encode_parse_and_handle_empty_errors() {
+        let exec = FakeExec::with_responses([
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(vec![
                 row(&[("cldbid", "1"), ("ident", "zz_a"), ("value", "hello world")]),
                 row(&[("ident", "zz_pipe"), ("value", "a|b")]),
             ]),
+            Err(server_error(ErrorCode::ClientInvalidID)),
+            Err(server_error(ErrorCode::DatabaseEmptyResult)),
+            Ok(vec![
+                row(&[("cldbid", "13"), ("ident", "q"), ("value", "a")]),
+                row(&[("cldbid", "14"), ("ident", "q"), ("value", "b")]),
+            ]),
+            Err(server_error(ErrorCode::DatabaseEmptyResult)),
+        ]);
+
+        set_custom_property(&exec, 8, "forum_nickname", "John Doe", None)
+            .await
+            .expect("set_custom_property");
+        assert_eq!(
+            exec.last_line(),
+            "customset cldbid=8 ident=forum_nickname value=John\\sDoe"
+        );
+
+        delete_custom_property(&exec, 8, "forum_nickname", None)
+            .await
+            .expect("delete_custom_property");
+        assert_eq!(
+            exec.last_line(),
+            "customdelete cldbid=8 ident=forum_nickname"
+        );
+
+        let listed = list_custom_properties(&exec, 8, None)
+            .await
+            .expect("list_custom_properties");
+        assert_eq!(exec.last_line(), "custominfo cldbid=8");
+        assert_eq!(
+            listed,
             vec![
                 CustomProperty {
                     ident: "zz_a".into(),
@@ -635,11 +829,28 @@ mod tests {
             ]
         );
 
+        assert!(
+            list_custom_properties(&exec, 999, None)
+                .await
+                .expect("512 -> empty")
+                .is_empty()
+        );
+        assert!(
+            list_custom_properties(&exec, 999, None)
+                .await
+                .expect("1281 -> empty")
+                .is_empty()
+        );
+
+        let matches = find_custom_property(&exec, "forum_nickname", "%Doe%", None)
+            .await
+            .expect("find_custom_property");
         assert_eq!(
-            parse_custom_property_matches(&[
-                row(&[("cldbid", "13"), ("ident", "q"), ("value", "a")]),
-                row(&[("cldbid", "14"), ("ident", "q"), ("value", "b")]),
-            ]),
+            exec.last_line(),
+            "customsearch ident=forum_nickname pattern=%Doe%"
+        );
+        assert_eq!(
+            matches,
             vec![
                 CustomPropertyMatch {
                     database_id: 13,
@@ -652,6 +863,13 @@ mod tests {
                     value: "b".into(),
                 },
             ]
+        );
+
+        assert!(
+            find_custom_property(&exec, "q", "%none%", None)
+                .await
+                .expect("1281 -> empty")
+                .is_empty()
         );
     }
 }

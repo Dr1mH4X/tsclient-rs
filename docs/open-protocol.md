@@ -14,7 +14,7 @@ OpenProtocol is a JSON application-layer convention over TeamSpeak `PluginComman
 
 1. **Channel broadcast (`announce`)**: Sent to `PluginCommandTarget::CurrentChannel` on join or channel move.
 2. **One-way server beacon (`announce`, `"noreply": true`)**: Optional single send to `PluginCommandTarget::Server` on initial join; receivers update cache without replying `announce_ack`. `noreply` applies only to `announce` (default `false`, omitted when `false`); `query` always permits `announce_ack`.
-3. **Unicast query (`query`)**: Sent to `PluginCommandTarget::Client` targeting a specific `client_id`.
+3. **Unicast query (`query`)**: Sent to `PluginCommandTarget::Client(client_id)`.
 4. **Unicast ack (`announce_ack`)**: Reply to a normal `announce` or `query` targeting `event.invoker_id` (subject to cooldowns).
 
 `announce` / `announce_ack`:
@@ -43,13 +43,13 @@ OpenProtocol is a JSON application-layer convention over TeamSpeak `PluginComman
 
 ## 2. Bot Slash Command Discovery (`tsclient:commands`)
 
-Request (`PluginCommandTarget::Client`):
+Request (`PluginCommandTarget::Client(clid)`):
 
 ```json
 { "v": 1, "action": "list_req" }
 ```
 
-Response (`PluginCommandTarget::Client` back to `event.invoker_id`):
+Response (`PluginCommandTarget::Client(event.invoker_id)`):
 
 ```json
 {
@@ -71,13 +71,13 @@ Response (`PluginCommandTarget::Client` back to `event.invoker_id`):
 
 Pure on-demand unicast lookup; engines do not auto-fetch panels when discovering peers.
 
-Request (`PluginCommandTarget::Client`):
+Request (`PluginCommandTarget::Client(clid)`):
 
 ```json
 { "v": 1, "action": "get_req" }
 ```
 
-Response (`PluginCommandTarget::Client` back to `event.invoker_id`):
+Response (`PluginCommandTarget::Client(event.invoker_id)`):
 
 ```json
 {
@@ -108,12 +108,12 @@ Wire rules not captured by numeric constants:
 ## 5. Integration (`open-protocol` feature)
 
 ```toml
-tsclient-rs = { version = "0.4.0", features = ["open-protocol"] }
+tsclient-rs = { version = "0.5.4", features = ["open-protocol"] }
 ```
 
 - Managed async layer: `OpenProtocolHandle::attach(&client, config)` — configure panels via `OpenProtocolConfig::with_web_panel(...)` or update dynamically with `handle.set_web_panel(...)`, fetch on demand via `handle.fetch_web_panel(clid, peer_uid)`, read cached panels with `handle.peer_web_panel(uid)` / `handle.all_peer_web_panels()`, and listen for `OpenProtocolEvent::PeerWebPanelUpdated`. See runnable [`examples/open_protocol_bot.rs`](../examples/open_protocol_bot.rs) (`cargo run --example open_protocol_bot --features open-protocol`).
 - Sans-IO core: [`OpenProtocolEngine`](../src/open_protocol/engine.rs).
-- Without `open-protocol`: subscribe via `client.on_plugin_command(...)` and reply with `send_plugin_command` using `PluginCommandTarget::Client` and `Some(cmd.invoker_id)` after ignoring self.
+- Without `open-protocol`: subscribe via `client.on(EventName::PluginCommand, ...)` and reply with `send_plugin_command` using `PluginCommandTarget::Client(cmd.invoker_id)` after ignoring self.
 
 ## Reference Implementations
 

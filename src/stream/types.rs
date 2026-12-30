@@ -1,11 +1,15 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::core::command::{CommandExecutor, CommandOptions};
-use crate::{AbortSignal, Client, ClientID, ClientStatus, ServerCapabilities};
+use crate::core::types::EventHandler;
+use crate::{
+    AbortSignal, Client, ClientID, ClientStatus, EventName, ServerCapabilities, ServerView,
+    Unsubscribe,
+};
 
-use super::emitter::StreamSubscription;
 use super::errors::StreamError;
 
 /// Client surface required by `Streams` (mirrors `teamspeak-js`'s `StreamsClient`).
@@ -13,6 +17,14 @@ pub trait StreamsClient: CommandExecutor {
     fn status(&self) -> ClientStatus;
     fn client_id(&self) -> ClientID;
     fn server_capabilities(&self) -> ServerCapabilities;
+
+    /// Known clients in view; defaults to `None` so a minimal stand-in need not provide a view.
+    fn view(&self) -> Option<ServerView> {
+        None
+    }
+
+    /// Subscribe to a client event (`Notification`, `ClientEnter`, `ClientUpdated`, `ClientLeave`, `Disconnected`).
+    fn on(&self, event: EventName, listener: EventHandler) -> Unsubscribe;
 }
 
 impl StreamsClient for Client {
@@ -27,6 +39,14 @@ impl StreamsClient for Client {
     fn server_capabilities(&self) -> ServerCapabilities {
         Client::server_capabilities(self)
     }
+
+    fn view(&self) -> Option<ServerView> {
+        Some(Client::view(self))
+    }
+
+    fn on(&self, event: EventName, listener: EventHandler) -> Unsubscribe {
+        Client::on(self, event, listener)
+    }
 }
 
 /// Shared signaling peer interface implemented by [`crate::stream::ViewerPeer`] and [`crate::stream::StreamView`].
@@ -34,7 +54,11 @@ pub trait Peer {
     fn stream_id(&self) -> &str;
     fn client_id(&self) -> i32;
     fn closed(&self) -> bool;
-    fn subscribe(&self) -> StreamSubscription<PeerEvent>;
+    fn on(
+        &self,
+        event: PeerEventName,
+        listener: Arc<dyn Fn(PeerEvent) + Send + Sync>,
+    ) -> Unsubscribe;
     fn send_candidate<'a>(
         &'a self,
         candidate: &'a IceCandidate,

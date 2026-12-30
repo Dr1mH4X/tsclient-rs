@@ -6,12 +6,6 @@
 
 use crate::core::types::ClientVersion;
 
-/// Default client version sent in `clientinit` when none is configured.
-pub const DEFAULT_CLIENT_VERSION: ClientVersion = Windows_3_X_X_5680278000;
-
-/// JS-compatible alias for [`DEFAULT_CLIENT_VERSION`].
-pub const defaultClientVersion: ClientVersion = DEFAULT_CLIENT_VERSION;
-
 pub const Windows_3_0_11_1374563791: ClientVersion = ClientVersion {
     platform: "Windows",
     version: "3.0.11 [Build: 1374563791]",
@@ -7693,8 +7687,16 @@ pub const iOS_3_X_X_5680278000: ClientVersion = ClientVersion {
     sign: "XrAf+Buq6Eb0ehEW/niFp06YX+nGGOS0Ke4MoUBzn+cX9q6G5C0A/d5XtgcNMe8r9jJgV/adIYVpsGS3pVlSAA==",
 };
 
-/// All official client version constants in upstream order.
-pub const ALL: &[ClientVersion] = &[
+#[cfg(test)]
+macro_rules! version_catalog {
+    ($($name:ident),* $(,)?) => {
+        &[$((stringify!($name), $name)),*]
+    };
+}
+
+/// All official client version constants paired with their export names in upstream order.
+#[cfg(test)]
+const ALL: &[(&str, ClientVersion)] = version_catalog![
     Windows_3_0_11_1374563791,
     Windows_3_0_11_1374830986,
     Windows_3_0_11_1375083581,
@@ -9236,11 +9238,310 @@ pub const ALL: &[ClientVersion] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+    use curve25519_dalek::scalar::Scalar;
+    use sha2::{Digest, Sha512};
+    use std::cmp::Ordering;
+    use std::collections::{HashMap, HashSet};
+
+    const TEAMSPEAK_VERSION_PUBLIC_KEY_B64: &str = "UrN1jX0dBE1vulTNLCoYwrVpfITyo+NBuq/twbf9hLw=";
+    const PLATFORMS: &[&str] = &["Windows", "Linux", "OS X", "macOS", "Android", "iOS"];
+
+    fn decode_public_key() -> ([u8; 32], EdwardsPoint) {
+        let decoded = STANDARD
+            .decode(TEAMSPEAK_VERSION_PUBLIC_KEY_B64)
+            .expect("TeamSpeak Ed25519 public key is valid base64");
+        let bytes: [u8; 32] = decoded
+            .as_slice()
+            .try_into()
+            .expect("TeamSpeak Ed25519 public key is 32 bytes");
+        let point = CompressedEdwardsY(bytes)
+            .decompress()
+            .expect("TeamSpeak Ed25519 public key decompresses to a valid point");
+        assert_eq!(
+            point.compress().to_bytes(),
+            bytes,
+            "TeamSpeak Ed25519 public key must be canonically encoded"
+        );
+        (bytes, point)
+    }
+
+    /// RFC 8032 Ed25519 signature verification (`[S]B == R + [k]A`) with canonical `R` and `S`.
+    fn verify_ed25519(
+        public_key_bytes: &[u8; 32],
+        public_key: &EdwardsPoint,
+        message: &[u8],
+        signature: &[u8; 64],
+    ) -> bool {
+        let Ok(r_bytes) = <[u8; 32]>::try_from(&signature[..32]) else {
+            return false;
+        };
+        let Ok(s_bytes) = <[u8; 32]>::try_from(&signature[32..]) else {
+            return false;
+        };
+
+        let Some(r_point) = CompressedEdwardsY(r_bytes).decompress() else {
+            return false;
+        };
+        if r_point.compress().to_bytes() != r_bytes {
+            return false;
+        }
+
+        let Some(s) = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes)) else {
+            return false;
+        };
+
+        let mut hasher = Sha512::new();
+        hasher.update(r_bytes);
+        hasher.update(public_key_bytes);
+        hasher.update(message);
+        let digest: [u8; 64] = hasher.finalize().into();
+        let k = Scalar::from_bytes_mod_order_wide(&digest);
+
+        let r_check = EdwardsPoint::vartime_double_scalar_mul_basepoint(&k, &(-public_key), &s);
+        r_check == r_point && r_check.compress().to_bytes() == r_bytes
+    }
+
+    /// Parses `^(.+) \[Build: (\d+)\]( [A-Z]+)?$` into `(version_text, build_digits, optional_suffix)`.
+    fn parse_version(version: &str) -> Option<(&str, &str, Option<&str>)> {
+        if version.contains(['\n', '\r']) {
+            return None;
+        }
+        let (ver_text, rest) = version.rsplit_once(" [Build: ")?;
+        if ver_text.is_empty() {
+            return None;
+        }
+        let (build_str, tail) = rest.split_once(']')?;
+        if build_str.is_empty() || !build_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let suffix = if tail.is_empty() {
+            None
+        } else {
+            let s = tail.strip_prefix(' ')?;
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_uppercase()) {
+                return None;
+            }
+            Some(s)
+        };
+        Some((ver_text, build_str, suffix))
+    }
+
+    /// The export name an entry takes from its row: `<Platform>_<version>_<build>[_<SUFFIX>]`.
+    fn name_of(row: &ClientVersion) -> String {
+        let (ver_text, build_str, suffix) =
+            parse_version(row.version).unwrap_or_else(|| panic!("bad version {}", row.version));
+        let platform = if row.platform == "OS X" {
+            "OSX"
+        } else {
+            row.platform
+        };
+        let text: String = ver_text
+            .chars()
+            .map(|ch| match ch {
+                '.' | '-' | '_' => '_',
+                '?' => 'X',
+                other => other,
+            })
+            .collect();
+        match suffix {
+            None => format!("{platform}_{text}_{build_str}"),
+            Some(s) => format!("{platform}_{text}_{build_str}_{s}"),
+        }
+    }
+
+    fn declared_exports(source: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut lines = source.lines().peekable();
+        while let Some(line) = lines.next() {
+            let Some(rest) = line.strip_prefix("pub const ") else {
+                continue;
+            };
+            let Some((name, after_name)) = rest.split_once(": ClientVersion =") else {
+                continue;
+            };
+            let rhs = after_name.trim();
+            let is_literal = rhs == "ClientVersion {"
+                || (rhs.is_empty()
+                    && lines
+                        .peek()
+                        .is_some_and(|next| next.trim() == "ClientVersion {"));
+            if is_literal
+                && !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                out.push(name);
+            }
+        }
+        out
+    }
 
     #[test]
-    fn catalog_matches_upstream_count_and_default_version() {
+    fn holds_entries() {
+        assert!(ALL.len() > 1000);
         assert_eq!(ALL.len(), 1536);
-        assert_eq!(DEFAULT_CLIENT_VERSION.platform, "Windows");
-        assert_eq!(DEFAULT_CLIENT_VERSION.version, "3.?.? [Build: 5680278000]");
+        assert_eq!(
+            crate::client::handshake::default_client_version(),
+            Windows_3_X_X_5680278000
+        );
+        assert_eq!(Windows_3_X_X_5680278000.platform, "Windows");
+        assert_eq!(
+            Windows_3_X_X_5680278000.version,
+            "3.?.? [Build: 5680278000]"
+        );
+    }
+
+    #[test]
+    fn signs_every_entry_signature_verifies_over_platform_and_version() {
+        let (pk_bytes, pk_point) = decode_public_key();
+        for &(name, ref row) in ALL {
+            let sig_vec = STANDARD
+                .decode(row.sign)
+                .unwrap_or_else(|e| panic!("{name}: invalid base64 signature: {e}"));
+            assert_eq!(
+                sig_vec.len(),
+                64,
+                "{name}: signature must decode to 64 bytes"
+            );
+            assert_eq!(
+                STANDARD.encode(&sig_vec),
+                row.sign,
+                "{name}: signature must be canonical base64"
+            );
+            assert!(
+                row.platform.is_ascii() && row.version.is_ascii(),
+                "{name}: platform and version must be ASCII"
+            );
+            let sig_arr: [u8; 64] = sig_vec
+                .as_slice()
+                .try_into()
+                .expect("length already asserted to be 64");
+            let mut message = Vec::with_capacity(row.platform.len() + row.version.len());
+            message.extend_from_slice(row.platform.as_bytes());
+            message.extend_from_slice(row.version.as_bytes());
+            assert!(
+                verify_ed25519(&pk_bytes, &pk_point, &message, &sig_arr),
+                "{name}: Ed25519 signature verification failed"
+            );
+        }
+
+        // Negative sanity checks: tampered message, tampered signature, or non-canonical S must fail.
+        let (_, ref sample) = ALL[0];
+        let sample_sig: [u8; 64] = STANDARD
+            .decode(sample.sign)
+            .expect("sample sign decodes")
+            .as_slice()
+            .try_into()
+            .expect("sample sign is 64 bytes");
+        let mut msg = format!("{}{}", sample.platform, sample.version).into_bytes();
+        msg[0] ^= 0x01;
+        assert!(!verify_ed25519(&pk_bytes, &pk_point, &msg, &sample_sig));
+
+        let orig_msg = format!("{}{}", sample.platform, sample.version).into_bytes();
+        let mut bad_sig = sample_sig;
+        bad_sig[0] ^= 0x01;
+        assert!(!verify_ed25519(&pk_bytes, &pk_point, &orig_msg, &bad_sig));
+
+        let mut non_canonical_s = sample_sig;
+        non_canonical_s[32..].fill(0xff);
+        assert!(!verify_ed25519(
+            &pk_bytes,
+            &pk_point,
+            &orig_msg,
+            &non_canonical_s
+        ));
+    }
+
+    #[test]
+    fn obeys_row_rules() {
+        for &(name, ref row) in ALL {
+            let ClientVersion {
+                platform,
+                version,
+                sign,
+            } = *row;
+            assert!(!platform.is_empty(), "{name}: platform must be non-empty");
+            assert!(!version.is_empty(), "{name}: version must be non-empty");
+            assert!(!sign.is_empty(), "{name}: sign must be non-empty");
+            assert!(
+                PLATFORMS.contains(&platform),
+                "{name}: unexpected platform {platform:?}"
+            );
+            assert!(
+                parse_version(version).is_some(),
+                "{name}: version {version:?} does not match expected format"
+            );
+        }
+    }
+
+    #[test]
+    fn names_every_export_after_its_row() {
+        for &(name, ref row) in ALL {
+            assert_eq!(name, name_of(row), "{name}: export name mismatch");
+        }
+    }
+
+    #[test]
+    fn has_no_platform_and_version_twice() {
+        let mut seen = HashSet::with_capacity(ALL.len());
+        for &(name, ref row) in ALL {
+            assert!(
+                seen.insert((row.platform, row.version)),
+                "{name}: duplicate (platform, version) pair ({:?}, {:?})",
+                row.platform,
+                row.version
+            );
+        }
+    }
+
+    #[test]
+    fn is_sorted_by_build_then_platform_then_version_as_source_reads() {
+        let declared = declared_exports(include_str!("mod.rs"));
+        assert_eq!(declared.len(), ALL.len());
+
+        let declared_set: HashSet<&str> = declared.iter().copied().collect();
+        let all_set: HashSet<&str> = ALL.iter().map(|&(name, _)| name).collect();
+        assert_eq!(declared_set, all_set);
+
+        let all_names: Vec<&str> = ALL.iter().map(|&(name, _)| name).collect();
+        assert_eq!(declared, all_names);
+
+        let by_name: HashMap<&str, &ClientVersion> =
+            ALL.iter().map(|(name, row)| (*name, row)).collect();
+        let rows: Vec<(&str, &ClientVersion)> = declared
+            .iter()
+            .map(|&name| {
+                let row = *by_name
+                    .get(name)
+                    .unwrap_or_else(|| panic!("{name}: missing from ALL"));
+                (name, row)
+            })
+            .collect();
+
+        let sort_key = |name: &str, row: &ClientVersion| -> (u64, usize, &str) {
+            let (_, build_str, _) = parse_version(row.version)
+                .unwrap_or_else(|| panic!("{name}: invalid version {}", row.version));
+            let build: u64 = build_str
+                .parse()
+                .unwrap_or_else(|e| panic!("{name}: invalid build {build_str}: {e}"));
+            let platform_idx = PLATFORMS
+                .iter()
+                .position(|&p| p == row.platform)
+                .unwrap_or_else(|| panic!("{name}: unknown platform {}", row.platform));
+            (build, platform_idx, row.version)
+        };
+
+        for pair in rows.windows(2) {
+            let (name_a, row_a) = pair[0];
+            let (name_b, row_b) = pair[1];
+            let order = sort_key(name_a, row_a).cmp(&sort_key(name_b, row_b));
+            assert_eq!(
+                order,
+                Ordering::Less,
+                "{name_a} must sort strictly before {name_b}"
+            );
+        }
     }
 }

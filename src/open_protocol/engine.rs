@@ -358,8 +358,7 @@ impl OpenProtocolEngine {
                     effects.outbound.push(OutboundPluginCommand {
                         plugin: COMMANDS_PLUGIN,
                         data,
-                        target: PluginCommandTarget::Client,
-                        target_id: Some(event.invoker_id),
+                        target: PluginCommandTarget::Client(event.invoker_id),
                         receipt: SendReceipt::Ack {
                             peer: cooldown_key,
                             action: CooldownAction::CommandsList,
@@ -393,8 +392,7 @@ impl OpenProtocolEngine {
                     effects.outbound.push(OutboundPluginCommand {
                         plugin: PANEL_PLUGIN,
                         data,
-                        target: PluginCommandTarget::Client,
-                        target_id: Some(event.invoker_id),
+                        target: PluginCommandTarget::Client(event.invoker_id),
                         receipt: SendReceipt::Ack {
                             peer: cooldown_key,
                             action: CooldownAction::PanelGet,
@@ -445,8 +443,7 @@ impl OpenProtocolEngine {
         effects.outbound.push(OutboundPluginCommand {
             plugin: IDENTITY_PLUGIN,
             data: encode_query_message(),
-            target: PluginCommandTarget::Client,
-            target_id: Some(clid),
+            target: PluginCommandTarget::Client(clid),
             receipt: SendReceipt::Query {
                 peer: key,
                 acquired_at: now,
@@ -473,8 +470,7 @@ impl OpenProtocolEngine {
         effects.outbound.push(OutboundPluginCommand {
             plugin: COMMANDS_PLUGIN,
             data: encode_commands_req(),
-            target: PluginCommandTarget::Client,
-            target_id: Some(clid),
+            target: PluginCommandTarget::Client(clid),
             receipt: SendReceipt::CommandsFetch {
                 peer_uid: peer_uid.to_string(),
                 started_at: now,
@@ -501,8 +497,7 @@ impl OpenProtocolEngine {
         effects.outbound.push(OutboundPluginCommand {
             plugin: PANEL_PLUGIN,
             data: encode_panel_req(),
-            target: PluginCommandTarget::Client,
-            target_id: Some(clid),
+            target: PluginCommandTarget::Client(clid),
             receipt: SendReceipt::PanelFetch {
                 peer_uid: peer_uid.to_string(),
                 started_at: now,
@@ -607,14 +602,11 @@ impl OpenProtocolEngine {
         }
         self.server_beacon_sent = true;
         let identity = self.effective_identity();
-        if let Some(data) =
-            encode_identity_announce(&identity, true, PluginCommandTarget::Server, None)
-        {
+        if let Some(data) = encode_identity_announce(&identity, true, PluginCommandTarget::Server) {
             effects.outbound.push(OutboundPluginCommand {
                 plugin: IDENTITY_PLUGIN,
                 data,
                 target: PluginCommandTarget::Server,
-                target_id: None,
                 receipt: SendReceipt::ServerBeacon,
             });
         }
@@ -635,8 +627,7 @@ impl OpenProtocolEngine {
             effects.outbound.push(OutboundPluginCommand {
                 plugin: IDENTITY_PLUGIN,
                 data: encode_query_message(),
-                target: PluginCommandTarget::Client,
-                target_id: Some(clid),
+                target: PluginCommandTarget::Client(clid),
                 receipt: SendReceipt::ProbeQuery {
                     peer_uid: uid,
                     acquired_at: now,
@@ -655,7 +646,7 @@ impl OpenProtocolEngine {
         let mut effects = EngineEffects::default();
         let identity = self.effective_identity();
         let Some(data) =
-            encode_identity_announce(&identity, false, PluginCommandTarget::CurrentChannel, None)
+            encode_identity_announce(&identity, false, PluginCommandTarget::CurrentChannel)
         else {
             return effects;
         };
@@ -669,7 +660,6 @@ impl OpenProtocolEngine {
                     plugin: IDENTITY_PLUGIN,
                     data,
                     target: PluginCommandTarget::CurrentChannel,
-                    target_id: None,
                     receipt: SendReceipt::Announce {
                         attempt_at,
                         seq_at_start,
@@ -706,8 +696,7 @@ impl OpenProtocolEngine {
         effects.outbound.push(OutboundPluginCommand {
             plugin: IDENTITY_PLUGIN,
             data,
-            target: PluginCommandTarget::Client,
-            target_id: Some(invoker_id),
+            target: PluginCommandTarget::Client(invoker_id),
             receipt: SendReceipt::Ack {
                 peer: cooldown_key.to_string(),
                 action,
@@ -875,8 +864,7 @@ mod tests {
         };
         let q_eff = engine.on_plugin_command(&query, None, t0);
         assert_eq!(q_eff.outbound.len(), 1);
-        assert_eq!(q_eff.outbound[0].target, PluginCommandTarget::Client);
-        assert_eq!(q_eff.outbound[0].target_id, Some(21));
+        assert_eq!(q_eff.outbound[0].target, PluginCommandTarget::Client(21));
     }
 
     #[test]
@@ -906,8 +894,10 @@ mod tests {
         let req_effects = engine.on_plugin_command(&req_event, None, t0);
         assert_eq!(req_effects.outbound.len(), 1);
         assert_eq!(req_effects.outbound[0].plugin, COMMANDS_PLUGIN);
-        assert_eq!(req_effects.outbound[0].target, PluginCommandTarget::Client);
-        assert_eq!(req_effects.outbound[0].target_id, Some(42));
+        assert_eq!(
+            req_effects.outbound[0].target,
+            PluginCommandTarget::Client(42)
+        );
         assert!(
             req_effects.outbound[0]
                 .data
@@ -951,7 +941,7 @@ mod tests {
         let t1 = t0 + Duration::from_millis(1500);
         let p1 = engine.on_timer(TimerToken::ProbeNext, t1);
         assert_eq!(p1.outbound.len(), 1);
-        assert_eq!(p1.outbound[0].target_id, Some(12));
+        assert_eq!(p1.outbound[0].target, PluginCommandTarget::Client(12));
         assert_eq!(p1.timers.len(), 1);
 
         // Server flood error 524: trip the breaker and clear the queue; later timer ticks send nothing.
@@ -1212,8 +1202,7 @@ mod tests {
         let r1 = engine.on_plugin_command(&req, None, t0);
         assert_eq!(r1.outbound.len(), 1);
         assert_eq!(r1.outbound[0].plugin, PANEL_PLUGIN);
-        assert_eq!(r1.outbound[0].target, PluginCommandTarget::Client);
-        assert_eq!(r1.outbound[0].target_id, Some(42));
+        assert_eq!(r1.outbound[0].target, PluginCommandTarget::Client(42));
         assert_eq!(
             parse_inbound_message(PANEL_PLUGIN, &r1.outbound[0].data),
             Some(InboundMessage::PanelGetAck(WebPanelInfo {
@@ -1328,8 +1317,7 @@ mod tests {
         let f1 = engine.request_fetch_web_panel(12, "bot-uid", t0);
         assert_eq!(f1.outbound.len(), 1);
         assert_eq!(f1.outbound[0].plugin, PANEL_PLUGIN);
-        assert_eq!(f1.outbound[0].target, PluginCommandTarget::Client);
-        assert_eq!(f1.outbound[0].target_id, Some(12));
+        assert_eq!(f1.outbound[0].target, PluginCommandTarget::Client(12));
         assert_eq!(
             parse_inbound_message(PANEL_PLUGIN, &f1.outbound[0].data),
             Some(InboundMessage::PanelGetReq)

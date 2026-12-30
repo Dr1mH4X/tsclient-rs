@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Weak};
 
-use crate::core::command::CommandOptions;
+use crate::core::command::{CommandOptions, CommandRequest};
 
 use super::super::errors::StreamError;
 use super::super::peer::{BoxFuture, PeerHost, PeerInner};
@@ -10,7 +10,7 @@ use super::super::published::{LookupOutcome, PublishHost};
 use super::super::types::{
     StreamEndCause, StreamInfo, StreamWarning, StreamsEvent, ViewerIdentity,
 };
-use super::super::wire::build_signal_command;
+use super::super::wire::{encode_checked_request, signal_request};
 use super::{DEFAULT_PUBLISH_TIMEOUT_MS, StreamsInner};
 
 pub(super) struct StreamsPublishHost {
@@ -26,24 +26,19 @@ impl PublishHost for StreamsPublishHost {
                 nickname: None,
             });
         };
-        let Some(handle) = streams.client.upgrade() else {
-            return LookupOutcome::Immediate(ViewerIdentity {
-                client_id,
-                uid: None,
-                nickname: None,
-            });
-        };
-        if let Some(info) = handle.client(client_id) {
+        if let Some(info) = streams.client.view_client(client_id) {
             return LookupOutcome::Immediate(ViewerIdentity {
                 client_id,
                 uid: info.uid,
                 nickname: Some(info.nickname),
             });
         }
+        let backend = streams.client.clone();
         LookupOutcome::Async(Box::pin(async move {
+            let request = CommandRequest::new("clientgetuidfromclid").param("clid", client_id);
             let cmd = format!("clientgetuidfromclid clid={client_id}");
-            match handle
-                .exec_command_for_stream(&cmd, crate::core::api::CMD_TIMEOUT_MS, None, None)
+            match backend
+                .exec_command(request, &cmd, crate::core::api::CMD_TIMEOUT_MS, None, None)
                 .await
             {
                 Ok(rows) => {
@@ -108,6 +103,7 @@ impl PublishHost for StreamsPublishHost {
 
     fn send_command(
         &self,
+        request: CommandRequest,
         cmd: String,
         stream_id: Option<String>,
         options: Option<CommandOptions>,
@@ -118,7 +114,8 @@ impl PublishHost for StreamsPublishHost {
                 return Err(StreamError::Disposed);
             };
             streams
-                .send_checked_command(
+                .send_checked_request(
+                    request,
                     &cmd,
                     stream_id.as_deref(),
                     DEFAULT_PUBLISH_TIMEOUT_MS,
@@ -177,9 +174,11 @@ impl PeerHost for StreamViewHost {
             let Some(streams) = streams else {
                 return Err(StreamError::Disposed);
             };
-            let cmd = build_signal_command(&stream_id, peer_id, &json)?;
+            let request = signal_request(&stream_id, peer_id, &json);
+            let cmd = encode_checked_request(&request)?;
             streams
-                .send_checked_command(
+                .send_checked_request(
+                    request,
                     &cmd,
                     Some(&stream_id),
                     crate::core::api::CMD_TIMEOUT_MS,

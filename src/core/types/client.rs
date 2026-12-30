@@ -232,7 +232,7 @@ pub struct ClientDatabaseName {
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ClientsMoveOptions {
-    /// Target channel plaintext password; hashed with `hash_password` before sending. `None` or an empty string omits `cpw`.
+    /// Target channel plaintext password; encoded by the transport (`cpw`). `None` omits `cpw`; `Some("")` sends `cpw=`.
     pub password: Option<String>,
     /// Set `-continueonerror` to skip failing entries.
     pub continue_on_error: bool,
@@ -264,19 +264,15 @@ pub struct ClientUpdateProperties {
     pub away_message: Option<String>,
     pub input_muted: Option<bool>,
     pub output_muted: Option<bool>,
-    pub output_only_muted: Option<bool>,
     pub input_hardware: Option<bool>,
     pub output_hardware: Option<bool>,
     pub is_channel_commander: Option<bool>,
     pub is_recording: Option<bool>,
     pub is_requesting_talk: Option<bool>,
     pub talk_request_message: Option<String>,
-    pub description: Option<String>,
-    pub is_talker: Option<bool>,
     pub avatar: Option<String>,
     pub badges: Option<String>,
     pub meta_data: Option<String>,
-    pub country: Option<String>,
 }
 
 /// Properties others can edit (`edit_client` / `clientedit`); only `Some(...)` fields are sent, and `Some("")` clears.
@@ -328,7 +324,7 @@ pub struct ClientConnectionInfo {
     pub connected_time_ms: u64,
     pub idle_time_ms: u64,
     pub ip: Option<String>,
-    pub port: Option<u16>,
+    pub port: Option<i64>,
     pub sent: ClientTrafficByClass,
     pub received: ClientTrafficByClass,
     pub server_to_client_loss: PacketLoss,
@@ -337,15 +333,128 @@ pub struct ClientConnectionInfo {
     pub file_transfer_bandwidth_received: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClientState {
-    pub status: ClientStatus,
-    pub clid: i32,
+/// Where a client is in its connection's life, matching `teamspeak-js` `ClientStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(feature = "open-protocol", feature = "stream", feature = "s3"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "lowercase")
+)]
+pub enum ClientStatus {
+    /// Not connected: before `connect()`, after `disconnect()`, or after a drop.
+    Disconnected,
+    /// Connecting: `connect()` is waiting for the handshake.
+    Connecting,
+    /// Connected: the handshake completed and commands can be sent.
+    Connected,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClientStatus {
-    Disconnected = 0,
-    Connecting = 1,
-    Connected = 2,
+impl ClientStatus {
+    pub const ALL: &'static [Self] = &[Self::Disconnected, Self::Connecting, Self::Connected];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disconnected => "disconnected",
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+        }
+    }
+}
+
+impl std::fmt::Display for ClientStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing an unrecognized [`ClientStatus`] string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseClientStatusError(pub String);
+
+impl std::fmt::Display for ParseClientStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown client status: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for ParseClientStatusError {}
+
+impl std::str::FromStr for ClientStatus {
+    type Err = ParseClientStatusError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "disconnected" => Ok(Self::Disconnected),
+            "connecting" => Ok(Self::Connecting),
+            "connected" => Ok(Self::Connected),
+            _ => Err(ParseClientStatusError(s.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_status_as_str_display_and_from_str() {
+        let cases = [
+            (ClientStatus::Disconnected, "disconnected"),
+            (ClientStatus::Connecting, "connecting"),
+            (ClientStatus::Connected, "connected"),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(status.as_str(), expected);
+            assert_eq!(status.to_string(), expected);
+            assert_eq!(expected.parse::<ClientStatus>(), Ok(status));
+        }
+
+        for invalid in [
+            "",
+            "Connected",
+            "DISCONNECTED",
+            "0",
+            "1",
+            "2",
+            "offline",
+            " connected",
+        ] {
+            let err = invalid
+                .parse::<ClientStatus>()
+                .expect_err("invalid client status must fail to parse");
+            assert_eq!(err, ParseClientStatusError(invalid.to_string()));
+            assert!(err.to_string().contains(invalid));
+        }
+    }
+
+    #[cfg(any(feature = "open-protocol", feature = "stream", feature = "s3"))]
+    #[test]
+    fn client_status_serde_json_roundtrip() {
+        let cases = [
+            (ClientStatus::Disconnected, r#""disconnected""#),
+            (ClientStatus::Connecting, r#""connecting""#),
+            (ClientStatus::Connected, r#""connected""#),
+        ];
+        for (status, expected_json) in cases {
+            let json = serde_json::to_string(&status).expect("serialize ClientStatus");
+            assert_eq!(json, expected_json);
+            let parsed: ClientStatus =
+                serde_json::from_str(&json).expect("deserialize ClientStatus");
+            assert_eq!(parsed, status);
+        }
+
+        for invalid_json in [
+            "0",
+            "1",
+            "2",
+            r#""Connected""#,
+            r#""Disconnected""#,
+            r#""unknown""#,
+        ] {
+            assert!(
+                serde_json::from_str::<ClientStatus>(invalid_json).is_err(),
+                "expected invalid JSON to fail: {invalid_json}"
+            );
+        }
+    }
 }

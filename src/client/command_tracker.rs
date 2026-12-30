@@ -1,15 +1,11 @@
-//! Command tracking & return_code — mirrors `teamspeak-js/src/client/commands.ts`
-//! and `teamspeak-js/src/core/command/responses.ts`.
+//! Command tracking & return_code — mirrors `teamspeak-js/src/client/commands.ts`.
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 
 use tokio::sync::oneshot;
 
 use crate::Error;
-use crate::core::command::{
-    CorrelatedResponseSpec as CoreCorrelatedSpec, ResponseSpec as CoreResponseSpec, parse_command,
-};
+use crate::core::command::{ResponseSpec, parse_command, response_spec};
 
 #[derive(Debug, Clone)]
 pub struct CommandResult {
@@ -17,292 +13,55 @@ pub struct CommandResult {
     pub data: Vec<HashMap<String, String>>,
 }
 
-/// Correlated notification answer specification for commands answered by a notification
-/// echoing a request parameter (or the client-assigned `return_code`) regardless of arrival
-/// order relative to the command's `error` line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CorrelatedSpec {
-    pub notifications: &'static [&'static str],
-    /// Request parameter echoed by the notification (`"return_code"` uses the tracker's `rc`).
-    pub key: &'static str,
-    /// Optional notification carrying a failure status (`status != "0"` -> [`Error::ServerError`]).
-    pub failure: Option<&'static str>,
-    /// When `true`, the correlated notification settles the command without waiting for `error`.
-    pub ends_command: bool,
-}
-
-/// Response attribution rules for a voice-protocol command — mirrors `teamspeak-js` `ResponseSpec`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResponseSpec {
-    /// Inline notification names sent before the command's `error`.
-    pub notifications: &'static [&'static str],
-    /// Keep only notification rows whose `invokerid` equals this client's own `clid`.
-    pub own_rows_only: bool,
-    /// Optional request parameters echoed on inline notification rows (`cid`, `clid`, `cluid`, `cldbid`, `sgid`, `cgid`).
-    pub echo_keys: &'static [&'static str],
-    /// Optional correlated notification spec matched by echoed parameter value.
-    pub correlated: Option<CorrelatedSpec>,
-}
-
-const fn inline_spec(notifications: &'static [&'static str]) -> ResponseSpec {
-    ResponseSpec {
-        notifications,
-        own_rows_only: false,
-        echo_keys: &[],
-        correlated: None,
-    }
-}
-
-const fn echoing_spec(
-    notifications: &'static [&'static str],
-    echo_keys: &'static [&'static str],
-) -> ResponseSpec {
-    ResponseSpec {
-        notifications,
-        own_rows_only: false,
-        echo_keys,
-        correlated: None,
-    }
-}
-
-const fn correlated_spec(
-    notifications: &'static [&'static str],
-    key: &'static str,
-    failure: Option<&'static str>,
-    ends_command: bool,
-) -> ResponseSpec {
-    ResponseSpec {
-        notifications: &[],
-        own_rows_only: false,
-        echo_keys: &[],
-        correlated: Some(CorrelatedSpec {
-            notifications,
-            key,
-            failure,
-            ends_command,
-        }),
-    }
-}
-
-/// Look up the response attribution rules for `command`, mirroring `teamspeak-js`'s `RESPONSES` table.
-pub fn response_spec(command: &str) -> Option<ResponseSpec> {
-    match command {
-        "apikeyadd" => Some(inline_spec(&["notifyapikeyadd"])),
-        "apikeylist" => Some(inline_spec(&["notifyapikeylist"])),
-        "banfind" => Some(inline_spec(&["notifybanfind"])),
-        "banlist" => Some(inline_spec(&["notifybanlist"])),
-        "channelclientpermlist" => Some(echoing_spec(
-            &["notifychannelclientpermlist"],
-            &["cid", "cldbid"],
-        )),
-        "channelcreate" => Some(ResponseSpec {
-            notifications: &["notifychannelcreated"],
-            own_rows_only: true,
-            echo_keys: &[],
-            correlated: None,
-        }),
-        "channelgetdescription" => Some(echoing_spec(&["notifychanneledited"], &["cid"])),
-        "channelgroupadd" | "channelgroupcopy" | "channelgrouplist" => {
-            Some(inline_spec(&["notifychannelgrouplist"]))
-        }
-        "channelgroupclientlist" => Some(echoing_spec(
-            &["notifychannelgroupclientlist"],
-            &["cid", "cldbid", "cgid"],
-        )),
-        "channelgrouppermlist" => Some(echoing_spec(&["notifychannelgrouppermlist"], &["cgid"])),
-        "channelpermlist" => Some(echoing_spec(&["notifychannelpermlist"], &["cid"])),
-        "clientdbfind" => Some(inline_spec(&["notifyclientdbfind"])),
-        "clientdblist" => Some(inline_spec(&["notifyclientdblist"])),
-        "clientgetdbidfromuid" => Some(echoing_spec(&["notifyclientdbidfromuid"], &["cluid"])),
-        "clientgetids" => Some(echoing_spec(&["notifyclientids"], &["cluid"])),
-        "clientgetnamefromdbid" => Some(echoing_spec(&["notifyclientnamefromdbid"], &["cldbid"])),
-        "clientgetnamefromuid" => Some(echoing_spec(&["notifyclientnamefromuid"], &["cluid"])),
-        "clientgetuidfromclid" => Some(echoing_spec(&["notifyclientuidfromclid"], &["clid"])),
-        "clientgetvariables" => Some(correlated_spec(
-            &["notifyclientupdated"],
-            "clid",
-            None,
-            false,
-        )),
-        "clientsetserverquerylogin" => Some(inline_spec(&["notifyclientserverqueryloginpassword"])),
-        "clientpermlist" => Some(echoing_spec(&["notifyclientpermlist"], &["cldbid"])),
-        "complainlist" => Some(echoing_spec(&["notifycomplainlist"], &["tcldbid"])),
-        "getconnectioninfo" => Some(correlated_spec(
-            &["notifyconnectioninfo"],
-            "clid",
-            None,
-            false,
-        )),
-        "ftgetfileinfo" => Some(echoing_spec(&["notifyfileinfo"], &["cid"])),
-        "ftgetfilelist" => Some(echoing_spec(&["notifyfilelist"], &["cid"])),
-        "ftinitdownload" => Some(correlated_spec(
-            &["notifystartdownload", "notifystatusfiletransfer"],
-            "clientftfid",
-            Some("notifystatusfiletransfer"),
-            false,
-        )),
-        "ftinitupload" => Some(correlated_spec(
-            &["notifystartupload", "notifystatusfiletransfer"],
-            "clientftfid",
-            Some("notifystatusfiletransfer"),
-            false,
-        )),
-        "ftlist" => Some(inline_spec(&["notifyfiletransferlist"])),
-        "logview" => Some(inline_spec(&["notifyserverlog"])),
-        "messageget" => Some(echoing_spec(&["notifymessage"], &["msgid"])),
-        "messagelist" => Some(inline_spec(&["notifymessagelist"])),
-        "permfind" => Some(inline_spec(&["notifypermfind"])),
-        "permget" => Some(inline_spec(&["notifypermget"])),
-        "permissionlist" => Some(inline_spec(&["notifypermissionlist"])),
-        "permoverview" => Some(inline_spec(&["notifypermoverview"])),
-        "permreset" => Some(inline_spec(&["notifytokenadd"])),
-        "privilegekeyadd" | "tokenadd" => Some(inline_spec(&["notifytokenadd"])),
-        "privilegekeylist" | "tokenlist" => Some(inline_spec(&["notifytokenlist"])),
-        "s3ft_getpresignedurl" => Some(correlated_spec(
-            &["notify_presigned_urls"],
-            "return_code",
-            None,
-            false,
-        )),
-        "s3ft_deletefile" | "s3ft_deletefiles" => Some(correlated_spec(
-            &["notify_s3ft_delete"],
-            "return_code",
-            None,
-            true,
-        )),
-        "s3ft_list_files" => Some(correlated_spec(
-            &["notify_s3ft_file_list"],
-            "return_code",
-            None,
-            false,
-        )),
-        "s3ft_renamefile" | "s3ft_renamefiles" => Some(correlated_spec(
-            &["notify_s3ft_rename"],
-            "return_code",
-            None,
-            true,
-        )),
-        "s3ft_upload_done_notification" => Some(correlated_spec(
-            &["notify_s3ft_upload_done"],
-            "return_code",
-            None,
-            true,
-        )),
-        "servergetvariables" => Some(inline_spec(&["notifyserverupdated"])),
-        "servergroupadd" | "servergroupcopy" | "servergrouplist" => {
-            Some(inline_spec(&["notifyservergrouplist"]))
-        }
-        "servergroupclientlist" => Some(echoing_spec(&["notifyservergroupclientlist"], &["sgid"])),
-        "servergrouppermlist" => Some(echoing_spec(&["notifyservergrouppermlist"], &["sgid"])),
-        "servergroupsbyclientid" => {
-            Some(echoing_spec(&["notifyservergroupsbyclientid"], &["cldbid"]))
-        }
-        "serverrequestconnectioninfo" => Some(inline_spec(&["notifyserverconnectioninfo"])),
-        "servertemppasswordlist" => Some(inline_spec(&["notifyservertemppasswordlist"])),
-        "setupstream" => Some(correlated_spec(
-            &["notifystreamstarted"],
-            "return_code",
-            None,
-            false,
-        )),
-        _ => None,
-    }
-}
-
+/// A row waiting for the `error` that says which command it answered.
 struct BufferedRow {
-    /// `None` for nameless data rows; `Some(notification_name)` for notification or named rows.
-    source: Option<String>,
+    /// The notification or command name that carried it, or `""` for a nameless data row.
+    source: String,
     params: HashMap<String, String>,
 }
 
-struct TrackedInlineSpec {
-    notifications: Vec<Cow<'static, str>>,
-    own_rows_only: bool,
-    echo: Vec<(Cow<'static, str>, String)>,
+struct PendingCommand {
+    tx: oneshot::Sender<CommandResult>,
+    spec: Option<ResponseSpec>,
+    /// The request's value for `spec.correlated.key`, when there is one.
+    correlation: Option<String>,
+    /// The request's value for `spec.echo_key`, when there is one.
+    echo: Option<String>,
+    /// Correlated answers that arrived before the command's own `error`.
+    correlated: Vec<HashMap<String, String>>,
+    /// The command's `error` result, held while its correlated answer is due.
+    settled: Option<CommandResult>,
 }
 
-struct TrackedCorrelatedSpec {
-    notifications: Vec<Cow<'static, str>>,
-    key: Cow<'static, str>,
-    failure: Option<Cow<'static, str>>,
-    ends_command: bool,
-}
-
-impl From<CorrelatedSpec> for TrackedCorrelatedSpec {
-    fn from(s: CorrelatedSpec) -> Self {
-        Self {
-            notifications: s.notifications.iter().copied().map(Cow::Borrowed).collect(),
-            key: Cow::Borrowed(s.key),
-            failure: s.failure.map(Cow::Borrowed),
-            ends_command: s.ends_command,
-        }
-    }
-}
-
-impl From<&CoreCorrelatedSpec> for TrackedCorrelatedSpec {
-    fn from(s: &CoreCorrelatedSpec) -> Self {
-        Self {
-            notifications: s.notifications.clone(),
-            key: s.key.clone(),
-            failure: s.failure.clone(),
-            ends_command: s.ends_command,
-        }
-    }
-}
-
-struct CorrelatedPending {
-    spec: TrackedCorrelatedSpec,
-    correlation: String,
-    rows: Vec<HashMap<String, String>>,
-    settled_ok: bool,
-}
-
-/// Tracks in-flight commands by `return_code`.
+/// Matches the server's answers to the commands that asked for them.
 ///
-/// The TS3/TS5/TS6 server sends a "welcome sequence" of unsolicited data
-/// immediately after the connection handshake (`channellist`,
-/// `notifycliententerview`, etc.), terminated by `channellistfinished`.
+/// The server handles one client's commands in order and closes each answer
+/// with `error ... return_code=N`, so every row seen since the previous `error`
+/// belongs to command `N`. Rows are held, tagged with where they came from,
+/// until that `error` says whose they are.
 ///
-/// All inline row buffering is gated on `welcome_complete`, set when
-/// `channellistfinished` arrives (aligned with `teamspeak-js`).
+/// A nameless row always belongs to the command. A notification row belongs to
+/// it only if the command declared that notification as its answer (see
+/// `crate::core::command::responses`).
 ///
-/// Each inline `return_code` owns its own row bucket and rows go to the oldest
-/// unresolved inline command in `order`, so a stale or untracked `error` never
-/// wipes rows belonging to a live command. Notification rows are tagged with
-/// their source notification name and filtered on `resolve` against `ResponseSpec`
-/// (`notifications`, `own_rows_only`, `echo_key`). Correlated commands
-/// (`setupstream`, `ftinitupload`, `ftinitdownload`, `clientgetvariables`,
-/// `getconnectioninfo`, `s3ft_*`) match echoed parameters independently of
-/// whether the notification beats or follows the `error` line.
+/// Buffering is gated on `welcome_complete`, set when `channellistfinished`
+/// arrives, so welcome-sequence pushes do not pollute the first command's reply.
 pub struct CommandTracker {
-    pending: HashMap<i32, oneshot::Sender<CommandResult>>,
-    /// Non-correlated return_codes in send order, including commands the caller gave up on.
-    order: VecDeque<i32>,
-    /// Tagged rows per inline return_code; only the head of `order` receives new rows.
-    rows: HashMap<i32, Vec<BufferedRow>>,
-    /// return_codes whose caller gave up (timeout or send failure).
-    abandoned: HashSet<i32>,
-    /// Inline response matching rules by return_code.
-    inline_specs: HashMap<i32, TrackedInlineSpec>,
-    /// Correlated commands matched by echoed parameter value, ordered by rc for FIFO matching.
-    correlated: BTreeMap<i32, CorrelatedPending>,
+    pending: BTreeMap<i32, PendingCommand>,
     /// Local client ID (`clid`), used to filter `own_rows_only` responses by `invokerid`.
     own_clid: i32,
     next_rc: i32,
+    buffer: Vec<BufferedRow>,
     welcome_complete: bool,
 }
 
 impl CommandTracker {
     pub fn new() -> Self {
         Self {
-            pending: HashMap::new(),
-            order: VecDeque::new(),
-            rows: HashMap::new(),
-            abandoned: HashSet::new(),
-            inline_specs: HashMap::new(),
-            correlated: BTreeMap::new(),
+            pending: BTreeMap::new(),
             own_clid: 0,
             next_rc: 0,
+            buffer: Vec::new(),
             welcome_complete: false,
         }
     }
@@ -311,68 +70,39 @@ impl CommandTracker {
         self.own_clid = clid;
     }
 
-    fn allocate_pending(&mut self) -> (i32, oneshot::Receiver<CommandResult>) {
-        self.next_rc += 1;
-        let rc = self.next_rc;
-        let (tx, rx) = oneshot::channel();
-        self.pending.insert(rc, tx);
-        (rc, rx)
-    }
-
     #[cfg(test)]
     pub fn register(&mut self) -> (i32, oneshot::Receiver<CommandResult>) {
-        self.register_with_spec(None, None, Vec::new())
+        self.register_with_spec(None, None, None)
     }
 
     pub fn register_with_spec(
         &mut self,
         spec: Option<ResponseSpec>,
-        correlation: Option<String>,
-        echo: Vec<(&'static str, String)>,
-    ) -> (i32, oneshot::Receiver<CommandResult>) {
-        let tracked_corr = spec
-            .and_then(|s| s.correlated)
-            .map(TrackedCorrelatedSpec::from);
-        let tracked_inline = spec.map(|s| TrackedInlineSpec {
-            notifications: s.notifications.iter().copied().map(Cow::Borrowed).collect(),
-            own_rows_only: s.own_rows_only,
-            echo: echo
-                .into_iter()
-                .map(|(k, v)| (Cow::Borrowed(k), v))
-                .collect(),
-        });
-        self.register_tracked(tracked_corr, tracked_inline, correlation)
-    }
-
-    fn register_tracked(
-        &mut self,
-        corr_spec: Option<TrackedCorrelatedSpec>,
-        inline_spec: Option<TrackedInlineSpec>,
         mut correlation: Option<String>,
+        echo: Option<String>,
     ) -> (i32, oneshot::Receiver<CommandResult>) {
-        let (rc, rx) = self.allocate_pending();
-        if let Some(corr_spec) = corr_spec {
-            if corr_spec.key == "return_code" {
-                correlation = Some(rc.to_string());
-            }
-            if let Some(correlation) = correlation {
-                self.correlated.insert(
-                    rc,
-                    CorrelatedPending {
-                        spec: corr_spec,
-                        correlation,
-                        rows: Vec::new(),
-                        settled_ok: false,
-                    },
-                );
-                return (rc, rx);
-            }
+        self.next_rc += 1;
+        let rc = self.next_rc;
+        // The tracker's own number is the one request field no caller can supply.
+        if spec
+            .as_ref()
+            .and_then(|s| s.correlated.as_ref())
+            .is_some_and(|c| c.key == "return_code")
+        {
+            correlation = Some(rc.to_string());
         }
-        if let Some(inline) = inline_spec {
-            self.inline_specs.insert(rc, inline);
-        }
-        self.order.push_back(rc);
-        self.rows.insert(rc, Vec::new());
+        let (tx, rx) = oneshot::channel();
+        self.pending.insert(
+            rc,
+            PendingCommand {
+                tx,
+                spec,
+                correlation,
+                echo,
+                correlated: Vec::new(),
+                settled: None,
+            },
+        );
         (rc, rx)
     }
 
@@ -380,18 +110,29 @@ impl CommandTracker {
         self.register_command_with_spec(command, None)
     }
 
-    /// Register a command with an optional explicit [`CoreResponseSpec`] (from `with_voice_response`),
-    /// falling back to the built-in `response_spec()` table when `custom_spec` is `None`.
+    /// Register a command with an optional explicit [`ResponseSpec`] (from `with_voice_response`),
+    /// falling back to `crate::core::command::response_spec` when `custom_spec` is `None`.
     pub fn register_command_with_spec(
         &mut self,
         command: &str,
-        custom_spec: Option<&CoreResponseSpec>,
+        custom_spec: Option<&ResponseSpec>,
     ) -> (i32, oneshot::Receiver<CommandResult>) {
         let first_row = command.split('|').next().unwrap_or(command);
         let parsed = parse_command(first_row);
-        if let Some(custom) = custom_spec {
-            let corr_spec = custom.correlated.as_ref().map(TrackedCorrelatedSpec::from);
-            let correlation = corr_spec.as_ref().and_then(|c| {
+        let spec = match custom_spec {
+            Some(custom) => Some(custom.clone()),
+            None => {
+                let cmd_name = parsed
+                    .as_ref()
+                    .map(|c| c.name.as_str())
+                    .unwrap_or_else(|| first_row.split_whitespace().next().unwrap_or(""));
+                response_spec(cmd_name)
+            }
+        };
+        let correlation = spec
+            .as_ref()
+            .and_then(|s| s.correlated.as_ref())
+            .and_then(|c| {
                 if c.key == "return_code" {
                     None
                 } else {
@@ -400,325 +141,186 @@ impl CommandTracker {
                         .and_then(|p| p.params.get(c.key.as_ref()).cloned())
                 }
             });
-            let echo = custom
-                .echo_key
-                .as_ref()
-                .and_then(|key| {
-                    parsed
-                        .as_ref()
-                        .and_then(|p| p.params.get(key.as_ref()))
-                        .map(|val| (key.clone(), val.clone()))
-                })
-                .into_iter()
-                .collect();
-            let inline = TrackedInlineSpec {
-                notifications: custom.notifications.clone(),
-                own_rows_only: custom.own_rows_only,
-                echo,
-            };
-            return self.register_tracked(corr_spec, Some(inline), correlation);
-        }
-        let cmd_name = parsed
-            .as_ref()
-            .map(|c| c.name.as_str())
-            .unwrap_or_else(|| first_row.split_whitespace().next().unwrap_or(""));
-        let spec = response_spec(cmd_name);
-        let correlation = spec.and_then(|s| s.correlated).and_then(|c| {
-            if c.key == "return_code" {
-                None
-            } else {
-                parsed.as_ref().and_then(|p| p.params.get(c.key).cloned())
-            }
-        });
         let echo = spec
-            .map(|s| {
-                s.echo_keys
-                    .iter()
-                    .filter_map(|&key| {
-                        parsed
-                            .as_ref()
-                            .and_then(|p| p.params.get(key))
-                            .map(|val| (key, val.clone()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+            .as_ref()
+            .and_then(|s| s.echo_key.as_deref())
+            .and_then(|key| parsed.as_ref().and_then(|p| p.params.get(key).cloned()));
         self.register_with_spec(spec, correlation, echo)
     }
 
-    fn expects_inline(&self, name: &str) -> bool {
-        self.inline_specs
-            .values()
-            .any(|meta| meta.notifications.iter().any(|n| n.as_ref() == name))
-    }
-
-    #[cfg(test)]
-    pub fn buffer_notification(&mut self, name: &str, params: HashMap<String, String>) {
-        self.buffer_notification_rows(name, std::slice::from_ref(&params));
-    }
-
-    /// Offer all rows belonging to a single notification command line at once so
-    /// multi-row correlated notifications (e.g. `notify_presigned_urls return_code=1|url=...`)
-    /// settle with every row intact rather than settling on row 0.
-    pub fn buffer_notification_rows(&mut self, name: &str, rows: &[HashMap<String, String>]) {
-        if rows.is_empty() {
-            return;
-        }
-        if self.offer_correlated_rows(name, rows) {
-            return;
-        }
-        if !self.welcome_complete || self.pending.is_empty() || !self.expects_inline(name) {
-            return;
-        }
-        if let Some(rc) = self.order.front().copied() {
-            let bucket = self.rows.entry(rc).or_default();
-            for params in rows {
-                bucket.push(BufferedRow {
-                    source: Some(name.to_string()),
-                    params: params.clone(),
-                });
-            }
-        }
-    }
-
-    /// Offer all rows of a single notification packet to correlated in-flight commands.
-    pub fn offer_correlated_rows(&mut self, name: &str, rows: &[HashMap<String, String>]) -> bool {
-        if self.correlated.is_empty() || rows.is_empty() {
-            return false;
-        }
-        let mut matched_any = false;
-        let mut to_settle: Vec<i32> = Vec::new();
-        for params in rows {
-            let matched_rc = self.correlated.iter().find_map(|(&rc, entry)| {
-                if !entry.spec.notifications.iter().any(|n| n.as_ref() == name) {
-                    return None;
-                }
-                let value = params.get(entry.spec.key.as_ref())?.as_str();
-                (value == entry.correlation.as_str()).then_some(rc)
-            });
-            let Some(rc) = matched_rc else {
-                continue;
-            };
-            matched_any = true;
-
-            let is_failure = self.correlated.get(&rc).is_some_and(|entry| {
-                entry.spec.failure.as_deref() == Some(name)
-                    && params.get("status").map(String::as_str).unwrap_or("0") != "0"
-            });
-            if is_failure {
-                self.correlated.remove(&rc);
-                to_settle.retain(|&id| id != rc);
-                let code =
-                    crate::core::errors::parse_error_code(params.get("status").map(String::as_str));
-                let err = Error::ServerError {
-                    id: code.to_string(),
-                    server_message: params.get("msg").cloned().unwrap_or_default(),
-                    extra_message: params.get("extra_msg").filter(|s| !s.is_empty()).cloned(),
-                    failed_permission_id: crate::core::errors::parse_uint32_strict(
-                        params.get("failed_permid").map(String::as_str),
-                    ),
-                    failed_permission: params
-                        .get("failed_permission")
-                        .filter(|s| !s.is_empty())
-                        .cloned(),
-                };
-                if let Some(sender) = self.pending.remove(&rc) {
-                    let _ = sender.send(CommandResult {
-                        err: Some(err),
-                        data: Vec::new(),
-                    });
-                }
-                continue;
-            }
-
-            let should_settle = {
-                let entry = self
-                    .correlated
-                    .get_mut(&rc)
-                    .expect("matched correlated entry must still exist");
-                entry.rows.push(params.clone());
-                entry.settled_ok || entry.spec.ends_command
-            };
-            if should_settle && !to_settle.contains(&rc) {
-                to_settle.push(rc);
-            }
-        }
-
-        for rc in to_settle {
-            let rows = self
-                .correlated
-                .remove(&rc)
-                .map(|entry| entry.rows)
-                .unwrap_or_default();
-            if let Some(sender) = self.pending.remove(&rc) {
-                let _ = sender.send(CommandResult {
-                    err: None,
-                    data: rows,
-                });
-            }
-        }
-        matched_any
-    }
-
-    /// The caller stopped waiting for `rc`. Keep the slot in `order` until the
-    /// server's `error` line for it arrives (or a later command resolves past
-    /// it), so in-flight rows are not misattributed to the next command.
     pub fn unregister(&mut self, rc: i32) {
-        if self.correlated.remove(&rc).is_some() {
-            self.pending.remove(&rc);
-            return;
-        }
-        if self.pending.remove(&rc).is_some() {
-            self.abandoned.insert(rc);
-        }
-    }
-
-    /// Remove a request which never reached the transport; no late reply is expected.
-    pub fn discard_unsent(&mut self, rc: i32) {
         self.pending.remove(&rc);
-        self.order.retain(|id| *id != rc);
-        self.rows.remove(&rc);
-        self.inline_specs.remove(&rc);
-        self.abandoned.remove(&rc);
-        self.correlated.remove(&rc);
     }
 
+    /// Marks the end of the welcome sequence and drops what it left behind.
     pub fn signal_welcome_complete(&mut self) {
         self.welcome_complete = true;
-        for rows in self.rows.values_mut() {
-            rows.clear();
-        }
+        self.buffer.clear();
     }
 
+    /// Whether some in-flight command declared `name` as its answer.
+    pub fn expects(&self, name: &str) -> bool {
+        self.pending.values().any(|p| {
+            let Some(spec) = p.spec.as_ref() else {
+                return false;
+            };
+            spec.notifications.iter().any(|n| n.as_ref() == name)
+                || spec
+                    .correlated
+                    .as_ref()
+                    .is_some_and(|c| c.notifications.iter().any(|n| n.as_ref() == name))
+        })
+    }
+
+    /// Hold a nameless data row until the next `error` says which command it answered.
     pub fn buffer(&mut self, params: HashMap<String, String>) {
-        if !self.welcome_complete {
-            return;
-        }
-        if self.pending.is_empty() {
-            return;
-        }
-        if let Some(rc) = self.order.front().copied() {
-            self.rows.entry(rc).or_default().push(BufferedRow {
-                source: None,
-                params,
-            });
-        }
+        self.buffer_named("", params);
     }
 
-    /// Buffer a named non-notification command row (e.g. post-welcome `channellist` or unknown
-    /// named command) tagged with its command name so it only answers a `ResponseSpec` that declared it.
-    pub fn buffer_named(&mut self, name: &str, params: HashMap<String, String>) {
-        if !self.welcome_complete || self.pending.is_empty() || !self.expects_inline(name) {
+    /// Hold a row tagged with `source` (notification or command name, or `""` for nameless rows)
+    /// until the next `error` says which command it answered.
+    pub fn buffer_named(&mut self, source: &str, params: HashMap<String, String>) {
+        if !self.welcome_complete || self.pending.is_empty() {
             return;
         }
-        if let Some(rc) = self.order.front().copied() {
-            self.rows.entry(rc).or_default().push(BufferedRow {
-                source: Some(name.to_string()),
-                params,
-            });
-        }
+        self.buffer.push(BufferedRow {
+            source: source.to_string(),
+            params,
+        });
     }
 
-    fn resolve_correlated(&mut self, rc: i32, err: Option<Error>) {
-        if err.is_some() {
-            self.correlated.remove(&rc);
-            if let Some(sender) = self.pending.remove(&rc) {
-                let _ = sender.send(CommandResult {
-                    err,
+    /// Offer one notification row to commands answered after their `error`.
+    ///
+    /// Matching is on the echoed request field, so it does not matter whether the
+    /// notification beats the `error` or follows it.
+    pub fn offer_correlated(&mut self, name: &str, params: &HashMap<String, String>) {
+        let matched_rc = self.pending.iter().find_map(|(&rc, p)| {
+            let c = p.spec.as_ref()?.correlated.as_ref()?;
+            let expected = p.correlation.as_deref()?;
+            if !c.notifications.iter().any(|n| n.as_ref() == name) {
+                return None;
+            }
+            let actual = params.get(c.key.as_ref())?.as_str();
+            (actual == expected).then_some(rc)
+        });
+        let Some(rc) = matched_rc else {
+            return;
+        };
+
+        let is_failure = self.pending.get(&rc).is_some_and(|p| {
+            p.spec
+                .as_ref()
+                .and_then(|s| s.correlated.as_ref())
+                .and_then(|c| c.failure.as_deref())
+                == Some(name)
+                && params.get("status").map(String::as_str).unwrap_or("0") != "0"
+        });
+        if is_failure {
+            let code =
+                crate::core::errors::parse_error_code(params.get("status").map(String::as_str));
+            let err = Error::ServerError {
+                code,
+                server_message: params.get("msg").cloned().unwrap_or_default(),
+                extra_message: params.get("extra_msg").filter(|s| !s.is_empty()).cloned(),
+                failed_permission_id: None,
+                failed_permission: None,
+            };
+            self.settle(
+                rc,
+                CommandResult {
+                    err: Some(err),
                     data: Vec::new(),
-                });
-            }
+                },
+            );
             return;
         }
-        let has_rows = self
-            .correlated
-            .get(&rc)
-            .is_some_and(|entry| !entry.rows.is_empty());
-        if has_rows {
-            let rows = self
-                .correlated
-                .remove(&rc)
-                .map(|entry| entry.rows)
-                .unwrap_or_default();
-            if let Some(sender) = self.pending.remove(&rc) {
-                let _ = sender.send(CommandResult {
-                    err: None,
-                    data: rows,
-                });
-            }
-            return;
-        }
-        if self.pending.contains_key(&rc) {
-            if let Some(entry) = self.correlated.get_mut(&rc) {
-                entry.settled_ok = true;
-            }
+
+        let should_settle = if let Some(p) = self.pending.get_mut(&rc) {
+            p.correlated.push(params.clone());
+            let ends_command = p
+                .spec
+                .as_ref()
+                .and_then(|s| s.correlated.as_ref())
+                .is_some_and(|c| c.ends_command);
+            p.settled.is_some() || ends_command
         } else {
-            self.correlated.remove(&rc);
+            false
+        };
+        if should_settle && let Some(p) = self.pending.remove(&rc) {
+            let mut data = p.settled.map(|s| s.data).unwrap_or_default();
+            data.extend(p.correlated);
+            let _ = p.tx.send(CommandResult { err: None, data });
         }
     }
 
     pub fn resolve(&mut self, rc: i32, err: Option<Error>) {
-        if self.correlated.contains_key(&rc) {
-            self.resolve_correlated(rc, err);
+        let rows = std::mem::take(&mut self.buffer);
+        let Some(p) = self.pending.get(&rc) else {
             return;
-        }
-        // The server answers in order, so an abandoned command ahead of `rc`
-        // that is still unresolved never received a reply: the rows buffered for
-        // it actually belong to `rc` and must be carried over.
-        let mut raw_rows: Vec<BufferedRow> = Vec::new();
-        while let Some(front) = self.order.front().copied() {
-            if front == rc || self.pending.contains_key(&front) {
-                break;
-            }
-            self.order.pop_front();
-            self.abandoned.remove(&front);
-            self.inline_specs.remove(&front);
-            if let Some(mut carried) = self.rows.remove(&front) {
-                raw_rows.append(&mut carried);
-            }
-        }
-
-        self.order.retain(|queued| *queued != rc);
-        self.abandoned.remove(&rc);
-        let meta = self.inline_specs.remove(&rc);
-        if let Some(mut own) = self.rows.remove(&rc) {
-            raw_rows.append(&mut own);
-        }
-
+        };
         let own_clid_str = self.own_clid.to_string();
-        let data: Vec<HashMap<String, String>> = raw_rows
+        let data: Vec<HashMap<String, String>> = rows
             .into_iter()
-            .filter(|row| row_answers(meta.as_ref(), row, &own_clid_str))
+            .filter(|row| row_answers(p, row, &own_clid_str))
             .map(|row| row.params)
             .collect();
-
-        if let Some(sender) = self.pending.remove(&rc) {
-            let _ = sender.send(CommandResult { err, data });
+        if err.is_some() {
+            self.settle(rc, CommandResult { err, data });
+            return;
+        }
+        // Answered after the error: hold the result until the answer arrives, or
+        // the caller's timeout gives up on it.
+        let wait_for_correlated = p
+            .spec
+            .as_ref()
+            .and_then(|s| s.correlated.as_ref())
+            .is_some()
+            && p.correlation.is_some()
+            && p.correlated.is_empty();
+        if wait_for_correlated {
+            if let Some(p) = self.pending.get_mut(&rc) {
+                p.settled = Some(CommandResult { err: None, data });
+            }
+            return;
+        }
+        if let Some(p) = self.pending.remove(&rc) {
+            let mut combined = data;
+            combined.extend(p.correlated);
+            let _ = p.tx.send(CommandResult {
+                err: None,
+                data: combined,
+            });
         }
     }
 
-    /// The server answered a command that carries no `return_code` (a command
-    /// sent without one). Such a command never contributed rows, so there is
-    /// nothing to discard — in particular this must not clear a live command's
-    /// rows.
-    pub fn on_untracked_reply(&mut self) {}
+    pub fn discard_buffer(&mut self) {
+        self.buffer.clear();
+    }
 
-    /// Forget every pending command and fail it with `err`.
+    /// Discard buffered rows when the server answers an unsolicited/no-RC command.
+    pub fn on_untracked_reply(&mut self) {
+        self.discard_buffer();
+    }
+
+    /// Forget every command and fail it with `err`.
     /// `next_rc` stays monotonic across resets so late replies from an earlier
     /// connection can never collide with new commands.
     pub fn reset(&mut self, err: Error) {
-        self.inline_specs.clear();
-        for (_, sender) in self.pending.drain() {
-            let _ = sender.send(CommandResult {
+        let pending = std::mem::take(&mut self.pending);
+        for (_, p) in pending {
+            let _ = p.tx.send(CommandResult {
                 err: Some(err.clone()),
                 data: Vec::new(),
             });
         }
-        self.order.clear();
-        self.rows.clear();
-        self.abandoned.clear();
-        self.correlated.clear();
+        self.buffer.clear();
         self.welcome_complete = false;
+    }
+
+    fn settle(&mut self, rc: i32, result: CommandResult) {
+        if let Some(p) = self.pending.remove(&rc) {
+            let _ = p.tx.send(result);
+        }
     }
 
     #[cfg(test)]
@@ -727,46 +329,41 @@ impl CommandTracker {
     }
 
     #[cfg(test)]
-    pub(crate) fn is_abandoned(&self, rc: i32) -> bool {
-        self.abandoned.contains(&rc)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_in_order(&self, rc: i32) -> bool {
-        self.order.contains(&rc)
-    }
-
-    #[cfg(test)]
     pub(crate) fn has_correlated_spec(&self, rc: i32) -> bool {
-        self.correlated.contains_key(&rc)
+        self.pending
+            .get(&rc)
+            .and_then(|p| p.spec.as_ref())
+            .and_then(|s| s.correlated.as_ref())
+            .is_some()
     }
 }
 
-fn row_answers(meta: Option<&TrackedInlineSpec>, row: &BufferedRow, own_clid_str: &str) -> bool {
-    let Some(ref source) = row.source else {
+fn row_answers(p: &PendingCommand, row: &BufferedRow, own_clid_str: &str) -> bool {
+    if row.source.is_empty() {
         return true;
-    };
-    let Some(meta) = meta else {
+    }
+    let Some(spec) = p.spec.as_ref() else {
         return false;
     };
-    if !meta
+    if !spec
         .notifications
         .iter()
-        .any(|n| n.as_ref() == source.as_str())
+        .any(|n| n.as_ref() == row.source.as_str())
     {
         return false;
     }
-    if meta.own_rows_only && row.params.get("invokerid").map(String::as_str) != Some(own_clid_str) {
+    if spec.own_rows_only && row.params.get("invokerid").map(String::as_str) != Some(own_clid_str) {
         return false;
     }
-    for (key, expected) in &meta.echo {
-        if let Some(actual) = row.params.get(key.as_ref())
-            && actual != expected
-        {
-            return false;
-        }
+    // A row that carries the key and names another value was meant for another
+    // request; one that does not carry it is taken.
+    let (Some(key), Some(expected)) = (spec.echo_key.as_deref(), p.echo.as_deref()) else {
+        return true;
+    };
+    match row.params.get(key) {
+        Some(actual) => actual == expected,
+        None => true,
     }
-    true
 }
 
 /// Parse and handle an `error` command from the server.
@@ -776,23 +373,31 @@ pub fn parse_server_error(params: &HashMap<String, String>) -> (Option<Error>, O
     (err.map(Error::from), rc.and_then(|v| i32::try_from(v).ok()))
 }
 
-/// Append a return_code parameter to a command string if not already present.
-pub fn append_return_code(cmd: &str, rc: i32) -> String {
+/// Append the tracker's `return_code` to a command.
+///
+/// Unconditionally rejects any command that already carries a `return_code`
+/// parameter (matching `teamspeak-js` `appendReturnCode`).
+pub fn append_return_code(cmd: &str, rc: i32) -> Result<String, Error> {
     if parse_command(cmd).is_some_and(|parsed| parsed.params.contains_key("return_code")) {
-        cmd.to_string()
-    } else {
-        format!("{} return_code={}", cmd, rc)
+        return Err(Error::Teamspeak(
+            "commands must not carry their own return_code; the client assigns it".into(),
+        ));
     }
+    Ok(format!("{cmd} return_code={rc}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandTracker, response_spec};
     use std::collections::HashMap;
 
-    fn row(key: &str) -> HashMap<String, String> {
-        HashMap::from([("k".to_string(), key.to_string())])
-    }
+    use tokio::sync::oneshot;
+
+    use crate::Error;
+    use crate::core::command::{
+        CommandRequest, ResponseSpec, get_voice_response, response_spec, with_voice_response,
+    };
+
+    use super::{CommandResult, CommandTracker, append_return_code};
 
     fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -801,674 +406,837 @@ mod tests {
             .collect()
     }
 
-    fn keys(rows: &[HashMap<String, String>]) -> Vec<String> {
-        rows.iter().map(|r| r["k"].clone()).collect()
-    }
-
-    fn tracker_past_welcome() -> CommandTracker {
-        let mut tracker = CommandTracker::new();
-        tracker.signal_welcome_complete();
-        tracker
+    fn ready(own_client_id: i32) -> CommandTracker {
+        let mut t = CommandTracker::new();
+        t.set_own_client_id(own_client_id);
+        t.signal_welcome_complete();
+        t
     }
 
     #[test]
-    fn rows_are_resolved_to_their_own_command() {
-        let mut tracker = tracker_past_welcome();
-        let (rc_a, mut rx_a) = tracker.register();
-        let (rc_b, mut rx_b) = tracker.register();
+    fn gives_nameless_rows_to_the_command_whose_error_follows_them() {
+        let mut t = ready(0);
+        let (rc, mut done) = t.register();
+        t.buffer(map(&[("cid", "1")]));
+        t.buffer(map(&[("cid", "2")]));
+        t.resolve(rc, None);
 
-        tracker.buffer(row("a"));
-        tracker.resolve(rc_a, None);
-        tracker.buffer(row("b"));
-        tracker.resolve(rc_b, None);
-
-        let first = rx_a.try_recv().expect("first command resolved");
-        assert_eq!(keys(&first.data), vec!["a"]);
-        let second = rx_b.try_recv().expect("second command resolved");
-        assert_eq!(keys(&second.data), vec!["b"]);
-    }
-
-    #[test]
-    fn stale_error_does_not_wipe_live_rows() {
-        let mut tracker = tracker_past_welcome();
-        let (rc, mut rx) = tracker.register();
-        tracker.buffer(row("a"));
-
-        tracker.resolve(99, None);
-
-        tracker.resolve(rc, None);
-        let result = rx.try_recv().expect("command resolved");
-        assert_eq!(keys(&result.data), vec!["a"]);
-    }
-
-    #[test]
-    fn untracked_reply_does_not_wipe_live_rows() {
-        let mut tracker = tracker_past_welcome();
-        let (rc, mut rx) = tracker.register();
-        tracker.buffer(row("a"));
-
-        tracker.on_untracked_reply();
-
-        tracker.resolve(rc, None);
-        let result = rx.try_recv().expect("command resolved");
-        assert_eq!(keys(&result.data), vec!["a"]);
-    }
-
-    #[test]
-    fn skipped_command_hands_its_rows_to_the_next_one() {
-        let mut tracker = tracker_past_welcome();
-        let (rc_a, _rx_a) = tracker.register();
-        let (rc_b, mut rx_b) = tracker.register();
-
-        tracker.buffer(row("b"));
-        tracker.unregister(rc_a);
-        tracker.resolve(rc_b, None);
-
-        let result = rx_b.try_recv().expect("command resolved");
-        assert_eq!(keys(&result.data), vec!["b"]);
-    }
-
-    #[test]
-    fn late_reply_of_timed_out_command_is_dropped() {
-        let mut tracker = tracker_past_welcome();
-        let (rc_a, _rx_a) = tracker.register();
-        let (rc_b, mut rx_b) = tracker.register();
-        tracker.unregister(rc_a);
-
-        tracker.buffer(row("a-tail"));
-        tracker.resolve(rc_a, None);
-
-        tracker.buffer(row("b"));
-        tracker.resolve(rc_b, None);
-
-        let result = rx_b.try_recv().expect("command resolved");
-        assert_eq!(keys(&result.data), vec!["b"]);
-    }
-
-    #[test]
-    fn notification_answers_only_enter_the_matching_query() {
-        let mut tracker = tracker_past_welcome();
-        let (rc, mut response) = tracker.register_command("ftgetfilelist cid=2 path=/");
-        tracker.buffer_notification("notifyclientupdated", row("unrelated"));
-        tracker.buffer_notification("notifyservergrouplist", row("wrong-query"));
-        tracker.buffer_notification("notifyfilelist", row("file"));
-        tracker.resolve(rc, None);
-        assert_eq!(keys(&response.try_recv().unwrap().data), vec!["file"]);
-        for (cmd, notify) in [
-            ("banlist", "notifybanlist"),
-            ("channelgetdescription cid=1", "notifychanneledited"),
-            ("clientdblist", "notifyclientdblist"),
-            (
-                "privilegekeyadd tokentype=0 tokenid1=6 tokenid2=0",
-                "notifytokenadd",
-            ),
-        ] {
-            let (rc, mut response) = tracker.register_command(cmd);
-            tracker.buffer_notification(notify, row(cmd));
-            tracker.resolve(rc, None);
-            assert_eq!(keys(&response.try_recv().unwrap().data), vec![cmd]);
-        }
-        let (rc, mut response) = tracker.register_command("clientinfo clid=1");
-        tracker.buffer_notification("notifyfilelist", row("unsolicited"));
-        tracker.resolve(rc, None);
-        assert!(response.try_recv().unwrap().data.is_empty());
         assert_eq!(
-            super::append_return_code("sendtextmessage msg=a\\sreturn_code=1", 7),
-            "sendtextmessage msg=a\\sreturn_code=1 return_code=7"
+            done.try_recv().expect("resolved").data,
+            vec![map(&[("cid", "1")]), map(&[("cid", "2")])]
         );
     }
 
     #[test]
-    fn own_rows_only_filters_channelcreate_by_own_invoker_id() {
-        let mut tracker = tracker_past_welcome();
-        tracker.set_own_client_id(5);
+    fn keeps_two_in_flight_answers_apart() {
+        let mut t = ready(0);
+        let (first, mut first_done) = t.register();
+        let (second, mut second_done) = t.register();
 
-        let (rc, mut rx) = tracker.register_command("channelcreate channel_name=Demo");
-        tracker.buffer_notification(
-            "notifychannelcreated",
-            map(&[("cid", "8"), ("invokerid", "9")]),
-        );
-        tracker.buffer_notification(
-            "notifychannelcreated",
-            map(&[("cid", "9"), ("invokerid", "5")]),
-        );
-        tracker.resolve(rc, None);
+        t.buffer(map(&[("cid", "1")]));
+        t.resolve(first, None);
+        t.buffer(map(&[("clid", "7")]));
+        t.resolve(second, None);
 
-        let res = rx.try_recv().expect("channelcreate resolved");
-        assert_eq!(res.data, vec![map(&[("cid", "9"), ("invokerid", "5")])]);
+        assert_eq!(
+            first_done.try_recv().expect("first").data,
+            vec![map(&[("cid", "1")])]
+        );
+        assert_eq!(
+            second_done.try_recv().expect("second").data,
+            vec![map(&[("clid", "7")])]
+        );
     }
 
     #[test]
-    fn echo_key_filters_mismatched_rows_and_keeps_missing_or_unrequested_echo() {
-        let mut tracker = tracker_past_welcome();
+    fn takes_a_declared_notification_as_the_commands_data() {
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(response_spec("servergrouplist"), None, None);
+        t.buffer_named(
+            "notifyservergrouplist",
+            map(&[("sgid", "6"), ("name", "Server Admin")]),
+        );
+        t.resolve(rc, None);
 
-        // channelgetdescription echoes cid: matching cid and rows without cid are kept; other cid dropped.
-        let (rc1, mut rx1) = tracker.register_command("channelgetdescription cid=4");
-        tracker.buffer_notification(
+        assert_eq!(
+            done.try_recv().expect("resolved").data,
+            vec![map(&[("sgid", "6"), ("name", "Server Admin")])]
+        );
+    }
+
+    #[test]
+    fn clientgetvariables_correlates_before_after_and_ignores_other_clids() {
+        let spec = response_spec("clientgetvariables");
+        let row = |clid: &str| map(&[("clid", clid), ("client_nickname", &format!("c{clid}"))]);
+
+        // Before the error.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(spec.clone(), Some("7".into()), None);
+        t.offer_correlated("notifyclientupdated", &row("3"));
+        t.offer_correlated("notifyclientupdated", &row("7"));
+        t.offer_correlated("notifyclientupdated", &row("9"));
+        t.resolve(rc, None);
+        assert_eq!(done.try_recv().expect("before").data, vec![row("7")]);
+
+        // After the error.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(spec.clone(), Some("7".into()), None);
+        t.resolve(rc, None);
+        assert!(done.try_recv().is_err());
+        t.offer_correlated("notifyclientupdated", &row("3"));
+        assert!(done.try_recv().is_err());
+        t.offer_correlated("notifyclientupdated", &row("7"));
+        assert_eq!(done.try_recv().expect("after").data, vec![row("7")]);
+
+        // Never takes a row for another clid.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(spec, Some("7".into()), None);
+        t.offer_correlated("notifyclientupdated", &row("3"));
+        t.resolve(rc, None);
+        t.offer_correlated("notifyclientupdated", &row("9"));
+        t.offer_correlated("notifyclientupdated", &row("7"));
+        assert_eq!(done.try_recv().expect("matched").data, vec![row("7")]);
+    }
+
+    #[test]
+    fn getconnectioninfo_handles_before_after_concurrent_and_error() {
+        let spec = response_spec("getconnectioninfo");
+        let row = |clid: &str| map(&[("clid", clid), ("connection_ping", "1")]);
+
+        // Before error.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(spec.clone(), Some("8".into()), None);
+        t.offer_correlated("notifyconnectioninfo", &row("8"));
+        t.resolve(rc, None);
+        assert_eq!(done.try_recv().expect("before").data, vec![row("8")]);
+
+        // Error first, row after.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(spec.clone(), Some("8".into()), None);
+        t.resolve(rc, None);
+        assert!(done.try_recv().is_err());
+        t.offer_correlated("notifyconnectioninfo", &row("8"));
+        assert_eq!(done.try_recv().expect("after").data, vec![row("8")]);
+
+        // Ignores rows for other clients.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(spec.clone(), Some("8".into()), None);
+        t.offer_correlated("notifyconnectioninfo", &row("3"));
+        t.resolve(rc, None);
+        t.offer_correlated("notifyconnectioninfo", &row("9"));
+        t.offer_correlated("notifyconnectioninfo", &row("8"));
+        assert_eq!(done.try_recv().expect("filtered").data, vec![row("8")]);
+
+        // Two concurrent in-flight commands for different clients interleaved with errors.
+        let mut t = ready(0);
+        let (b, mut b_done) = t.register_with_spec(spec.clone(), Some("192".into()), None);
+        let (c, mut c_done) = t.register_with_spec(spec.clone(), Some("193".into()), None);
+        t.resolve(b, None);
+        t.offer_correlated("notifyconnectioninfo", &row("192"));
+        t.offer_correlated("notifyconnectioninfo", &row("193"));
+        t.resolve(c, None);
+        assert_eq!(b_done.try_recv().expect("b").data, vec![row("192")]);
+        assert_eq!(c_done.try_recv().expect("c").data, vec![row("193")]);
+
+        // Fails on server error without waiting for a row, retaining any buffered nameless data.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(spec, Some("8".into()), None);
+        t.buffer(map(&[("detail", "kept")]));
+        let err = Error::ServerError {
+            code: 512,
+            server_message: "invalid clientID".into(),
+            extra_message: None,
+            failed_permission_id: None,
+            failed_permission: None,
+        };
+        t.resolve(rc, Some(err));
+        let res = done.try_recv().expect("refused");
+        assert!(matches!(
+            res.err,
+            Some(Error::ServerError { code: 512, .. })
+        ));
+        assert_eq!(res.data, vec![map(&[("detail", "kept")])]);
+    }
+
+    #[test]
+    fn echo_key_takes_row_without_echoed_key_and_every_row_when_unrequested() {
+        let mut t = ready(0);
+        let (first, mut first_done) = t.register_with_spec(
+            response_spec("channelgetdescription"),
+            None,
+            Some("4".into()),
+        );
+        t.buffer_named(
             "notifychanneledited",
             map(&[("channel_description", "no cid")]),
         );
-        tracker.buffer_notification(
+        t.buffer_named(
             "notifychanneledited",
             map(&[("cid", "5"), ("channel_description", "other")]),
         );
-        tracker.buffer_notification(
-            "notifychanneledited",
-            map(&[("cid", "4"), ("channel_description", "mine")]),
-        );
-        tracker.resolve(rc1, None);
+        t.resolve(first, None);
         assert_eq!(
-            rx1.try_recv().unwrap().data,
-            vec![
-                map(&[("channel_description", "no cid")]),
-                map(&[("cid", "4"), ("channel_description", "mine")]),
-            ]
+            first_done.try_recv().expect("first").data,
+            vec![map(&[("channel_description", "no cid")])]
         );
 
-        // Request without cid takes every matching notification row.
-        let (rc2, mut rx2) = tracker.register_command("channelgetdescription");
-        tracker.buffer_notification("notifychanneledited", map(&[("cid", "3")]));
-        tracker.resolve(rc2, None);
-        assert_eq!(rx2.try_recv().unwrap().data, vec![map(&[("cid", "3")])]);
-
-        // Echo keys isolate point-lookup rows cleanly (e.g. clientgetids by cluid).
-        let (rc3, mut rx3) = tracker.register_command("clientgetids cluid=uid-a=");
-        tracker.buffer_notification(
-            "notifyclientids",
-            map(&[("cluid", "uid-b="), ("clid", "2")]),
-        );
-        tracker.buffer_notification(
-            "notifyclientids",
-            map(&[("cluid", "uid-a="), ("clid", "7")]),
-        );
-        tracker.resolve(rc3, None);
+        let (second, mut second_done) =
+            t.register_with_spec(response_spec("channelgetdescription"), None, None);
+        t.buffer_named("notifychanneledited", map(&[("cid", "3")]));
+        t.resolve(second, None);
         assert_eq!(
-            rx3.try_recv().unwrap().data,
-            vec![map(&[("cluid", "uid-a="), ("clid", "7")])]
-        );
-
-        // Multi-key echo filtering (channelgroupclientlist with cid + cgid).
-        let (rc4, mut rx4) = tracker.register_command("channelgroupclientlist cid=2 cgid=5");
-        tracker.buffer_notification(
-            "notifychannelgroupclientlist",
-            map(&[("cid", "2"), ("cgid", "6"), ("cldbid", "1")]),
-        );
-        tracker.buffer_notification(
-            "notifychannelgroupclientlist",
-            map(&[("cid", "3"), ("cgid", "5"), ("cldbid", "2")]),
-        );
-        tracker.buffer_notification(
-            "notifychannelgroupclientlist",
-            map(&[("cid", "2"), ("cgid", "5"), ("cldbid", "3")]),
-        );
-        tracker.resolve(rc4, None);
-        assert_eq!(
-            rx4.try_recv().unwrap().data,
-            vec![map(&[("cid", "2"), ("cgid", "5"), ("cldbid", "3")])]
-        );
-
-        // Single-key lookup specs: clid, cldbid, sgid.
-        let (rc5, mut rx5) = tracker.register_command("servergroupclientlist sgid=9 -names");
-        tracker.buffer_notification(
-            "notifyservergroupclientlist",
-            map(&[("sgid", "8"), ("cldbid", "1")]),
-        );
-        tracker.buffer_notification(
-            "notifyservergroupclientlist",
-            map(&[("sgid", "9"), ("cldbid", "2")]),
-        );
-        tracker.resolve(rc5, None);
-        assert_eq!(
-            rx5.try_recv().unwrap().data,
-            vec![map(&[("sgid", "9"), ("cldbid", "2")])]
+            second_done.try_recv().expect("second").data,
+            vec![map(&[("cid", "3")])]
         );
     }
 
     #[test]
-    fn correlated_clientgetvariables_and_getconnectioninfo_handle_before_after_and_concurrent() {
-        let mut tracker = tracker_past_welcome();
+    fn leaves_undeclared_notifications_out() {
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(response_spec("servergrouplist"), None, None);
+        t.buffer_named("notifyclientmoved", map(&[("clid", "3"), ("ctid", "2")]));
+        t.resolve(rc, None);
 
-        // 1. clientgetvariables: row before error, ignoring other clids.
-        let (rc1, mut rx1) = tracker.register_command("clientgetvariables clid=7");
-        tracker.buffer_notification(
-            "notifyclientupdated",
-            map(&[("clid", "3"), ("client_nickname", "c3")]),
-        );
-        tracker.buffer_notification(
-            "notifyclientupdated",
-            map(&[("clid", "7"), ("client_nickname", "c7")]),
-        );
-        tracker.buffer_notification(
-            "notifyclientupdated",
-            map(&[("clid", "9"), ("client_nickname", "c9")]),
-        );
-        tracker.resolve(rc1, None);
-        assert_eq!(
-            rx1.try_recv().unwrap().data,
-            vec![map(&[("clid", "7"), ("client_nickname", "c7")])]
-        );
+        assert!(done.try_recv().expect("resolved").data.is_empty());
+    }
 
-        // 2. clientgetvariables: error before row (TS6 concurrent pattern).
-        let (rc2, mut rx2) = tracker.register_command("clientgetvariables clid=7");
-        tracker.resolve(rc2, None);
-        assert!(rx2.try_recv().is_err());
-        tracker.buffer_notification(
-            "notifyclientupdated",
-            map(&[("clid", "3"), ("client_nickname", "c3")]),
+    #[test]
+    fn keeps_only_the_rows_this_client_invoked_when_spec_says_so() {
+        let mut t = ready(5);
+        let (rc, mut done) = t.register_with_spec(response_spec("channelcreate"), None, None);
+        t.buffer_named(
+            "notifychannelcreated",
+            map(&[("cid", "8"), ("invokerid", "9")]),
         );
-        assert!(rx2.try_recv().is_err());
-        tracker.buffer_notification(
-            "notifyclientupdated",
-            map(&[("clid", "7"), ("client_nickname", "c7")]),
+        t.buffer_named(
+            "notifychannelcreated",
+            map(&[("cid", "9"), ("invokerid", "5")]),
         );
-        assert_eq!(
-            rx2.try_recv().unwrap().data,
-            vec![map(&[("clid", "7"), ("client_nickname", "c7")])]
-        );
+        t.resolve(rc, None);
 
-        // 3. getconnectioninfo: two concurrent in-flight requests interleaved with errors.
-        let (rc_b, mut rx_b) = tracker.register_command("getconnectioninfo clid=192");
-        let (rc_c, mut rx_c) = tracker.register_command("getconnectioninfo clid=193");
-        tracker.resolve(rc_b, None);
-        assert!(rx_b.try_recv().is_err());
-        tracker.buffer_notification(
-            "notifyconnectioninfo",
-            map(&[("clid", "192"), ("connection_ping", "12")]),
-        );
-        tracker.buffer_notification(
-            "notifyconnectioninfo",
-            map(&[("clid", "193"), ("connection_ping", "34")]),
-        );
-        tracker.resolve(rc_c, None);
         assert_eq!(
-            rx_b.try_recv().unwrap().data,
-            vec![map(&[("clid", "192"), ("connection_ping", "12")])]
-        );
-        assert_eq!(
-            rx_c.try_recv().unwrap().data,
-            vec![map(&[("clid", "193"), ("connection_ping", "34")])]
+            done.try_recv().expect("resolved").data,
+            vec![map(&[("cid", "9"), ("invokerid", "5")])]
         );
     }
 
     #[test]
-    fn correlated_file_transfer_waits_for_answer_and_turns_status_failure_into_server_error() {
-        let mut tracker = tracker_past_welcome();
+    fn drops_rows_sent_before_welcome_sequence_ends() {
+        let mut t = CommandTracker::new();
+        let (rc, mut done) = t.register();
+        t.buffer(map(&[("cid", "0")]));
+        t.resolve(rc, None);
 
-        // Success notification arriving after error id=0.
-        let (rc1, mut rx1) =
-            tracker.register_command("ftinitupload clientftfid=4 name=/a cid=0 size=10");
-        tracker.resolve(rc1, None);
-        assert!(rx1.try_recv().is_err());
-        tracker.buffer_notification(
-            "notifystartupload",
-            map(&[("clientftfid", "5"), ("ftkey", "other")]),
-        );
-        assert!(rx1.try_recv().is_err());
-        tracker.buffer_notification(
-            "notifystartupload",
-            map(&[("clientftfid", "4"), ("ftkey", "mine"), ("port", "30033")]),
-        );
-        let ok = rx1.try_recv().expect("upload resolved");
-        assert!(ok.err.is_none());
+        assert!(done.try_recv().expect("resolved").data.is_empty());
+    }
+
+    #[test]
+    fn on_untracked_reply_and_abandoned_slots_discard_buffered_rows() {
+        // Untracked reply (error with no return_code) discards buffered rows.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register();
+        t.buffer(map(&[("stale", "1")]));
+        t.on_untracked_reply();
+        t.buffer(map(&[("live", "2")]));
+        t.resolve(rc, None);
         assert_eq!(
-            ok.data,
+            done.try_recv().expect("resolved").data,
+            vec![map(&[("live", "2")])]
+        );
+
+        // Resolving an unregistered/abandoned rc drops buffered rows rather than carrying them forward.
+        let mut t = ready(0);
+        let (rc_a, _rx_a) = t.register();
+        let (rc_b, mut rx_b) = t.register();
+        t.unregister(rc_a);
+        t.buffer(map(&[("k", "a-tail")]));
+        t.resolve(rc_a, None);
+        t.buffer(map(&[("k", "b")]));
+        t.resolve(rc_b, None);
+        assert_eq!(rx_b.try_recv().expect("b").data, vec![map(&[("k", "b")])]);
+
+        // Resolving an unknown rc also drops buffered rows before it.
+        let mut t = ready(0);
+        let (rc, mut rx) = t.register();
+        t.buffer(map(&[("k", "for-unknown")]));
+        t.resolve(999, None);
+        t.resolve(rc, None);
+        assert!(rx.try_recv().expect("resolved").data.is_empty());
+    }
+
+    #[test]
+    fn correlated_file_transfer_answers_and_status_failure_only_keep_extra_msg() {
+        let upload = response_spec("ftinitupload");
+
+        // Waits for the answer the error promised.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(upload.clone(), Some("4".into()), None);
+        t.resolve(rc, None);
+        assert!(done.try_recv().is_err());
+        t.offer_correlated(
+            "notifystartupload",
+            &map(&[("clientftfid", "4"), ("ftkey", "k"), ("port", "30033")]),
+        );
+        assert_eq!(
+            done.try_recv().expect("upload").data,
             vec![map(&[
                 ("clientftfid", "4"),
-                ("ftkey", "mine"),
+                ("ftkey", "k"),
                 ("port", "30033")
             ])]
         );
 
-        // Failure via notifystatusfiletransfer preserves status code, message, and extra_msg.
-        let (rc2, mut rx2) =
-            tracker.register_command("ftinitupload clientftfid=8 name=/a.txt cid=0 size=10");
-        tracker.resolve(rc2, None);
-        tracker.buffer_notification(
+        // Accepts the answer when it beats the error.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(upload.clone(), Some("4".into()), None);
+        t.offer_correlated(
+            "notifystartupload",
+            &map(&[("clientftfid", "4"), ("ftkey", "k")]),
+        );
+        t.resolve(rc, None);
+        assert_eq!(
+            done.try_recv().expect("beat").data,
+            vec![map(&[("clientftfid", "4"), ("ftkey", "k")])]
+        );
+
+        // Ignores an answer for another transfer.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(upload.clone(), Some("4".into()), None);
+        t.resolve(rc, None);
+        t.offer_correlated(
+            "notifystartupload",
+            &map(&[("clientftfid", "5"), ("ftkey", "other")]),
+        );
+        assert!(done.try_recv().is_err());
+        t.offer_correlated(
+            "notifystartupload",
+            &map(&[("clientftfid", "4"), ("ftkey", "mine")]),
+        );
+        assert_eq!(
+            done.try_recv().expect("mine").data,
+            vec![map(&[("clientftfid", "4"), ("ftkey", "mine")])]
+        );
+
+        // Offers a notification past commands without a spec.
+        let mut t = ready(0);
+        let (_, mut bare) = t.register();
+        let (_, mut bare_corr) = t.register_with_spec(None, Some("4".into()), None);
+        let (rc, mut done) = t.register_with_spec(upload.clone(), Some("4".into()), None);
+        t.resolve(rc, None);
+        t.offer_correlated(
+            "notifystartupload",
+            &map(&[("clientftfid", "4"), ("ftkey", "mine")]),
+        );
+        assert_eq!(
+            done.try_recv().expect("matched").data,
+            vec![map(&[("clientftfid", "4"), ("ftkey", "mine")])]
+        );
+        assert!(bare.try_recv().is_err());
+        assert!(bare_corr.try_recv().is_err());
+
+        // Turns a failure status into a ServerError with extra_msg only (no failed_permid/failed_permission).
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(upload, Some("4".into()), None);
+        t.resolve(rc, None);
+        t.offer_correlated(
             "notifystatusfiletransfer",
-            map(&[
-                ("clientftfid", "8"),
+            &map(&[
+                ("clientftfid", "4"),
                 ("status", "2054"),
                 ("msg", "file already exists"),
                 ("extra_msg", "/a.txt"),
+                ("failed_permid", "99"),
+                ("failed_permission", "b_ft_upload"),
             ]),
         );
-        let failed = rx2.try_recv().expect("failure status resolved");
-        match failed.err {
-            Some(crate::Error::ServerError {
-                id,
+        match done.try_recv().expect("failed").err {
+            Some(Error::ServerError {
+                code,
                 server_message,
                 extra_message,
-                ..
+                failed_permission_id,
+                failed_permission,
             }) => {
-                assert_eq!(id, "2054");
+                assert_eq!(code, 2054);
                 assert_eq!(server_message, "file already exists");
                 assert_eq!(extra_message.as_deref(), Some("/a.txt"));
+                assert_eq!(failed_permission_id, None);
+                assert_eq!(failed_permission, None);
             }
             other => panic!("expected ServerError, got {other:?}"),
         }
     }
 
     #[test]
-    fn correlated_s3_ends_command_settles_without_trailing_error_and_respects_refusal() {
-        let mut tracker = tracker_past_welcome();
+    fn answers_matched_on_return_code_and_reset_keeps_counter_monotonic() {
+        let setup = ResponseSpec::correlated(&["notifystreamstarted"], "return_code", None, false);
+        let announce = |rc: Option<i32>, id: &str| match rc {
+            Some(rc) => map(&[("id", id), ("clid", "7"), ("return_code", &rc.to_string())]),
+            None => map(&[("id", id), ("clid", "7")]),
+        };
 
-        // ends_command = true settles directly on notification without waiting for error.
-        let (rc1, mut rx1) = tracker.register_command("s3ft_deletefile cid=1 path=/a");
-        let (rc2, mut rx2) = tracker.register_command("s3ft_deletefile cid=1 path=/b");
-        tracker.buffer_notification(
-            "notify_s3ft_delete",
-            map(&[("success", "0"), ("return_code", &rc2.to_string())]),
-        );
-        tracker.buffer_notification(
-            "notify_s3ft_delete",
-            map(&[("success", "1"), ("return_code", &rc1.to_string())]),
-        );
-        assert_eq!(rx1.try_recv().unwrap().data[0]["success"], "1");
-        assert_eq!(rx2.try_recv().unwrap().data[0]["success"], "0");
-
-        // Refusal error settles immediately.
-        let (rc3, mut rx3) = tracker.register_command("s3ft_deletefile cid=1 path=/c");
-        tracker.resolve(
-            rc3,
-            Some(crate::Error::ServerError {
-                id: "2568".to_string(),
-                server_message: "insufficient client permissions".to_string(),
-                extra_message: None,
-                failed_permission_id: None,
-                failed_permission: None,
-            }),
-        );
-        assert!(rx3.try_recv().unwrap().err.is_some());
-
-        // Presign waits for error after notification (ends_command = false).
-        let (rc4, mut rx4) = tracker.register_command("s3ft_getpresignedurl cid=1");
-        assert!(
-            !response_spec("s3ft_getpresignedurl")
-                .unwrap()
-                .correlated
-                .unwrap()
-                .ends_command
-        );
-        tracker.buffer_notification(
-            "notify_presigned_urls",
-            map(&[("return_code", &rc4.to_string()), ("url", "https://u")]),
-        );
-        assert!(rx4.try_recv().is_err());
-        tracker.resolve(rc4, None);
-        assert_eq!(rx4.try_recv().unwrap().data[0]["url"], "https://u");
-    }
-
-    #[test]
-    fn setupstream_resolves_when_notification_arrives_before_error() {
-        let mut tracker = tracker_past_welcome();
-        let (rc, mut response) = tracker.register_command("setupstream name=Demo");
-        let mut row = HashMap::new();
-        row.insert("id".to_string(), "stream-1".to_string());
-        row.insert("return_code".to_string(), rc.to_string());
-        tracker.buffer_notification("notifystreamstarted", row);
-        assert!(response.try_recv().is_err());
-
-        tracker.resolve(rc, None);
-        let res = response.try_recv().expect("resolved");
-        assert!(res.err.is_none());
+        // Beats the error.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(Some(setup.clone()), None, None);
+        t.offer_correlated("notifystreamstarted", &announce(Some(rc), "s"));
+        t.resolve(rc, None);
         assert_eq!(
-            res.data
-                .first()
-                .and_then(|r| r.get("id"))
-                .map(String::as_str),
-            Some("stream-1")
+            done.try_recv().expect("beat").data,
+            vec![announce(Some(rc), "s")]
         );
-    }
 
-    #[test]
-    fn setupstream_waits_for_correlated_notification_after_ok_error() {
-        let mut tracker = tracker_past_welcome();
-        let (rc, mut response) = tracker.register_command("setupstream name=Late");
-        tracker.resolve(rc, None);
-        assert!(response.try_recv().is_err());
-
-        let mut other = HashMap::new();
-        other.insert("id".to_string(), "other-stream".to_string());
-        tracker.buffer_notification("notifystreamstarted", other);
-        assert!(response.try_recv().is_err());
-
-        let mut own = HashMap::new();
-        own.insert("id".to_string(), "own-stream".to_string());
-        own.insert("return_code".to_string(), rc.to_string());
-        tracker.buffer_notification("notifystreamstarted", own);
-
-        let res = response.try_recv().expect("resolved after notify");
-        assert!(res.err.is_none());
+        // Follows the error.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(Some(setup.clone()), None, None);
+        t.resolve(rc, None);
+        assert!(done.try_recv().is_err());
+        t.offer_correlated("notifystreamstarted", &announce(Some(rc), "s"));
         assert_eq!(
-            res.data
-                .first()
-                .and_then(|r| r.get("id"))
-                .map(String::as_str),
-            Some("own-stream")
+            done.try_recv().expect("follow").data,
+            vec![announce(Some(rc), "s")]
         );
-    }
 
-    #[test]
-    fn setupstream_matches_concurrent_calls_and_does_not_block_inline_queries() {
-        let mut tracker = tracker_past_welcome();
-        let (rc1, mut rx1) = tracker.register_command("setupstream name=A");
-        let (rc2, mut rx2) = tracker.register_command("setupstream name=B");
-        let (rc_list, mut rx_list) = tracker.register_command("servergrouplist");
-
-        tracker.resolve(rc1, None);
-        tracker.resolve(rc2, None);
-        tracker.buffer_notification("notifyservergrouplist", row("group-row"));
-        tracker.resolve(rc_list, None);
-
-        assert_eq!(keys(&rx_list.try_recv().unwrap().data), vec!["group-row"]);
-        assert!(rx1.try_recv().is_err());
-        assert!(rx2.try_recv().is_err());
-
-        let mut r2 = HashMap::new();
-        r2.insert("id".to_string(), "s2".to_string());
-        r2.insert("return_code".to_string(), rc2.to_string());
-        tracker.buffer_notification("notifystreamstarted", r2);
-
-        let mut r1 = HashMap::new();
-        r1.insert("id".to_string(), "s1".to_string());
-        r1.insert("return_code".to_string(), rc1.to_string());
-        tracker.buffer_notification("notifystreamstarted", r1);
-
+        // Two in-flight commands in either order.
+        let mut t = ready(0);
+        let (first, mut first_done) = t.register_with_spec(Some(setup.clone()), None, None);
+        let (second, mut second_done) = t.register_with_spec(Some(setup.clone()), None, None);
+        t.offer_correlated("notifystreamstarted", &announce(Some(second), "b"));
+        t.offer_correlated("notifystreamstarted", &announce(Some(first), "a"));
+        t.resolve(first, None);
+        t.resolve(second, None);
         assert_eq!(
-            rx2.try_recv().unwrap().data[0]
-                .get("id")
-                .map(String::as_str),
-            Some("s2")
+            first_done.try_recv().expect("first").data,
+            vec![announce(Some(first), "a")]
         );
         assert_eq!(
-            rx1.try_recv().unwrap().data[0]
-                .get("id")
-                .map(String::as_str),
-            Some("s1")
+            second_done.try_recv().expect("second").data,
+            vec![announce(Some(second), "b")]
         );
-    }
 
-    #[test]
-    fn setupstream_fails_immediately_on_server_error() {
-        let mut tracker = tracker_past_welcome();
-        let (rc, mut rx) = tracker.register_command("setupstream name=Denied");
-        tracker.resolve(
+        // Ignores missing return_code and unknown return_code.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(Some(setup.clone()), None, None);
+        t.resolve(rc, None);
+        t.offer_correlated("notifystreamstarted", &announce(None, "foreign"));
+        t.offer_correlated("notifystreamstarted", &announce(Some(rc + 5), "stranger"));
+        assert!(done.try_recv().is_err());
+        t.offer_correlated("notifystreamstarted", &announce(Some(rc), "mine"));
+        assert_eq!(
+            done.try_recv().expect("mine").data,
+            vec![announce(Some(rc), "mine")]
+        );
+
+        // Refusal reports immediately without waiting.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(Some(setup.clone()), None, None);
+        t.resolve(
             rc,
-            Some(crate::core::errors::Error::ServerError {
-                id: "2568".to_string(),
-                server_message: "insufficient client permissions".to_string(),
+            Some(Error::ServerError {
+                code: 2568,
+                server_message: "insufficient client permissions".into(),
                 extra_message: None,
                 failed_permission_id: None,
                 failed_permission: None,
             }),
         );
-        let res = rx.try_recv().expect("error resolved immediately");
-        assert!(res.err.is_some());
-    }
+        assert!(matches!(
+            done.try_recv().expect("refusal").err,
+            Some(Error::ServerError { code: 2568, .. })
+        ));
 
-    #[test]
-    fn reset_wakes_all_pending_commands_with_error_and_keeps_next_rc_monotonic() {
-        let mut tracker = tracker_past_welcome();
-        let (rc1, mut rx1) = tracker.register_command("clientinfo clid=1");
-        let (rc2, mut rx2) = tracker.register_command("setupstream name=Demo");
-
-        tracker.reset(crate::Error::ConnectionStalled);
-
-        let r1 = rx1.try_recv().expect("normal command woken on reset");
-        assert!(matches!(r1.err, Some(crate::Error::ConnectionStalled)));
-        assert!(r1.data.is_empty());
-
-        let r2 = rx2.try_recv().expect("correlated command woken on reset");
-        assert!(matches!(r2.err, Some(crate::Error::ConnectionStalled)));
-        assert!(r2.data.is_empty());
-
-        let (rc3, _rx3) = tracker.register();
-        assert!(rc3 > rc2);
-        assert!(rc2 > rc1);
-    }
-
-    #[test]
-    fn file_queries_echo_cid_and_multi_row_correlated_presign_keeps_all_rows() {
-        let mut tracker = tracker_past_welcome();
-        let (rc_list, mut rx_list) = tracker.register_command("ftgetfilelist cid=7 path=/ cpw=");
-        tracker.buffer_notification("notifyfilelist", map(&[("cid", "9"), ("name", "wrong")]));
-        tracker.buffer_notification("notifyfilelist", map(&[("cid", "7"), ("name", "right")]));
-        tracker.resolve(rc_list, None);
-        let list_res = rx_list.try_recv().unwrap();
-        assert_eq!(list_res.data.len(), 1);
+        // Never reuses a number after reset.
+        let mut t = ready(0);
+        let (before, mut before_done) = t.register_with_spec(Some(setup.clone()), None, None);
+        t.reset(Error::not_connected());
+        assert!(matches!(
+            before_done.try_recv().expect("reset").err,
+            Some(Error::NotConnected(_))
+        ));
+        t.signal_welcome_complete();
+        let (after, mut done) = t.register_with_spec(Some(setup), None, None);
+        assert!(after > before);
+        t.offer_correlated("notifystreamstarted", &announce(Some(before), "stale"));
+        t.resolve(after, None);
+        assert!(done.try_recv().is_err());
+        t.offer_correlated("notifystreamstarted", &announce(Some(after), "fresh"));
         assert_eq!(
-            list_res.data[0].get("name").map(String::as_str),
-            Some("right")
-        );
-
-        let (rc_info, mut rx_info) = tracker.register_command("ftgetfileinfo cid=4 name=/a cpw=");
-        tracker.buffer_notification("notifyfileinfo", map(&[("cid", "9"), ("size", "1")]));
-        tracker.buffer_notification("notifyfileinfo", map(&[("cid", "4"), ("size", "42")]));
-        tracker.resolve(rc_info, None);
-        let info_res = rx_info.try_recv().unwrap();
-        assert_eq!(info_res.data.len(), 1);
-        assert_eq!(info_res.data[0].get("size").map(String::as_str), Some("42"));
-
-        // Multi-row correlated notification arriving AFTER error id=0 must keep row 1 (with url).
-        let (rc_s3, mut rx_s3) = tracker
-            .register_command("s3ft_getpresignedurl chid=1 chpw=|key=\\/a verb=PUT length=5");
-        tracker.resolve(rc_s3, None);
-        assert!(rx_s3.try_recv().is_err());
-        let rc_s = rc_s3.to_string();
-        tracker.buffer_notification_rows(
-            "notify_presigned_urls",
-            &[
-                map(&[("return_code", rc_s.as_str())]),
-                map(&[
-                    ("return_code", rc_s.as_str()),
-                    ("key", "/a"),
-                    ("url", "https://storage.example/put"),
-                ]),
-            ],
-        );
-        let s3_res = rx_s3.try_recv().unwrap();
-        assert_eq!(s3_res.data.len(), 2);
-        assert_eq!(
-            s3_res.data[1].get("url").map(String::as_str),
-            Some("https://storage.example/put")
+            done.try_recv().expect("fresh").data,
+            vec![announce(Some(after), "fresh")]
         );
     }
 
     #[test]
-    fn batch_4_permission_credential_moderation_response_specs_and_echo_keys() {
-        let mut tracker = tracker_past_welcome();
+    fn s3_file_transfer_specs_handle_presign_ends_command_and_refusal() {
+        let presign =
+            ResponseSpec::correlated(&["notify_presigned_urls"], "return_code", None, false);
+        let upload_done =
+            ResponseSpec::correlated(&["notify_s3ft_upload_done"], "return_code", None, true);
+        let delete = ResponseSpec::correlated(&["notify_s3ft_delete"], "return_code", None, true);
 
-        // Echo filtering for channelclientpermlist (cid + cldbid), clientpermlist (cldbid),
-        // complainlist (tcldbid), and messageget (msgid).
-        let (rc1, mut rx1) = tracker.register_command("channelclientpermlist cid=2 cldbid=9");
-        tracker.buffer_notification(
-            "notifychannelclientpermlist",
-            map(&[("cid", "2"), ("cldbid", "8"), ("permid", "1")]),
+        // Presign answer ahead of error.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(Some(presign), None, None);
+        let row = map(&[
+            ("return_code", &rc.to_string()),
+            ("url", "u"),
+            ("key", "/k"),
+        ]);
+        t.offer_correlated("notify_presigned_urls", &row);
+        assert!(done.try_recv().is_err());
+        t.resolve(rc, None);
+        assert_eq!(done.try_recv().expect("presign").data, vec![row]);
+
+        // ends_command settles without trailing error.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(Some(upload_done.clone()), None, None);
+        let row = map(&[("success", "1"), ("return_code", &rc.to_string())]);
+        t.offer_correlated("notify_s3ft_upload_done", &row);
+        let res = done.try_recv().expect("upload done");
+        assert!(res.err.is_none());
+        assert_eq!(res.data, vec![row]);
+
+        // Refused delete settles on error.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(Some(delete.clone()), None, None);
+        t.resolve(
+            rc,
+            Some(Error::ServerError {
+                code: 2568,
+                server_message: "insufficient client permissions".into(),
+                extra_message: None,
+                failed_permission_id: None,
+                failed_permission: None,
+            }),
         );
-        tracker.buffer_notification(
-            "notifychannelclientpermlist",
-            map(&[("cid", "2"), ("cldbid", "9"), ("permid", "2")]),
+        assert!(matches!(
+            done.try_recv().expect("refused").err,
+            Some(Error::ServerError { code: 2568, .. })
+        ));
+
+        // Two deletes in flight settle to their own echoed rc.
+        let mut t = ready(0);
+        let (first, mut first_done) = t.register_with_spec(Some(delete.clone()), None, None);
+        let (second, mut second_done) = t.register_with_spec(Some(delete), None, None);
+        t.offer_correlated(
+            "notify_s3ft_delete",
+            &map(&[("success", "0"), ("return_code", &second.to_string())]),
         );
-        tracker.resolve(rc1, None);
+        t.offer_correlated(
+            "notify_s3ft_delete",
+            &map(&[("success", "1"), ("return_code", &first.to_string())]),
+        );
+        assert_eq!(first_done.try_recv().expect("1st").data[0]["success"], "1");
+        assert_eq!(second_done.try_recv().expect("2nd").data[0]["success"], "0");
+
+        // Ignores an answer echoing no pending command.
+        let mut t = ready(0);
+        let (rc, mut done) = t.register_with_spec(Some(upload_done), None, None);
+        t.offer_correlated(
+            "notify_s3ft_upload_done",
+            &map(&[("success", "1"), ("return_code", &(rc + 1).to_string())]),
+        );
+        assert!(done.try_recv().is_err());
+        t.unregister(rc);
+    }
+
+    #[test]
+    fn expects_covers_inline_and_correlated_and_both_can_coexist() {
+        let mut t = ready(0);
+        assert!(!t.expects("notifyservergrouplist"));
+        assert!(!t.expects("notifystartupload"));
+
+        let (rc_inline, mut rx_inline) =
+            t.register_with_spec(response_spec("servergrouplist"), None, None);
+        let (rc_corr, mut rx_corr) =
+            t.register_with_spec(response_spec("ftinitupload"), Some("7".into()), None);
+        assert!(t.expects("notifyservergrouplist"));
+        assert!(t.expects("notifystartupload"));
+        assert!(t.expects("notifystatusfiletransfer"));
+        assert!(!t.expects("notifyclientmoved"));
+
+        // An inline notification buffered alongside a correlated command still resolves cleanly.
+        t.buffer_named("notifyservergrouplist", map(&[("sgid", "6")]));
+        t.offer_correlated("notifyservergrouplist", &map(&[("sgid", "6")]));
+        t.resolve(rc_inline, None);
         assert_eq!(
-            rx1.try_recv().unwrap().data,
-            vec![map(&[("cid", "2"), ("cldbid", "9"), ("permid", "2")])]
+            rx_inline.try_recv().expect("inline").data,
+            vec![map(&[("sgid", "6")])]
         );
 
-        let (rc2, mut rx2) = tracker.register_command("clientpermlist cldbid=5 -permsid");
-        tracker.buffer_notification(
-            "notifyclientpermlist",
-            map(&[("cldbid", "4"), ("permsid", "wrong")]),
+        t.buffer_named(
+            "notifystartupload",
+            map(&[("clientftfid", "7"), ("ftkey", "k")]),
         );
-        tracker.buffer_notification(
-            "notifyclientpermlist",
-            map(&[("cldbid", "5"), ("permsid", "right")]),
+        t.offer_correlated(
+            "notifystartupload",
+            &map(&[("clientftfid", "7"), ("ftkey", "k")]),
         );
-        tracker.resolve(rc2, None);
+        t.resolve(rc_corr, None);
+        // Correlated row is NOT duplicated by inline buffering because ftinitupload.notifications is empty.
         assert_eq!(
-            rx2.try_recv().unwrap().data,
-            vec![map(&[("cldbid", "5"), ("permsid", "right")])]
+            rx_corr.try_recv().expect("corr").data,
+            vec![map(&[("clientftfid", "7"), ("ftkey", "k")])]
         );
+    }
 
-        let (rc3, mut rx3) = tracker.register_command("complainlist tcldbid=11");
-        tracker.buffer_notification(
-            "notifycomplainlist",
-            map(&[("tcldbid", "12"), ("message", "other")]),
-        );
-        tracker.buffer_notification(
-            "notifycomplainlist",
-            map(&[("tcldbid", "11"), ("message", "target")]),
-        );
-        tracker.resolve(rc3, None);
+    #[test]
+    fn append_return_code_appends_ignores_values_and_unconditionally_refuses_existing() {
         assert_eq!(
-            rx3.try_recv().unwrap().data,
-            vec![map(&[("tcldbid", "11"), ("message", "target")])]
+            append_return_code("clientlist", 3).expect("append"),
+            "clientlist return_code=3"
         );
-
-        let (rc4, mut rx4) = tracker.register_command("messageget msgid=7");
-        tracker.buffer_notification(
-            "notifymessage",
-            map(&[("msgid", "6"), ("message", "wrong")]),
-        );
-        tracker.buffer_notification("notifymessage", map(&[("msgid", "7"), ("message", "body")]));
-        tracker.resolve(rc4, None);
         assert_eq!(
-            rx4.try_recv().unwrap().data,
-            vec![map(&[("msgid", "7"), ("message", "body")])]
+            append_return_code("sendtextmessage targetmode=3 msg=see\\sreturn_code=9", 3)
+                .expect("append with return_code inside value"),
+            "sendtextmessage targetmode=3 msg=see\\sreturn_code=9 return_code=3"
         );
+        assert!(append_return_code("clientlist return_code=9", 3).is_err());
+        assert!(append_return_code("clientlist return_code=", 3).is_err());
+    }
 
-        // Inline notification specs for remaining P2 commands + permreset (accepts both nameless & notifytokenadd).
-        for (cmd, notify) in [
-            ("permissionlist", "notifypermissionlist"),
-            ("permfind permid=1", "notifypermfind"),
-            ("permget permsid=i_client_talk_power", "notifypermget"),
-            ("permoverview cid=1 cldbid=2 permid=0", "notifypermoverview"),
-            ("permreset", "notifytokenadd"),
-            ("clientdbfind pattern=a", "notifyclientdbfind"),
-            ("privilegekeylist", "notifytokenlist"),
-            ("servertemppasswordlist", "notifyservertemppasswordlist"),
-            ("apikeyadd scope=read", "notifyapikeyadd"),
-            ("apikeylist", "notifyapikeylist"),
-            (
-                "clientsetserverquerylogin client_login_name=bot",
-                "notifyclientserverqueryloginpassword",
-            ),
-            ("messagelist", "notifymessagelist"),
-            ("logview reverse=0 instance=0", "notifyserverlog"),
-        ] {
-            let (rc, mut rx) = tracker.register_command(cmd);
-            tracker.buffer_notification(notify, row(cmd));
-            tracker.resolve(rc, None);
-            assert_eq!(keys(&rx.try_recv().unwrap().data), vec![cmd]);
+    #[test]
+    fn with_voice_response_attaches_spec_without_mutating_original() {
+        let spec = ResponseSpec::correlated(&["notify_custom_reply"], "return_code", None, true);
+        let original = CommandRequest::new("custom_probe").param("key", "value");
+        let tagged = with_voice_response(original.clone(), spec.clone());
+        assert_eq!(get_voice_response(&tagged), Some(&spec));
+        assert_eq!(get_voice_response(&original), None);
+        assert_eq!(tagged.command, original.command);
+        assert_eq!(tagged.params, original.params);
+    }
+
+    // ---- Deterministic property/fuzz tests (ported from commands.fuzz.test.ts) ----
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
         }
 
-        // permreset also accepts a plain nameless row carrying `token=...`.
-        let (rc5, mut rx5) = tracker.register_command("permreset");
-        tracker.buffer(map(&[("token", "reset-admin-token")]));
-        tracker.resolve(rc5, None);
-        assert_eq!(
-            rx5.try_recv().unwrap().data,
-            vec![map(&[("token", "reset-admin-token")])]
-        );
+        fn range(&mut self, bound: usize) -> usize {
+            (self.next() as usize) % bound
+        }
+
+        fn choose<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.range(items.len())]
+        }
+    }
+
+    const OWN_CLIENT: i32 = 7;
+    const PLAIN: &[&str] = &[
+        "whoami",
+        "clientlist",
+        "banlist",
+        "servergrouplist",
+        "channelcreate",
+    ];
+    const PLAIN_AND_CORRELATED: &[&str] = &[
+        "whoami",
+        "clientlist",
+        "banlist",
+        "servergrouplist",
+        "channelcreate",
+        "ftinitupload",
+        "ftinitdownload",
+    ];
+    const SOURCES: &[&str] = &[
+        "",
+        "notifybanlist",
+        "notifyservergrouplist",
+        "notifychannelcreated",
+        "notifyclientmoved",
+    ];
+    const NOTIFICATIONS: &[&str] = &[
+        "notifybanlist",
+        "notifyservergrouplist",
+        "notifychannelcreated",
+        "notifystartupload",
+        "notifystartdownload",
+        "notifystatusfiletransfer",
+        "notifyclientmoved",
+        "notifyunknown",
+    ];
+
+    fn pick_rc(issued: &[i32], which: usize) -> i32 {
+        if issued.is_empty() {
+            999
+        } else {
+            issued[which % issued.len()]
+        }
+    }
+
+    fn run_fuzz_sequence(rng: &mut Rng, commands: &[&'static str], modelled: bool) {
+        type Row = HashMap<String, String>;
+        type ExpectedOutcome = (Option<&'static str>, Vec<Row>);
+
+        let mut tracker = CommandTracker::new();
+        tracker.set_own_client_id(OWN_CLIENT);
+        let mut receivers: Vec<Option<oneshot::Receiver<CommandResult>>> = Vec::new();
+        let mut outcomes: HashMap<usize, Vec<CommandResult>> = HashMap::new();
+        let mut in_flight: HashMap<i32, (usize, &'static str)> = HashMap::new();
+        let mut expected: HashMap<usize, ExpectedOutcome> = HashMap::new();
+        let mut issued: Vec<i32> = Vec::new();
+        let mut held: Vec<(&'static str, HashMap<String, String>)> = Vec::new();
+        let mut welcomed = false;
+
+        let poll_all = |receivers: &mut [Option<oneshot::Receiver<CommandResult>>],
+                        outcomes: &mut HashMap<usize, Vec<CommandResult>>| {
+            for (id, slot) in receivers.iter_mut().enumerate() {
+                if let Some(rx) = slot.as_mut() {
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            outcomes.entry(id).or_default().push(res);
+                            *slot = None;
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => {
+                            *slot = None;
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    }
+                }
+            }
+        };
+
+        let steps = rng.range(41);
+        for _ in 0..steps {
+            // Weights matching commands.fuzz.test.ts:
+            // register=4, buffer=6, offer=3, resolve=6, unregister=1, discard=1, welcome=3, reset=1 (total=25)
+            match rng.range(25) {
+                0..=3 => {
+                    let cmd = *rng.choose(commands);
+                    let corr = *rng.choose(&[Some("1"), Some("2"), None]);
+                    let id = receivers.len();
+                    let (rc, rx) = tracker.register_with_spec(
+                        response_spec(cmd),
+                        corr.map(str::to_string),
+                        None,
+                    );
+                    receivers.push(Some(rx));
+                    in_flight.insert(rc, (id, cmd));
+                    issued.push(rc);
+                }
+                4..=9 => {
+                    let source = *rng.choose(SOURCES);
+                    let invoker = *rng.choose(&["7", "8", ""]);
+                    let params = map(&[("invokerid", invoker), ("n", &held.len().to_string())]);
+                    tracker.buffer_named(source, params.clone());
+                    if welcomed && !in_flight.is_empty() {
+                        held.push((source, params));
+                    }
+                }
+                10..=12 => {
+                    let name = *rng.choose(NOTIFICATIONS);
+                    let echo = *rng.choose(&["1", "2", "3"]);
+                    let status = *rng.choose(&["0", "2568", "x", ""]);
+                    tracker
+                        .offer_correlated(name, &map(&[("clientftfid", echo), ("status", status)]));
+                }
+                13..=18 => {
+                    let rc = pick_rc(&issued, rng.range(9));
+                    let fails = rng.range(2) == 1;
+                    let err = fails.then(|| Error::Teamspeak("refused".into()));
+                    let rows = std::mem::take(&mut held);
+                    tracker.resolve(rc, err);
+                    if let Some((id, cmd)) = in_flight.remove(&rc)
+                        && modelled
+                    {
+                        let spec = response_spec(cmd);
+                        let own = OWN_CLIENT.to_string();
+                        let data: Vec<HashMap<String, String>> = rows
+                            .into_iter()
+                            .filter(|(source, params)| {
+                                if source.is_empty() {
+                                    return true;
+                                }
+                                let Some(ref s) = spec else {
+                                    return false;
+                                };
+                                if !s.notifications.iter().any(|n| n.as_ref() == *source) {
+                                    return false;
+                                }
+                                !s.own_rows_only
+                                    || params.get("invokerid").map(String::as_str)
+                                        == Some(own.as_str())
+                            })
+                            .map(|(_, params)| params)
+                            .collect();
+                        expected.insert(id, (fails.then_some("refused"), data));
+                    }
+                }
+                19 => {
+                    let rc = pick_rc(&issued, rng.range(9));
+                    tracker.unregister(rc);
+                    in_flight.remove(&rc);
+                }
+                20 => {
+                    tracker.discard_buffer();
+                    held.clear();
+                }
+                21..=23 => {
+                    tracker.signal_welcome_complete();
+                    welcomed = true;
+                    held.clear();
+                }
+                _ => {
+                    tracker.reset(Error::Teamspeak("reset".into()));
+                    for (id, _) in in_flight.values() {
+                        expected.insert(*id, (Some("reset"), Vec::new()));
+                    }
+                    in_flight.clear();
+                    issued.clear();
+                    held.clear();
+                    welcomed = false;
+                }
+            }
+            poll_all(&mut receivers, &mut outcomes);
+        }
+        poll_all(&mut receivers, &mut outcomes);
+
+        for (id, results) in &outcomes {
+            assert_eq!(results.len(), 1, "command {id} settled more than once");
+        }
+        if !modelled {
+            return;
+        }
+        for (id, (want_err, want_data)) in &expected {
+            let got = outcomes
+                .get(id)
+                .and_then(|v| v.first())
+                .unwrap_or_else(|| panic!("command {id} missing outcome"));
+            match (want_err, &got.err) {
+                (None, None) => {}
+                (Some(msg), Some(Error::Teamspeak(got_msg))) => assert_eq!(got_msg, msg),
+                (w, g) => panic!("command {id} err mismatch: want {w:?}, got {g:?}"),
+            }
+            assert_eq!(&got.data, want_data, "command {id} data mismatch");
+        }
+        for id in outcomes.keys() {
+            assert!(
+                expected.contains_key(id),
+                "unexpected answer for command {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_plain_commands_match_reference_model() {
+        let mut rng = Rng(0x5EED_CAFE_1234_5678);
+        for _ in 0..500 {
+            run_fuzz_sequence(&mut rng, PLAIN, true);
+        }
+    }
+
+    #[test]
+    fn fuzz_correlated_commands_settle_at_most_once_without_panicking() {
+        let mut rng = Rng(0xDEAD_BEEF_9ABC_DEF0);
+        for _ in 0..500 {
+            run_fuzz_sequence(&mut rng, PLAIN_AND_CORRELATED, false);
+        }
     }
 }

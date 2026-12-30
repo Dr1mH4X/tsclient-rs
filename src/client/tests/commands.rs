@@ -1,18 +1,20 @@
-//! Command execution, throttling, flood retry, cancellation, and query correlation tests.
+//! Command execution, cancellation, and query correlation tests.
 
 use std::time::Duration;
 
-use super::super::commands::exec_command_parts;
 use super::super::*;
 
 #[tokio::test]
 async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
+    use crate::core::api;
+
     let mut client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     client.reset_for_connect();
     let client = Arc::new(client);
     let sent = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -21,7 +23,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
     let sender_for_mock = client.handler.lock().create_packet_sender();
 
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         sent_rec.lock().push(line.clone());
         let rc: i32 = line
             .split_whitespace()
@@ -34,7 +36,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
             inner.cmd_track.resolve(
                 rc,
                 Some(Error::ServerError {
-                    id: "2568".into(),
+                    code: 2568,
                     server_message: "insufficient client permissions".into(),
                     extra_message: None,
                     failed_permission_id: None,
@@ -51,7 +53,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
             inner.cmd_track.resolve(
                 rc,
                 Some(Error::ServerError {
-                    id: "512".into(),
+                    code: 512,
                     server_message: "invalid clientID".into(),
                     extra_message: None,
                     failed_permission_id: None,
@@ -62,7 +64,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
             inner.cmd_track.resolve(
                 rc,
                 Some(Error::ServerError {
-                    id: "1281".into(),
+                    code: 1281,
                     server_message: "database empty result set".into(),
                     extra_message: None,
                     failed_permission_id: None,
@@ -73,7 +75,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
             inner.cmd_track.resolve(
                 rc,
                 Some(Error::ServerError {
-                    id: "2568".into(),
+                    code: 2568,
                     server_message: "insufficient client permissions".into(),
                     extra_message: None,
                     failed_permission_id: None,
@@ -93,7 +95,7 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
             inner.cmd_track.resolve(
                 rc,
                 Some(Error::ServerError {
-                    id: "1281".into(),
+                    code: 1281,
                     server_message: "database empty result set".into(),
                     extra_message: None,
                     failed_permission_id: None,
@@ -127,48 +129,61 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
     assert!(sent.lock().is_empty());
 
     // 2. Channel subscribe/unsubscribe commands and their errors pass through unchanged.
-    client.subscribe_channel(5).await.unwrap();
+    crate::client::api::voice::subscribe_channel(&*client, 5, None)
+        .await
+        .unwrap();
     assert!(
         sent.lock()
             .last()
             .unwrap()
             .starts_with("channelsubscribe cid=5 ")
     );
-    client.unsubscribe_channel(5).await.unwrap();
+    crate::client::api::voice::unsubscribe_channel(&*client, 5, None)
+        .await
+        .unwrap();
     assert!(
         sent.lock()
             .last()
             .unwrap()
             .starts_with("channelunsubscribe cid=5 ")
     );
-    client.subscribe_all_channels().await.unwrap();
+    crate::client::api::voice::subscribe_all_channels(&*client, None)
+        .await
+        .unwrap();
     assert!(
         sent.lock()
             .last()
             .unwrap()
             .starts_with("channelsubscribeall ")
     );
-    client.unsubscribe_all_channels().await.unwrap();
+    crate::client::api::voice::unsubscribe_all_channels(&*client, None)
+        .await
+        .unwrap();
     assert!(
         sent.lock()
             .last()
             .unwrap()
             .starts_with("channelunsubscribeall ")
     );
-    let sub_err = client.subscribe_channel(99).await.unwrap_err();
-    assert!(matches!(sub_err, Error::ServerError { id, .. } if id == "2568"));
+    let sub_err = crate::client::api::voice::subscribe_channel(&*client, 99, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(sub_err, Error::ServerError { code: 2568, .. }));
 
     // 3. list_clients honors ClientListOptions and no longer unescapes client_nickname twice.
-    let listed = client
-        .list_clients(ClientListOptions {
+    let listed = api::list_clients(
+        &*client,
+        ClientListOptions {
             uid: true,
             away: true,
             groups: true,
             icon: true,
             ..ClientListOptions::default()
-        })
-        .await
-        .unwrap();
+        },
+        None,
+    )
+    .await
+    .unwrap();
     let list_cmd = sent.lock().last().unwrap().clone();
     assert!(list_cmd.starts_with("clientlist -uid -away -groups -icon "));
     assert_eq!(listed.len(), 1);
@@ -177,19 +192,20 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
     assert_eq!(listed[0].uid.as_deref(), Some("uid7"));
     assert_eq!(listed[0].server_groups.as_deref(), Some(&[6, 8][..]));
     assert_eq!(listed[0].icon_id, None);
-    assert_eq!(listed[0].avatar_hash, None);
+    assert_eq!(listed[0].avatar_hash.as_deref(), Some(""));
 
     // 4. find_clients honors optional -cid / -chuid, returns an empty list for 512 / 1281, and passes other errors through.
-    let found = client
-        .find_clients(
-            "Alice",
-            ClientFindOptions {
-                channel_id: true,
-                channel_uid: true,
-            },
-        )
-        .await
-        .unwrap();
+    let found = api::find_clients(
+        &*client,
+        "Alice",
+        ClientFindOptions {
+            channel_id: true,
+            channel_uid: true,
+        },
+        None,
+    )
+    .await
+    .unwrap();
     assert!(
         sent.lock()
             .last()
@@ -214,28 +230,26 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
         ]
     );
     assert!(
-        client
-            .find_clients("missing", ClientFindOptions::default())
+        api::find_clients(&*client, "missing", ClientFindOptions::default(), None)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        client
-            .find_clients("empty", ClientFindOptions::default())
+        api::find_clients(&*client, "empty", ClientFindOptions::default(), None)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(matches!(
-        client
-            .find_clients("denied", ClientFindOptions::default())
-            .await,
-        Err(Error::ServerError { id, .. }) if id == "2568"
+        api::find_clients(&*client, "denied", ClientFindOptions::default(), None).await,
+        Err(Error::ServerError { code: 2568, .. })
     ));
 
     // 5. get_client_uid_info_by_id and get_client_ids (including 1281 returning empty).
-    let uid_info = client.get_client_uid_info_by_id(7).await.unwrap();
+    let uid_info = api::get_client_uid_info_by_id(&*client, 7, None)
+        .await
+        .unwrap();
     assert_eq!(
         uid_info,
         ClientUidInfo {
@@ -245,23 +259,29 @@ async fn subscription_and_client_query_apis_and_no_auto_subscribe() {
             mytsid: String::new(),
         }
     );
-    let matches = client.get_client_ids("uid7=").await.unwrap();
+    let matches = api::get_client_ids(&*client, "uid7=", None).await.unwrap();
     assert_eq!(matches.len(), 2);
     assert_eq!(matches[0].id, 7);
     assert_eq!(matches[0].nickname, "Alice One");
     assert_eq!(matches[1].id, 19);
     assert_eq!(matches[1].nickname, "Alice Alt");
-    assert!(client.get_client_ids("none").await.unwrap().is_empty());
+    assert!(
+        api::get_client_ids(&*client, "none", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
 async fn client_needed_permissions_passes_through_to_notification_without_mutating_view() {
     let mut client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "watcher".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     client.reset_for_connect();
     let sender = client.handler.lock().create_packet_sender();
     {
@@ -296,11 +316,12 @@ async fn client_needed_permissions_passes_through_to_notification_without_mutati
         }),
     );
 
-    let rev_before = client.view_revision();
-    let channels_before = client.channels();
-    let clients_before = client.clients();
-    let server_groups_before = client.server_groups();
-    let channel_groups_before = client.channel_groups();
+    let view = client.view();
+    let rev_before = view.revision();
+    let channels_before = view.channels();
+    let clients_before = view.clients();
+    let server_groups_before = view.server_groups();
+    let channel_groups_before = view.channel_groups();
 
     // Feed TS3 and TS6 welcome-style `notifyclientneededpermissions` lines.
     {
@@ -312,7 +333,7 @@ async fn client_needed_permissions_passes_through_to_notification_without_mutati
             &sender,
         );
     }
-    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    Client::flush_deferred_events(&client.inner);
 
     // Every `notifyclientneededpermissions` row arrives on catch-all `Event::Notification`.
     let mut received = Vec::new();
@@ -352,11 +373,11 @@ async fn client_needed_permissions_passes_through_to_notification_without_mutati
     );
 
     // `ViewStore` is completely untouched and no `ViewChanged` event is emitted.
-    assert_eq!(client.view_revision(), rev_before);
-    assert_eq!(client.channels(), channels_before);
-    assert_eq!(client.clients(), clients_before);
-    assert_eq!(client.server_groups(), server_groups_before);
-    assert_eq!(client.channel_groups(), channel_groups_before);
+    assert_eq!(view.revision(), rev_before);
+    assert_eq!(view.channels(), channels_before);
+    assert_eq!(view.clients(), clients_before);
+    assert_eq!(view.server_groups(), server_groups_before);
+    assert_eq!(view.channel_groups(), channel_groups_before);
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert!(
         view_rx.try_recv().is_err(),
@@ -376,7 +397,7 @@ async fn client_needed_permissions_passes_through_to_notification_without_mutati
         inner.cmd_track.resolve(rc, None);
         result
     };
-    Client::flush_deferred_events(&client.inner, &client.final_event_handler);
+    Client::flush_deferred_events(&client.inner);
 
     let rows = result.try_recv().unwrap().data;
     assert_eq!(rows.len(), 1);
@@ -384,95 +405,105 @@ async fn client_needed_permissions_passes_through_to_notification_without_mutati
 }
 
 #[tokio::test]
-async fn explicit_flood_refusal_retries_with_a_new_return_code() {
-    for (id, extra, expected) in [
-        ("524", Some("retry in 1ms"), 2),
-        ("1024", Some("retry in 1ms"), 1),
-        ("524", None, 1),
-        ("524", Some("please wait 600 seconds"), 1),
+async fn flood_refusal_524_rejects_immediately_without_retry() {
+    for (code, extra) in [
+        (524u32, Some("retry in 1ms")),
+        (1024, Some("retry in 1ms")),
+        (524, None),
+        (524, Some("please wait 600 seconds")),
     ] {
         let client = Client::new(
-            crate::client::crypto::generate_identity(0),
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
             "127.0.0.1:9987".into(),
             "test".into(),
             ClientOptions::default(),
-        );
+        )
+        .expect("valid client options");
         let sent = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&sent);
         let inner = Arc::clone(&client.inner);
         inner.lock().mock_transport = true;
-        *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+        client.set_test_line_sink(move |line: String| {
             let rc = line
                 .split("return_code=")
                 .last()
-                .unwrap()
+                .expect("return_code")
                 .parse::<i32>()
-                .unwrap();
-            let mut sent = recorded.lock();
-            sent.push(rc);
-            let error = (sent.len() == 1).then(|| Error::ServerError {
-                id: id.into(),
+                .expect("rc integer");
+            recorded.lock().push(rc);
+            let error = Error::ServerError {
+                code,
                 server_message: "refused".into(),
                 extra_message: extra.map(str::to_string),
                 failed_permission_id: None,
                 failed_permission: None,
-            });
-            inner.lock().cmd_track.resolve(rc, error);
+            };
+            inner.lock().cmd_track.resolve(rc, Some(error));
             Box::pin(async { Ok(()) })
         });
-        let result = client
-            .exec_command("setclientchannelgroup cgid=1 cid=2 cldbid=3", 1000)
-            .await;
-        assert_eq!(sent.lock().len(), expected);
-        assert_eq!(result.is_ok(), expected == 2);
-        if expected == 2 {
-            let sent = sent.lock();
-            assert_ne!(sent[0], sent[1]);
-        }
+        let err = client
+            .exec_with_options(
+                "setclientchannelgroup cgid=1 cid=2 cldbid=3",
+                Some(crate::CommandOptions {
+                    timeout_ms: Some(1000),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect_err("server error must reject immediately");
+        assert!(matches!(err, Error::ServerError { code: got, .. } if got == code));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            sent.lock().len(),
+            1,
+            "flood refusal must not be retried automatically"
+        );
     }
-}
-
-#[tokio::test]
-async fn command_deadline_includes_waiting_for_the_throttle() {
-    let client = Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".into(),
-        "test".into(),
-        ClientOptions::default(),
-    );
-    client.throttle.lock().await.hold(Duration::from_secs(1));
-    client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(|_| panic!("timed out command must not be sent"));
-    assert!(matches!(
-        client.exec_command("clientinfo clid=1", 10).await,
-        Err(Error::CommandTimeout { .. })
-    ));
 }
 
 #[tokio::test]
 async fn failed_send_does_not_block_the_next_notification_query() {
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "test".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     client.inner.lock().cmd_track.signal_welcome_complete();
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() =
-        Arc::new(|_| Box::pin(async { Err(Error::Teamspeak("send failed".into())) }));
-    assert!(client.exec_command("servergrouplist", 1000).await.is_err());
-    *client.final_cmd_handler.lock() = Arc::new(|_| Box::pin(std::future::pending()));
+    client.set_test_line_sink(|_| Box::pin(async { Err(Error::Teamspeak("send failed".into())) }));
+    assert!(
+        client
+            .exec_with_options(
+                "servergrouplist",
+                Some(crate::CommandOptions {
+                    timeout_ms: Some(1000),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .is_err()
+    );
+    client.set_test_line_sink(|_| Box::pin(std::future::pending()));
     assert!(matches!(
-        client.exec_command("servergrouplist", 10).await,
+        client
+            .exec_with_options(
+                "servergrouplist",
+                Some(crate::CommandOptions {
+                    timeout_ms: Some(10),
+                    ..Default::default()
+                }),
+            )
+            .await,
         Err(Error::CommandTimeout { .. })
     ));
     let inner = Arc::clone(&client.inner);
     inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
         let mut inner = inner.lock();
-        inner.cmd_track.buffer_notification(
+        inner.cmd_track.buffer_named(
             "notifyfilelist",
             [("name".into(), "fixture".into())].into_iter().collect(),
         );
@@ -481,20 +512,38 @@ async fn failed_send_does_not_block_the_next_notification_query() {
     });
     assert_eq!(
         client
-            .exec_command_with_response("ftgetfilelist cid=1 path=/", 1000)
+            .exec_with_options(
+                "ftgetfilelist cid=1 path=/",
+                Some(crate::CommandOptions {
+                    timeout_ms: Some(1000),
+                    ..Default::default()
+                }),
+            )
             .await
             .unwrap()[0]["name"],
         "fixture"
     );
     assert!(
         client
-            .exec_command("sendtextmessage msg=hi\\sreturn_code=1", 1000)
+            .exec_with_options(
+                "sendtextmessage msg=hi\\sreturn_code=1",
+                Some(crate::CommandOptions {
+                    timeout_ms: Some(1000),
+                    ..Default::default()
+                }),
+            )
             .await
             .is_ok()
     );
     assert!(
         client
-            .exec_command("servergrouplist return_code=123", 1000)
+            .exec_with_options(
+                "servergrouplist return_code=123",
+                Some(crate::CommandOptions {
+                    timeout_ms: Some(1000),
+                    ..Default::default()
+                }),
+            )
             .await
             .is_err()
     );
@@ -503,11 +552,12 @@ async fn failed_send_does_not_block_the_next_notification_query() {
 #[tokio::test]
 async fn get_channel_info_parses_nameless_row_and_fills_channel_id() {
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "test".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     let sender = client.handler.lock().create_packet_sender();
     {
         let mut inner = client.inner.lock();
@@ -518,7 +568,7 @@ async fn get_channel_info_parses_nameless_row_and_fills_channel_id() {
     let recorded = Arc::clone(&seen_cmd);
     let inner = Arc::clone(&client.inner);
     inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         *recorded.lock() = line.clone();
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
         let mut inner = inner.lock();
@@ -533,7 +583,9 @@ async fn get_channel_info_parses_nameless_row_and_fills_channel_id() {
         Box::pin(async { Ok(()) })
     });
 
-    let info = client.get_channel_info(42).await.unwrap();
+    let info = crate::core::api::get_channel_info(&client, 42, None)
+        .await
+        .unwrap();
     assert!(
         seen_cmd
             .lock()
@@ -543,23 +595,24 @@ async fn get_channel_info_parses_nameless_row_and_fills_channel_id() {
     assert_eq!(info.parent_id, 2);
     assert_eq!(info.order, 5);
     assert_eq!(info.name, "Lobby 1");
-    assert_eq!(info.topic.as_deref(), Some("Topic"));
+    assert_eq!(info.topic, "Topic");
     assert_eq!(info.description.as_deref(), Some("Rules and info"));
-    assert_eq!(info.password_protected, Some(true));
-    assert_eq!(info.max_clients, Some(16));
+    assert!(info.has_password);
+    assert_eq!(info.max_clients, 16);
     assert_eq!(info.is_max_clients_unlimited, Some(false));
-    assert_eq!(info.codec, Some(4));
+    assert_eq!(info.codec, 4);
     assert_eq!(info.icon_id, Some(u32::MAX));
 }
 
 #[tokio::test]
 async fn get_channel_description_matches_target_channel_and_preserves_directory() {
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".into(),
         "test".into(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     let sender = client.handler.lock().create_packet_sender();
     {
         let mut inner = client.inner.lock();
@@ -571,7 +624,7 @@ async fn get_channel_description_matches_target_channel_and_preserves_directory(
         view.collect_channel(ChannelInfo {
             id: 7,
             name: "Lobby".into(),
-            topic: Some("Cached Topic".into()),
+            topic: "Cached Topic".into(),
             ..ChannelInfo::default()
         });
         view.finish();
@@ -582,7 +635,7 @@ async fn get_channel_description_matches_target_channel_and_preserves_directory(
     let inner = Arc::clone(&client.inner);
     let sender_for_cmd = client.handler.lock().create_packet_sender();
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         *recorded.lock() = line.clone();
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
         let mut inner = inner.lock();
@@ -602,20 +655,22 @@ async fn get_channel_description_matches_target_channel_and_preserves_directory(
         Box::pin(async { Ok(()) })
     });
 
-    let desc = client.get_channel_description(7).await.unwrap();
+    let desc = crate::client::api::voice::get_channel_description(&client, 7, None)
+        .await
+        .unwrap();
     assert!(
         seen_cmd
             .lock()
             .starts_with("channelgetdescription cid=7 return_code=")
     );
     assert_eq!(desc, "Channel rules\nhere");
-    let channels = client.channels();
-    assert_eq!(channels[0].topic.as_deref(), Some("Updated Topic"));
+    let channels = client.view().channels();
+    assert_eq!(channels[0].topic, "Updated Topic");
     assert_eq!(channels[0].description, None);
 
     let inner = Arc::clone(&client.inner);
     inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
         let mut inner = inner.lock();
         inner.handle_command_str(
@@ -625,22 +680,29 @@ async fn get_channel_description_matches_target_channel_and_preserves_directory(
         inner.cmd_track.resolve(rc, None);
         Box::pin(async { Ok(()) })
     });
-    assert!(client.get_channel_description(7).await.is_err());
+    assert!(
+        crate::client::api::voice::get_channel_description(&client, 7, None)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
 async fn send_plugin_command_executes_correct_command() {
-    let client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "bot".to_string(),
-        ClientOptions::default(),
-    ));
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        )
+        .expect("valid client options"),
+    );
     let seen_cmd = Arc::new(Mutex::new(String::new()));
     let recorded = Arc::clone(&seen_cmd);
     let inner = Arc::clone(&client.inner);
     inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         *recorded.lock() = line.clone();
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
         let mut inner = inner.lock();
@@ -650,11 +712,11 @@ async fn send_plugin_command_executes_correct_command() {
 
     // 1. Client target with id (targetmode=2 target=15)
     crate::core::api::send_plugin_command(
-        &client,
+        &*client,
         "test_cmd",
         "val 1",
-        crate::core::types::PluginCommandTarget::Client,
-        Some(15),
+        crate::core::types::PluginCommandTarget::Client(15),
+        None,
     )
     .await
     .expect("send_plugin_command succeeded");
@@ -663,7 +725,7 @@ async fn send_plugin_command_executes_correct_command() {
 
     // 2. Channel target (targetmode=0)
     crate::core::api::send_plugin_command(
-        &client,
+        &*client,
         "test_cmd",
         "hello",
         crate::core::types::PluginCommandTarget::CurrentChannel,
@@ -676,7 +738,7 @@ async fn send_plugin_command_executes_correct_command() {
 
     // 3. Server target (targetmode=1)
     crate::core::api::send_plugin_command(
-        &client,
+        &*client,
         "test_cmd",
         "hello",
         crate::core::types::PluginCommandTarget::Server,
@@ -689,7 +751,7 @@ async fn send_plugin_command_executes_correct_command() {
 
     // 4. Escaping and empty payload
     crate::core::api::send_plugin_command(
-        &client,
+        &*client,
         "b2 plug",
         "a b|c/d",
         crate::core::types::PluginCommandTarget::CurrentChannel,
@@ -701,7 +763,7 @@ async fn send_plugin_command_executes_correct_command() {
     assert!(executed.starts_with("plugincmd name=b2\\splug data=a\\sb\\pc\\/d targetmode=0"));
 
     crate::core::api::send_plugin_command(
-        &client,
+        &*client,
         "plug",
         "",
         crate::core::types::PluginCommandTarget::CurrentChannel,
@@ -711,53 +773,26 @@ async fn send_plugin_command_executes_correct_command() {
     .expect("send_plugin_command succeeded");
     let executed = seen_cmd.lock().clone();
     assert!(executed.starts_with("plugincmd name=plug data= targetmode=0"));
-
-    // 5. Client target missing id -> error
-    let err = crate::core::api::send_plugin_command(
-        &client,
-        "test_cmd",
-        "val",
-        crate::core::types::PluginCommandTarget::Client,
-        None,
-    )
-    .await;
-    assert!(err.is_err());
-
-    // 6. Non-Client target with unexpected target_id -> error
-    let err = crate::core::api::send_plugin_command(
-        &client,
-        "test_cmd",
-        "val",
-        crate::core::types::PluginCommandTarget::CurrentChannel,
-        Some(10),
-    )
-    .await;
-    assert!(err.is_err());
-
-    let err = crate::core::api::send_plugin_command(
-        &client,
-        "test_cmd",
-        "val",
-        crate::core::types::PluginCommandTarget::Server,
-        Some(10),
-    )
-    .await;
-    assert!(err.is_err());
 }
 
 #[tokio::test]
-async fn send_raw_command_escapes_parameters_and_executes() {
-    let client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "bot".to_string(),
-        ClientOptions::default(),
-    ));
+async fn client_send_escapes_parameters_and_validates_param_keys() {
+    use crate::core::command::CommandRequest;
+
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        )
+        .expect("valid client options"),
+    );
     let seen_cmd = Arc::new(Mutex::new(String::new()));
     let recorded = Arc::clone(&seen_cmd);
     let inner = Arc::clone(&client.inner);
     inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         *recorded.lock() = line.clone();
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
         let mut inner = inner.lock();
@@ -767,143 +802,89 @@ async fn send_raw_command_escapes_parameters_and_executes() {
 
     let json_payload = "{\"cmd\":\"answer\",\"args\":{\"answer\":\"v=0\r\na=mid:0|1\r\n\"}}";
     client
-        .send_raw_command(
-            "streamsignaling",
-            &[("id", "stream-1"), ("clid", "7"), ("json", json_payload)],
+        .send(
+            CommandRequest::new("streamsignaling")
+                .param("id", "stream-1")
+                .param("clid", "7")
+                .param("json", json_payload),
+            None,
         )
         .await
-        .expect("send_raw_command succeeded");
+        .expect("client.send succeeded");
 
     let executed = seen_cmd.lock().clone();
     assert!(executed.starts_with(
         "streamsignaling id=stream-1 clid=7 json={\"cmd\":\"answer\",\"args\":{\"answer\":\"v=0\\r\\na=mid:0\\p1\\r\\n\"}} return_code="
     ));
-}
 
-#[tokio::test]
-async fn send_raw_command_validates_cmd_key_and_nul() {
-    let client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "bot".to_string(),
-        ClientOptions::default(),
-    ));
-
-    // 1. Invalid command name
-    assert!(client.send_raw_command("", &[("k", "v")]).await.is_err());
-    assert!(
-        client
-            .send_raw_command("cmd with space", &[("k", "v")])
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .send_raw_command("cmd=1", &[("k", "v")])
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .send_raw_command("cmd|pipe", &[("k", "v")])
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .send_raw_command("cmd\0nul", &[("k", "v")])
-            .await
-            .is_err()
-    );
-
-    // 2. Invalid parameter key
-    assert!(
-        client
-            .send_raw_command("testcmd", &[("", "v")])
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .send_raw_command("testcmd", &[("key with space", "v")])
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .send_raw_command("testcmd", &[("key=bad", "v")])
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .send_raw_command("testcmd", &[("key|bad", "v")])
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .send_raw_command("testcmd", &[("key\nbad", "v")])
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .send_raw_command("testcmd", &[("key\0bad", "v")])
-            .await
-            .is_err()
-    );
-
-    // 3. NUL in parameter value
-    assert!(
-        client
-            .send_raw_command("testcmd", &[("key", "val\0with_nul")])
-            .await
-            .is_err()
-    );
+    // Invalid parameter keys are rejected before sending (matches JS encodeRequest VALID_KEY).
+    for bad_key in [
+        "",
+        "-",
+        "key with space",
+        "key=bad",
+        "key|bad",
+        "key\nbad",
+        "key\0bad",
+    ] {
+        assert!(
+            client
+                .send(CommandRequest::new("testcmd").param(bad_key, "v"), None)
+                .await
+                .is_err(),
+            "invalid param key {bad_key:?} should be rejected"
+        );
+    }
 }
 
 #[tokio::test]
 async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
-    let client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "bot".to_string(),
-        ClientOptions::default(),
-    ));
-    assert!(client.server_info().is_none());
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        )
+        .expect("valid client options"),
+    );
+    assert!(client.view().server().raw.is_empty());
 
-    let (info_tx, mut info_rx) = tokio::sync::mpsc::unbounded_channel();
     let (edited_tx, mut edited_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (notif_tx, mut notif_rx) = tokio::sync::mpsc::unbounded_channel();
     let (connected_seen_info_tx, mut connected_seen_info_rx) =
         tokio::sync::mpsc::unbounded_channel();
 
     let client_for_conn = Arc::clone(&client);
-    client.on_connected(Arc::new(move |_| {
-        let _ = connected_seen_info_tx.send(client_for_conn.server_info());
-    }));
-    client.on_server_info_updated(Arc::new(move |event| {
-        if let Event::ServerInfoUpdated(info) = event {
-            let _ = info_tx.send(*info);
-        }
-    }));
-    client.on_server_edited(Arc::new(move |event| {
-        if let Event::ServerEdited(evt) = event {
-            let _ = edited_tx.send(evt);
-        }
-    }));
-    client.on_raw_notification(Arc::new(move |event| {
-        if let Event::RawNotification { name, .. } = event {
-            let _ = raw_tx.send(name);
-        }
-    }));
+    let _ = client.on(
+        EventName::Connected,
+        Arc::new(move |_| {
+            let _ = connected_seen_info_tx.send(client_for_conn.view().server());
+        }),
+    );
+    let _ = client.on(
+        EventName::ServerEdited,
+        Arc::new(move |event| {
+            if let Event::ServerEdited(evt) = event {
+                let _ = edited_tx.send(evt);
+            }
+        }),
+    );
+    let _ = client.on(
+        EventName::Notification,
+        Arc::new(move |event| {
+            if let Event::Notification(n) = event {
+                let _ = notif_tx.send(n.name);
+            }
+        }),
+    );
 
     let sender = client.handler.lock().create_packet_sender();
 
-    // 1. initserver writes the initial snapshot (without unique_identifier) and it is readable before on_connected.
+    // 1. initserver writes the initial ViewServer snapshot and it is readable before Connected.
     {
         let mut inner = client.inner.lock();
+        inner.view.write().reset();
         inner.status = ClientStatus::Connecting;
         inner.crypt.crypto_init_complete = true;
         inner.handle_command_str(
@@ -919,10 +900,8 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
         tokio::time::timeout(Duration::from_secs(1), connected_seen_info_rx.recv())
             .await
             .expect("connected handler timeout")
-            .expect("connected handler payload")
-            .expect("server_info available in on_connected");
+            .expect("connected handler payload");
     assert_eq!(connected_info.name, "Alpha Server");
-    assert_eq!(connected_info.unique_identifier, "");
     assert_eq!(connected_info.welcome_message, "Hello\nWorld");
     assert_eq!(connected_info.icon_id, Some(2766950830));
     assert_eq!(connected_info.max_clients, Some(32));
@@ -930,10 +909,22 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
         connected_info.banner_image_url.as_deref(),
         Some("https://example.com/b.png")
     );
-    assert_eq!(connected_info.platform, "Linux");
-    assert_eq!(connected_info.version, "3.13.8 [Build: 1]");
-    assert_eq!(connected_info.get_raw("aclid"), None);
-    assert_eq!(connected_info.get_raw("client_nickname"), None);
+    assert_eq!(
+        connected_info
+            .raw
+            .get("virtualserver_platform")
+            .map(String::as_str),
+        Some("Linux")
+    );
+    assert_eq!(
+        connected_info
+            .raw
+            .get("virtualserver_version")
+            .map(String::as_str),
+        Some("3.13.8 [Build: 1]")
+    );
+    assert_eq!(connected_info.raw.get("aclid"), None);
+    assert_eq!(connected_info.raw.get("client_nickname"), None);
     assert_eq!(
         crate::icon_file_name(connected_info.icon_id.unwrap()),
         "icon_2766950830"
@@ -942,12 +933,6 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
         crate::classic_icon_path(connected_info.icon_id.unwrap()),
         "/icon_2766950830"
     );
-
-    let first_evt = tokio::time::timeout(Duration::from_secs(1), info_rx.recv())
-        .await
-        .expect("initserver ServerInfoUpdated timeout")
-        .unwrap();
-    assert_eq!(first_evt, connected_info);
 
     // 2. notifyserveredited partial update plus empty change (TS6 welcome-message edit).
     client.inner.lock().handle_command_str(
@@ -967,15 +952,12 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
         Some("Beta Server")
     );
 
-    let updated = tokio::time::timeout(Duration::from_secs(1), info_rx.recv())
-        .await
-        .expect("edited ServerInfoUpdated timeout")
-        .unwrap();
+    let updated = client.view().server();
     assert_eq!(updated.name, "Beta Server");
     assert_eq!(updated.icon_id, Some(3009859579));
     assert_eq!(updated.welcome_message, "Hello\nWorld");
 
-    // Repeated identical content no longer fires ServerInfoUpdated; empty changes still fire ServerEdited.
+    // Empty changes still fire ServerEdited.
     client.inner.lock().handle_command_str(
         "notifyserveredited invokerid=5 invokername=Admin\\sOne invokeruid=uid5=",
         &sender,
@@ -985,8 +967,6 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
         .expect("empty ServerEdited timeout")
         .unwrap();
     assert!(empty_edited.changes.is_empty());
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(info_rx.try_recv().is_err());
 
     // 3. notifyserverupdated merges non-counter fields and filters counters.
     client.inner.lock().handle_command_str(
@@ -994,32 +974,28 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
          virtualserver_maxclients=64 virtualserver_clientsonline=9 virtualserver_uptime=420",
         &sender,
     );
-    let after_vars = tokio::time::timeout(Duration::from_secs(1), info_rx.recv())
-        .await
-        .expect("notifyserverupdated ServerInfoUpdated timeout")
-        .unwrap();
+    let after_vars = client.view().server();
     assert_eq!(after_vars.name, "Beta Server");
     assert_eq!(after_vars.welcome_message, "New Welcome");
     assert_eq!(after_vars.max_clients, Some(64));
-    assert_eq!(after_vars.get_raw("virtualserver_clientsonline"), None);
-    assert_eq!(after_vars.get_raw("virtualserver_uptime"), None);
+    assert_eq!(after_vars.raw.get("virtualserver_clientsonline"), None);
+    assert_eq!(after_vars.raw.get("virtualserver_uptime"), None);
 
-    // Counter-only changes do not dispatch ServerInfoUpdated.
+    // Counter-only changes leave snapshot unchanged.
     client.inner.lock().handle_command_str(
         "notifyserverupdated virtualserver_clientsonline=10 virtualserver_uptime=425",
         &sender,
     );
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(info_rx.try_recv().is_err());
+    assert_eq!(client.view().server(), after_vars);
 
-    // 4. get_server_info (serverinfo) fills in unique_identifier; the return value keeps counters, the cache filters them.
+    // 4. get_server_info (serverinfo) fills in unique_identifier; the return value keeps counters, ViewServer filters them.
     client.inner.lock().cmd_track.signal_welcome_complete();
     let seen_cmd = Arc::new(Mutex::new(String::new()));
     let recorded = Arc::clone(&seen_cmd);
     let inner = Arc::clone(&client.inner);
     let sender_for_cmd = client.handler.lock().create_packet_sender();
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         *recorded.lock() = line.clone();
         let rc = line.split("return_code=").last().unwrap().parse().unwrap();
         let mut inner = inner.lock();
@@ -1042,57 +1018,99 @@ async fn server_info_tracks_initserver_edits_queries_and_disconnect() {
         Box::pin(async { Ok(()) })
     });
 
-    let queried = client.get_server_info().await.unwrap();
-    assert!(seen_cmd.lock().starts_with("serverinfo return_code="));
-    assert_eq!(queried.unique_identifier, "srvUID123=");
-    assert_eq!(queried.icon_id, None);
-    assert_eq!(queried.get_raw("virtualserver_uptime"), Some("500"));
-
-    let after_query = tokio::time::timeout(Duration::from_secs(1), info_rx.recv())
+    let queried = crate::core::api::get_server_info(&*client, None)
         .await
-        .expect("serverinfo writeback ServerInfoUpdated timeout")
         .unwrap();
-    assert_eq!(after_query.unique_identifier, "srvUID123=");
-    assert_eq!(after_query.icon_id, None);
-    assert_eq!(after_query.get_raw("virtualserver_uptime"), None);
+    assert!(seen_cmd.lock().starts_with("serverinfo return_code="));
+    assert_eq!(
+        queried
+            .get("virtualserver_unique_identifier")
+            .map(String::as_str),
+        Some("srvUID123=")
+    );
+    assert_eq!(
+        queried.get("virtualserver_icon_id").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        queried.get("virtualserver_uptime").map(String::as_str),
+        Some("500")
+    );
 
-    // 5. get_server_variables (servergetvariables) keeps the cached name/unique_identifier.
-    let vars_info = client.get_server_variables().await.unwrap();
+    // 5. get_server_variables (servergetvariables) returns the raw virtualserver_* row
+    //    and notifyserverupdated merges non-counter fields into ViewServer.
+    let vars_info = crate::client::api::voice::get_server_variables(&*client, None)
+        .await
+        .unwrap();
     assert!(
         seen_cmd
             .lock()
             .starts_with("servergetvariables return_code=")
     );
-    assert_eq!(vars_info.name, "Beta Server");
-    assert_eq!(vars_info.unique_identifier, "srvUID123=");
-    assert_eq!(vars_info.welcome_message, "From Vars");
-    let after_get_vars = tokio::time::timeout(Duration::from_secs(1), info_rx.recv())
-        .await
-        .expect("get_server_variables ServerInfoUpdated timeout")
-        .unwrap();
-    assert_eq!(after_get_vars, vars_info);
+    assert_eq!(
+        vars_info
+            .get("virtualserver_welcomemessage")
+            .map(String::as_str),
+        Some("From Vars")
+    );
+    assert_eq!(
+        vars_info
+            .get("virtualserver_clientsonline")
+            .map(String::as_str),
+        Some("12")
+    );
+    assert_eq!(client.view().server().welcome_message, "From Vars");
+    assert_eq!(
+        client
+            .view()
+            .server()
+            .raw
+            .get("virtualserver_clientsonline"),
+        None
+    );
 
-    // Neither notifyserveredited nor notifyserverupdated falls through to RawNotification.
-    assert!(raw_rx.try_recv().is_err());
+    // Catch-all Notification observes every notifyserveredited / notifyserverupdated row.
+    let mut notifs = Vec::new();
+    for _ in 0..5 {
+        notifs.push(
+            tokio::time::timeout(Duration::from_secs(1), notif_rx.recv())
+                .await
+                .expect("notification timeout")
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        notifs,
+        vec![
+            "notifyserveredited",
+            "notifyserveredited",
+            "notifyserverupdated",
+            "notifyserverupdated",
+            "notifyserverupdated",
+        ]
+    );
 
-    // 6. Disconnect clears the cache, and a late notifyserveredited cannot revive server_info().
+    // 6. Disconnect transitions ViewServer to Stale and rejects late mutations.
     client.inner.lock().handle_connection_closed(None);
-    assert!(client.server_info().is_none());
+    assert_eq!(client.view().status(), ViewStatus::Stale);
+    let stale_snapshot = client.view().server();
+    assert_eq!(stale_snapshot.name, "Beta Server");
     client
         .inner
         .lock()
         .handle_command_str("notifyserveredited virtualserver_name=Late", &sender);
-    assert!(client.server_info().is_none());
+    assert_eq!(client.view().server(), stale_snapshot);
 }
 
 #[tokio::test]
 async fn cancelling_exec_command_via_select_unregisters_rc_and_keeps_next_query_clean() {
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     {
         let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
@@ -1102,7 +1120,7 @@ async fn cancelling_exec_command_via_select_unregisters_rc_and_keeps_next_query_
     let (unsent_gate_tx, unsent_gate_rx) = tokio::sync::oneshot::channel::<()>();
     let unsent_gate_rx = Arc::new(tokio::sync::Mutex::new(Some(unsent_gate_rx)));
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         let sent_tx = sent_tx.clone();
         let unsent_gate_rx = Arc::clone(&unsent_gate_rx);
         Box::pin(async move {
@@ -1117,7 +1135,13 @@ async fn cancelling_exec_command_via_select_unregisters_rc_and_keeps_next_query_
     });
 
     // 1. Sent command cancelled via select! while awaiting server response: must unregister(rc).
-    let exec_fut = client.exec_command_with_response("banlist", 5_000);
+    let exec_fut = client.exec_with_options(
+        "banlist",
+        Some(crate::CommandOptions {
+            timeout_ms: Some(5_000),
+            ..Default::default()
+        }),
+    );
     let rc_sent: i32 = tokio::select! {
         _ = exec_fut => panic!("first command unexpectedly completed"),
         line = sent_rx.recv() => line
@@ -1131,7 +1155,6 @@ async fn cancelling_exec_command_via_select_unregisters_rc_and_keeps_next_query_
     {
         let inner = client.inner.lock();
         assert!(!inner.cmd_track.is_pending(rc_sent));
-        assert!(inner.cmd_track.is_abandoned(rc_sent));
     }
     // Late server reply for the cancelled sent command is drained cleanly without leaking into later queries.
     {
@@ -1139,12 +1162,16 @@ async fn cancelling_exec_command_via_select_unregisters_rc_and_keeps_next_query_
         let mut inner = client.inner.lock();
         inner.handle_command_str("notifybanlist banid=99", &sender);
         inner.handle_command_str(&format!("error id=0 msg=ok return_code={rc_sent}"), &sender);
-        assert!(!inner.cmd_track.is_in_order(rc_sent));
-        assert!(!inner.cmd_track.is_abandoned(rc_sent));
     }
 
-    // 2. Unsent command cancelled during handler send: must discard_unsent(rc) from order.
-    let unsent_fut = client.exec_command_with_response("clientdblist", 5_000);
+    // 2. Unsent command cancelled during handler send: must unregister(rc).
+    let unsent_fut = client.exec_with_options(
+        "clientdblist",
+        Some(crate::CommandOptions {
+            timeout_ms: Some(5_000),
+            ..Default::default()
+        }),
+    );
     let rc_unsent: i32 = tokio::select! {
         _ = unsent_fut => panic!("unsent command unexpectedly completed"),
         line = sent_rx.recv() => line
@@ -1158,7 +1185,6 @@ async fn cancelling_exec_command_via_select_unregisters_rc_and_keeps_next_query_
     {
         let inner = client.inner.lock();
         assert!(!inner.cmd_track.is_pending(rc_unsent));
-        assert!(!inner.cmd_track.is_in_order(rc_unsent));
     }
     drop(unsent_gate_tx);
 
@@ -1166,8 +1192,14 @@ async fn cancelling_exec_command_via_select_unregisters_rc_and_keeps_next_query_
     let next_client = Arc::new(client);
     let c2 = Arc::clone(&next_client);
     let next_task = tokio::spawn(async move {
-        c2.exec_command_with_response("servergrouplist", 5_000)
-            .await
+        c2.exec_with_options(
+            "servergrouplist",
+            Some(crate::CommandOptions {
+                timeout_ms: Some(5_000),
+                ..Default::default()
+            }),
+        )
+        .await
     });
     let next_line = sent_rx.recv().await.expect("next line");
     let rc_next: i32 = next_line
@@ -1189,16 +1221,19 @@ async fn cancelling_exec_command_via_select_unregisters_rc_and_keeps_next_query_
 
 #[tokio::test]
 async fn cancelling_correlated_setupstream_via_select_clears_correlated_spec() {
+    use crate::core::command::{CommandOptions, CommandRequest, ResponseSpec, with_voice_response};
+
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".to_string(),
         "bot".to_string(),
         ClientOptions::default(),
-    );
+    )
+    .expect("valid client options");
     client.inner.lock().cmd_track.signal_welcome_complete();
     let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         let sent_tx = sent_tx.clone();
         Box::pin(async move {
             let _ = sent_tx.send(line);
@@ -1206,19 +1241,17 @@ async fn cancelling_correlated_setupstream_via_select_clears_correlated_spec() {
         })
     });
 
-    let fut = exec_command_parts(
-        &client.inner,
-        &client.handler,
-        &client.throttle,
-        &client.final_cmd_handler,
-        &*client.logger,
-        "setupstream name=Test",
-        5_000,
-        None,
-        None,
-        None,
-        None,
-        None,
+    let setup_spec = ResponseSpec::correlated(&["notifystreamstarted"], "return_code", None, false);
+    let req = with_voice_response(
+        CommandRequest::new("setupstream").param("name", "Test"),
+        setup_spec,
+    );
+    let fut = client.send(
+        req,
+        Some(CommandOptions {
+            timeout_ms: Some(5_000),
+            ..Default::default()
+        }),
     );
     let rc: i32 = tokio::select! {
         _ = fut => panic!("setupstream unexpectedly completed"),
@@ -1238,12 +1271,15 @@ async fn cancelling_correlated_setupstream_via_select_clears_correlated_spec() {
 
 #[tokio::test]
 async fn send_text_message_waits_for_server_error_acknowledgement() {
-    let client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "bot".to_string(),
-        ClientOptions::default(),
-    ));
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        )
+        .expect("valid client options"),
+    );
     {
         let mut inner = client.inner.lock();
         inner.crypt.crypto_init_complete = true;
@@ -1251,7 +1287,7 @@ async fn send_text_message_waits_for_server_error_acknowledgement() {
     }
     let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         let sent_tx = sent_tx.clone();
         Box::pin(async move {
             let _ = sent_tx.send(line);
@@ -1260,10 +1296,9 @@ async fn send_text_message_waits_for_server_error_acknowledgement() {
     });
 
     let c1 = Arc::clone(&client);
-    let ok_task =
-        tokio::spawn(
-            async move { crate::core::api::send_text_message(&c1, 1, 0, "hello world").await },
-        );
+    let ok_task = tokio::spawn(async move {
+        crate::core::api::send_private_message(&*c1, 0, "hello world", None).await
+    });
     let line1 = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
         .await
         .unwrap()
@@ -1272,7 +1307,7 @@ async fn send_text_message_waits_for_server_error_acknowledgement() {
     let rc1: i32 = line1
         .split_whitespace()
         .find_map(|p| p.strip_prefix("return_code="))
-        .expect("send_text_message must attach return_code")
+        .expect("send_private_message must attach return_code")
         .parse()
         .unwrap();
     let sender = client.handler.lock().create_packet_sender();
@@ -1284,7 +1319,9 @@ async fn send_text_message_waits_for_server_error_acknowledgement() {
 
     let c2 = Arc::clone(&client);
     let err_task =
-        tokio::spawn(async move { crate::core::api::send_text_message(&c2, 2, 5, "denied").await });
+        tokio::spawn(
+            async move { crate::core::api::send_channel_message(&*c2, "denied", None).await },
+        );
     let line2 = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
         .await
         .unwrap()
@@ -1300,19 +1337,22 @@ async fn send_text_message_waits_for_server_error_acknowledgement() {
         &sender,
     );
     match err_task.await.unwrap() {
-        Err(Error::ServerError { id, .. }) => assert_eq!(id, "2568"),
+        Err(Error::ServerError { code, .. }) => assert_eq!(code, 2568),
         other => panic!("expected ServerError 2568, got {other:?}"),
     }
 }
 
 #[tokio::test]
 async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
-    let client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "bot".to_string(),
-        ClientOptions::default(),
-    ));
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "bot".to_string(),
+            ClientOptions::default(),
+        )
+        .expect("valid client options"),
+    );
     {
         let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connected;
@@ -1321,7 +1361,7 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
     }
     let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     client.inner.lock().mock_transport = true;
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         let sent_tx = sent_tx.clone();
         Box::pin(async move {
             let _ = sent_tx.send(line);
@@ -1330,8 +1370,16 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
     });
 
     let c1 = Arc::clone(&client);
-    let pending =
-        tokio::spawn(async move { c1.exec_command_with_response("banlist", 5_000).await });
+    let pending = tokio::spawn(async move {
+        c1.exec_with_options(
+            "banlist",
+            Some(crate::CommandOptions {
+                timeout_ms: Some(5_000),
+                ..Default::default()
+            }),
+        )
+        .await
+    });
     let sent_line = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
         .await
         .unwrap()
@@ -1352,8 +1400,8 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
         .await
         .expect("pending command must wake immediately on disconnect")
         .unwrap()
-        .expect_err("expected ConnectionStalled error");
-    assert!(matches!(err, Error::ConnectionStalled));
+        .expect_err("expected NotConnected error");
+    assert!(matches!(err, Error::NotConnected(_)));
 
     // Re-open command tracker and session signal, and verify return_code remains strictly monotonic.
     {
@@ -1364,8 +1412,14 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
     }
     let c2 = Arc::clone(&client);
     let next_task = tokio::spawn(async move {
-        c2.exec_command_with_response("servergrouplist", 5_000)
-            .await
+        c2.exec_with_options(
+            "servergrouplist",
+            Some(crate::CommandOptions {
+                timeout_ms: Some(5_000),
+                ..Default::default()
+            }),
+        )
+        .await
     });
     let sent_line2 = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
         .await
@@ -1387,12 +1441,15 @@ async fn disconnect_and_stalled_close_wake_pending_commands_with_real_error() {
 
 #[tokio::test]
 async fn client_inbound_syncs_own_clid_and_correlates_channelcreate_description_and_ft_status() {
-    let client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "Bot".to_string(),
-        ClientOptions::default(),
-    ));
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "Bot".to_string(),
+            ClientOptions::default(),
+        )
+        .expect("valid client options"),
+    );
     let sender = client.handler.lock().create_packet_sender();
     {
         let mut inner = client.inner.lock();
@@ -1462,9 +1519,11 @@ async fn client_inbound_syncs_own_clid_and_correlates_channelcreate_description_
     let ft = rx_ft.try_recv().unwrap();
     match ft.err {
         Some(Error::ServerError {
-            id, extra_message, ..
+            code,
+            extra_message,
+            ..
         }) => {
-            assert_eq!(id, "2568");
+            assert_eq!(code, 2568);
             assert_eq!(extra_message.as_deref(), Some("/a.bin"));
         }
         other => panic!("expected ServerError, got {other:?}"),
@@ -1475,12 +1534,15 @@ async fn client_inbound_syncs_own_clid_and_correlates_channelcreate_description_
 async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() {
     use crate::core::command::{CommandOptions, CommandRequest, ResponseSpec, with_voice_response};
 
-    let client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "Bot".to_string(),
-        ClientOptions::default(),
-    ));
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "Bot".to_string(),
+            ClientOptions::default(),
+        )
+        .expect("valid client options"),
+    );
     {
         let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connected;
@@ -1490,7 +1552,7 @@ async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() 
     }
 
     let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    *client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    client.set_test_line_sink(move |line: String| {
         let sent_tx = sent_tx.clone();
         Box::pin(async move {
             let _ = sent_tx.send(line);
@@ -1559,17 +1621,17 @@ async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() 
     assert_eq!(rows[0].get("value").map(String::as_str), Some("42"));
     assert_eq!(on_sent_count.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    // 2. Flood retry (524) must NOT fire `on_sent` a second time.
-    let retry_sent_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let retry_flag = Arc::clone(&retry_sent_count);
+    // 2. Flood refusal (524) rejects immediately with ServerError, fires `on_sent` once, and does not retry.
+    let flood_sent_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let flood_flag = Arc::clone(&flood_sent_count);
     let c2 = Arc::clone(&client);
-    let retry_task = tokio::spawn(async move {
+    let flood_task = tokio::spawn(async move {
         c2.send(
             CommandRequest::new("whoami"),
             Some(CommandOptions {
                 timeout_ms: Some(2_000),
                 on_sent: Some(Arc::new(move || {
-                    retry_flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    flood_flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 })),
                 ..Default::default()
             }),
@@ -1579,14 +1641,14 @@ async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() 
 
     let wire1 = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
         .await
-        .unwrap()
-        .unwrap();
+        .expect("wire1 timeout")
+        .expect("wire1");
     let rc1: i32 = wire1
         .split_whitespace()
         .find_map(|p| p.strip_prefix("return_code="))
-        .unwrap()
+        .expect("return_code")
         .parse()
-        .unwrap();
+        .expect("rc integer");
     {
         let mut inner = client.inner.lock();
         inner.handle_command_str(
@@ -1596,37 +1658,28 @@ async fn send_supports_with_voice_response_and_on_sent_fires_once_immediately() 
             &sender,
         );
     }
-    let wire2 = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
+    let err = flood_task
         .await
-        .unwrap()
-        .unwrap();
-    let rc2: i32 = wire2
-        .split_whitespace()
-        .find_map(|p| p.strip_prefix("return_code="))
-        .unwrap()
-        .parse()
-        .unwrap();
-    {
-        let mut inner = client.inner.lock();
-        inner.handle_command_lines(
-            &format!("clid=7\nerror id=0 msg=ok return_code={rc2}"),
-            &sender,
-        );
-    }
-    let rows2 = retry_task.await.unwrap().expect("flood retry succeeded");
-    assert_eq!(rows2[0].get("clid").map(String::as_str), Some("7"));
+        .expect("task join")
+        .expect_err("524 must reject immediately");
+    assert!(matches!(err, Error::ServerError { code: 524, .. }));
     assert_eq!(
-        retry_sent_count.load(std::sync::atomic::Ordering::SeqCst),
+        flood_sent_count.load(std::sync::atomic::Ordering::SeqCst),
         1
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), sent_rx.recv())
+            .await
+            .is_err(),
+        "524 must not send a retry"
     );
 }
 
 #[tokio::test]
-async fn line_middleware_intercepts_exec_command_and_core_api_helpers_in_order() {
+async fn line_middleware_intercepts_exec_and_core_api_helpers_in_order() {
     use crate::core::command::{CommandLine, CommandOptions, CommandRequest, LineOptions};
     use crate::core::types::{
-        ChannelListOptions, ClientListOptions, ClientUpdateProperties, LineMiddleware, LineSender,
-        TextMessageTarget,
+        ClientListOptions, ClientUpdateProperties, LineMiddleware, LineSender,
     };
 
     struct TagMiddleware {
@@ -1686,7 +1739,7 @@ async fn line_middleware_intercepts_exec_command_and_core_api_helpers_in_order()
     let order = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".to_string(),
         "Bot".to_string(),
         ClientOptions {
@@ -1705,10 +1758,17 @@ async fn line_middleware_intercepts_exec_command_and_core_api_helpers_in_order()
             ],
             ..Default::default()
         },
-    );
+    )
+    .expect("valid client options");
+    {
+        let mut inner = client.inner.lock();
+        inner.status = ClientStatus::Connected;
+        inner.crypt.crypto_init_complete = true;
+        inner.mock_transport = true;
+    }
 
-    // Typed send, raw exec, no-wait, legacy exec_command / exec_command_with_response,
-    // and core/api/* helpers must all flow through `line_middleware` outermost-first.
+    // Typed send, raw exec, no-wait, and core/api/* helpers must all flow through
+    // `line_middleware` outermost-first.
     let _ = client
         .send(CommandRequest::new("whoami"), None)
         .await
@@ -1722,40 +1782,47 @@ async fn line_middleware_intercepts_exec_command_and_core_api_helpers_in_order()
         .await
         .unwrap();
     let _ = client
-        .exec_command_with_response("version", 1_000)
+        .exec_with_options(
+            "version",
+            Some(CommandOptions {
+                timeout_ms: Some(1_000),
+                ..Default::default()
+            }),
+        )
         .await
         .unwrap();
-    client.exec_command("ping", 1_000).await.unwrap();
+    let _ = client.exec("ping").await.unwrap();
 
-    let channels = client
-        .list_channels(ChannelListOptions::default())
+    let channels = crate::core::api::list_channels(&client, None)
         .await
         .unwrap();
     assert_eq!(channels.len(), 1);
     assert_eq!(channels[0].name, "Lobby");
 
-    let clients = client
-        .list_clients(ClientListOptions::default())
+    let clients = crate::core::api::list_clients(&client, ClientListOptions::default(), None)
         .await
         .unwrap();
     assert_eq!(clients.len(), 1);
     assert_eq!(clients[0].nickname, "Bot");
 
-    let me = client.who_am_i().await.unwrap();
+    let me = crate::core::api::who_am_i(&client, None).await.unwrap();
     assert_eq!(me.client_id, 5);
     assert_eq!(me.channel_id, 1);
 
-    client
-        .update_client(&ClientUpdateProperties {
+    crate::core::api::update_client(
+        &client,
+        &ClientUpdateProperties {
             away: Some(true),
             ..Default::default()
-        })
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    crate::core::api::move_client(&client, 5, 1, &crate::ClientMoveOptions::default(), None)
         .await
         .unwrap();
-    crate::core::api::client_move(&client, 5, 1, "")
-        .await
-        .unwrap();
-    crate::core::api::send_text_message(&client, TextMessageTarget::Channel as i32, 1, "hello")
+    crate::core::api::send_channel_message(&client, "hello", None)
         .await
         .unwrap();
 
@@ -1807,17 +1874,20 @@ async fn line_middleware_bounds_timeout_abort_disconnect_and_supports_retry_with
     }
 
     let signals = Arc::new(Mutex::new(Vec::new()));
-    let client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "Bot".to_string(),
-        ClientOptions {
-            line_middleware: vec![Box::new(HoldMiddleware {
-                signals: Arc::clone(&signals),
-            })],
-            ..Default::default()
-        },
-    ));
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "Bot".to_string(),
+            ClientOptions {
+                line_middleware: vec![Box::new(HoldMiddleware {
+                    signals: Arc::clone(&signals),
+                })],
+                ..Default::default()
+            },
+        )
+        .expect("valid client options"),
+    );
     {
         let mut inner = client.inner.lock();
         inner.status = ClientStatus::Connected;
@@ -1826,7 +1896,13 @@ async fn line_middleware_bounds_timeout_abort_disconnect_and_supports_retry_with
     }
 
     let err_timeout = client
-        .exec_command_with_response("whoami", 25)
+        .exec_with_options(
+            "whoami",
+            Some(CommandOptions {
+                timeout_ms: Some(25),
+                ..Default::default()
+            }),
+        )
         .await
         .expect_err("hung middleware must time out");
     assert!(matches!(err_timeout, Error::CommandTimeout { .. }));
@@ -1852,15 +1928,24 @@ async fn line_middleware_bounds_timeout_abort_disconnect_and_supports_retry_with
     assert!(err_abort.to_string().contains("stop"));
 
     let c_disc = Arc::clone(&client);
-    let disc_task =
-        tokio::spawn(async move { c_disc.exec_command_with_response("whoami", 5_000).await });
+    let disc_task = tokio::spawn(async move {
+        c_disc
+            .exec_with_options(
+                "whoami",
+                Some(CommandOptions {
+                    timeout_ms: Some(5_000),
+                    ..Default::default()
+                }),
+            )
+            .await
+    });
     tokio::time::sleep(Duration::from_millis(10)).await;
     client.inner.lock().handle_connection_closed(None);
     let err_disc = disc_task
         .await
         .unwrap()
         .expect_err("disconnect must abort held middleware");
-    assert!(matches!(err_disc, Error::NotConnected));
+    assert!(matches!(err_disc, Error::NotConnected(_)));
 
     {
         let captured = signals.lock();
@@ -1885,15 +1970,18 @@ async fn line_middleware_bounds_timeout_abort_disconnect_and_supports_retry_with
         }
     }
 
-    let retry_client = Arc::new(Client::new(
-        crate::client::crypto::generate_identity(0),
-        "127.0.0.1:9987".to_string(),
-        "Bot".to_string(),
-        ClientOptions {
-            line_middleware: vec![Box::new(RetryOnceMiddleware)],
-            ..Default::default()
-        },
-    ));
+    let retry_client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "Bot".to_string(),
+            ClientOptions {
+                line_middleware: vec![Box::new(RetryOnceMiddleware)],
+                ..Default::default()
+            },
+        )
+        .expect("valid client options"),
+    );
     {
         let mut inner = retry_client.inner.lock();
         inner.status = ClientStatus::Connected;
@@ -1902,7 +1990,7 @@ async fn line_middleware_bounds_timeout_abort_disconnect_and_supports_retry_with
         inner.mock_transport = true;
     }
     let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    *retry_client.final_cmd_handler.lock() = Arc::new(move |line: String| {
+    retry_client.set_test_line_sink(move |line: String| {
         let sent_tx = sent_tx.clone();
         Box::pin(async move {
             let _ = sent_tx.send(line);
@@ -1994,7 +2082,7 @@ async fn line_middleware_intercepts_stream_commands() {
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let client = Client::new(
-        crate::client::crypto::generate_identity(0),
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
         "127.0.0.1:9987".to_string(),
         "Bot".to_string(),
         ClientOptions {
@@ -2003,11 +2091,284 @@ async fn line_middleware_intercepts_stream_commands() {
             })],
             ..Default::default()
         },
-    );
+    )
+    .expect("valid client options");
+    {
+        let mut inner = client.inner.lock();
+        inner.status = ClientStatus::Connected;
+        inner.crypt.crypto_init_complete = true;
+        inner.mock_transport = true;
+    }
     let _ = client
         .handle
-        .exec_command_for_stream("streaminfo clid=5", 1_000, None, None)
+        .exec_command_for_stream("streaminfo clid=5", 1_000, None, None, None)
         .await
         .unwrap();
     assert_eq!(*seen.lock(), vec!["streaminfo".to_string()]);
+}
+
+#[tokio::test]
+async fn command_middleware_runs_before_rc_allocation_and_preserves_voice_response_on_clone() {
+    use crate::core::command::{CommandOptions, CommandRequest, ResponseSpec, with_voice_response};
+    use crate::core::types::{CommandHandler, CommandMiddleware};
+
+    // 1. Short-circuiting CommandMiddleware runs before can_send, rc allocation, and CommandTracker.
+    struct ShortCircuit;
+    impl CommandMiddleware for ShortCircuit {
+        fn wrap(&self, _next: CommandHandler) -> CommandHandler {
+            Arc::new(move |_req: CommandRequest, _opts: Option<CommandOptions>| {
+                Box::pin(async move { Ok(vec![HashMap::from([("stub".into(), "1".into())])]) })
+            })
+        }
+    }
+
+    let disconnected = Client::new(
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+        "127.0.0.1:9987".to_string(),
+        "Bot".to_string(),
+        ClientOptions {
+            command_middleware: vec![Box::new(ShortCircuit)],
+            ..Default::default()
+        },
+    )
+    .expect("valid client options");
+    let rows = disconnected
+        .send(CommandRequest::new("whoami"), None)
+        .await
+        .expect("short-circuit command middleware runs before can_send/tracker");
+    assert_eq!(rows[0].get("stub").map(String::as_str), Some("1"));
+    assert!(!disconnected.inner.lock().cmd_track.is_pending(1));
+
+    // 2. Async CommandMiddleware cloning request without voice_response preserves captured spec,
+    //    and does not allocate rc until `next` runs.
+    struct CloningCommandMiddleware {
+        started: Arc<std::sync::atomic::AtomicBool>,
+        gate: Arc<tokio::sync::Notify>,
+    }
+    impl CommandMiddleware for CloningCommandMiddleware {
+        fn wrap(&self, next: CommandHandler) -> CommandHandler {
+            let started = Arc::clone(&self.started);
+            let gate = Arc::clone(&self.gate);
+            Arc::new(move |req: CommandRequest, opts: Option<CommandOptions>| {
+                let next = Arc::clone(&next);
+                let started = Arc::clone(&started);
+                let gate = Arc::clone(&gate);
+                Box::pin(async move {
+                    started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    gate.notified().await;
+                    // Rebuild a fresh CommandRequest without `voice_response`.
+                    let mut cloned = CommandRequest::new(req.command);
+                    cloned.params = req.params;
+                    cloned.rows = req.rows;
+                    cloned.passwords = req.passwords;
+                    next(cloned, opts).await
+                })
+            })
+        }
+    }
+
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "Bot".to_string(),
+            ClientOptions {
+                command_middleware: vec![Box::new(CloningCommandMiddleware {
+                    started: Arc::clone(&started),
+                    gate: Arc::clone(&gate),
+                })],
+                ..Default::default()
+            },
+        )
+        .expect("valid client options"),
+    );
+    {
+        let mut inner = client.inner.lock();
+        inner.status = ClientStatus::Connected;
+        inner.crypt.crypto_init_complete = true;
+        inner.cmd_track.signal_welcome_complete();
+        inner.mock_transport = true;
+    }
+    let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    client.set_test_line_sink(move |line: String| {
+        let sent_tx = sent_tx.clone();
+        Box::pin(async move {
+            let _ = sent_tx.send(line);
+            Ok(())
+        })
+    });
+
+    let req = with_voice_response(
+        CommandRequest::new("customclone").param("tag", "k1"),
+        ResponseSpec::correlated(&["notifycustomclone"], "tag", None, false),
+    );
+    let c = Arc::clone(&client);
+    let task = tokio::spawn(async move { c.send(req, None).await });
+
+    // Wait until CommandMiddleware is suspended before `next`.
+    for _ in 0..50 {
+        if started.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(started.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        !client.inner.lock().cmd_track.is_pending(1),
+        "rc must NOT be allocated while CommandMiddleware is still running"
+    );
+    assert!(sent_rx.try_recv().is_err());
+
+    // Release middleware -> now rc=1 is allocated, line is sent, and captured voice_response still matches.
+    gate.notify_one();
+    let wire = tokio::time::timeout(Duration::from_secs(1), sent_rx.recv())
+        .await
+        .expect("wire timeout")
+        .expect("wire line");
+    assert!(wire.contains("return_code=1"));
+    let sender = client.handler.lock().create_packet_sender();
+    client.inner.lock().handle_command_lines(
+        "error id=0 msg=ok return_code=1\nnotifycustomclone tag=k1 ans=ok",
+        &sender,
+    );
+    let out = task.await.unwrap().expect("cloned command resolved");
+    assert_eq!(out[0].get("ans").map(String::as_str), Some("ok"));
+}
+
+#[tokio::test]
+async fn separate_line_and_line_no_wait_chains_preserve_no_wait_when_middleware_replaces_args() {
+    use crate::core::command::{CommandLine, LineOptions};
+    use crate::core::types::{LineMiddleware, LineSender};
+
+    // Mirrors teamspeak-js/src/client/line-middleware.test.ts:
+    // LineMiddleware wraps BOTH `#line` and `#lineNoWait` at construction (wrap_count == 2),
+    // and replacing line + signal still writes exec_no_wait without return_code and resolves at once.
+    struct ReplacingMiddleware {
+        wrap_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl LineMiddleware for ReplacingMiddleware {
+        fn wrap(&self, next: LineSender) -> LineSender {
+            self.wrap_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Arc::new(move |line: CommandLine, _opts: LineOptions| {
+                let fresh_line = CommandLine {
+                    name: line.name,
+                    text: line.text,
+                };
+                let fresh_opts = LineOptions {
+                    signal: Some(AbortSignal::new()),
+                    timeout_ms: Some(1_000),
+                };
+                next(fresh_line, fresh_opts)
+            })
+        }
+    }
+
+    let wrap_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let client = Arc::new(
+        Client::new(
+            crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+            "127.0.0.1:9987".to_string(),
+            "Bot".to_string(),
+            ClientOptions {
+                line_middleware: vec![Box::new(ReplacingMiddleware {
+                    wrap_count: Arc::clone(&wrap_count),
+                })],
+                ..Default::default()
+            },
+        )
+        .expect("valid client options"),
+    );
+    assert_eq!(
+        wrap_count.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "Client::new must build separate #line and #lineNoWait chains from line_middleware"
+    );
+    {
+        let mut inner = client.inner.lock();
+        inner.status = ClientStatus::Connected;
+        inner.crypt.crypto_init_complete = true;
+        inner.cmd_track.signal_welcome_complete();
+        inner.mock_transport = true;
+    }
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent_c = Arc::clone(&sent);
+    client.set_test_line_sink(move |line: String| {
+        sent_c.lock().push(line);
+        Box::pin(async { Ok(()) })
+    });
+
+    // 1. exec_no_wait writes without return_code and resolves immediately without waiting for server error.
+    client
+        .exec_no_wait("clientupdate client_away=1", None)
+        .await
+        .expect("exec_no_wait resolves immediately");
+    assert_eq!(*sent.lock(), vec!["clientupdate client_away=1".to_string()]);
+    assert!(!sent.lock()[0].contains("return_code="));
+
+    // 2. exec attaches return_code and waits for the server reply.
+    let c = Arc::clone(&client);
+    let exec_task = tokio::spawn(async move { c.exec("whoami").await });
+    for _ in 0..50 {
+        if sent.lock().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let second = sent.lock()[1].clone();
+    assert!(second.starts_with("whoami return_code="));
+    let rc: i32 = second
+        .split("return_code=")
+        .last()
+        .unwrap()
+        .parse()
+        .unwrap();
+    client.inner.lock().cmd_track.resolve(rc, None);
+    exec_task.await.unwrap().expect("exec resolved");
+}
+
+#[tokio::test]
+async fn on_sent_fires_synchronously_on_first_poll_right_after_wire_write() {
+    use super::harness::poll_once;
+    use crate::core::command::CommandOptions;
+
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink.local_addr().unwrap().to_string();
+    let client = Client::new(
+        crate::client::crypto::generate_identity_sync(0).expect("level 0 identity"),
+        sink_addr.clone(),
+        "Bot".to_string(),
+        ClientOptions::default(),
+    )
+    .expect("valid client options");
+    let socket = PacketHandler::bind_socket(&sink_addr).await.unwrap();
+    client.handler.lock().start_with_socket(socket);
+    {
+        let mut inner = client.inner.lock();
+        inner.status = ClientStatus::Connected;
+        inner.crypt.crypto_init_complete = true;
+        inner.cmd_track.signal_welcome_complete();
+    }
+
+    let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fired_c = Arc::clone(&fired);
+    let mut fut = Box::pin(client.exec_with_options(
+        "whoami",
+        Some(CommandOptions {
+            timeout_ms: Some(5_000),
+            on_sent: Some(Arc::new(move || {
+                fired_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })),
+            ..Default::default()
+        }),
+    ));
+    poll_once(fut.as_mut()).await;
+    // On the very first poll (before any server reply arrives), the packet is written and on_sent has fired synchronously.
+    assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(client.inner.lock().cmd_track.is_pending(1));
+    drop(fut);
+    assert!(!client.inner.lock().cmd_track.is_pending(1));
+    client.handler.lock().close();
 }

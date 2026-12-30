@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
-use crate::core::command::build_command_ordered;
+use crate::core::command::{CommandRequest, ResponseSpec, encode_request, with_voice_response};
 
 use super::errors::{MAX_COMMAND_LINE_BYTES, StreamError, StreamPayloadTooLargeError};
 use super::types::{
@@ -128,16 +128,14 @@ impl FromStr for StreamNotificationName {
     }
 }
 
-/// Validate and build an escaped command line; rejects before sending when it exceeds [`MAX_COMMAND_LINE_BYTES`].
-pub(crate) fn encode_checked_command(
-    command: &str,
-    params: &[(&str, &str)],
-) -> Result<String, StreamError> {
-    let line = build_command_ordered(command, params);
+/// Encode and validate a stream [`CommandRequest`]; rejects before sending when its escaped UTF-8
+/// wire line exceeds [`MAX_COMMAND_LINE_BYTES`].
+pub(crate) fn encode_checked_request(request: &CommandRequest) -> Result<String, StreamError> {
+    let line = encode_request(request, |password| password.to_string())?;
     let size = line.len();
     if size > MAX_COMMAND_LINE_BYTES {
         return Err(StreamPayloadTooLargeError {
-            command: command.to_string(),
+            command: request.command.clone(),
             size,
             limit: MAX_COMMAND_LINE_BYTES,
         }
@@ -146,8 +144,9 @@ pub(crate) fn encode_checked_command(
     Ok(line)
 }
 
-/// Build `setupstream` with all 7 parameters the server requires and fixed P2P `mode=1`.
-pub(crate) fn build_setup_command(options: &PublishOptions) -> Result<String, StreamError> {
+/// Build `setupstream` with all 7 parameters the server requires, fixed P2P `mode=1`,
+/// and correlated `notifystreamstarted` voice response spec.
+pub(crate) fn setup_request(options: &PublishOptions) -> Result<CommandRequest, StreamError> {
     let Some(source) = options.source.known_wire_code() else {
         return Err(StreamError::InvalidOption(format!(
             "unknown stream source {:?}",
@@ -166,105 +165,69 @@ pub(crate) fn build_setup_command(options: &PublishOptions) -> Result<String, St
         ));
     }
 
-    let source_str = source.to_string();
-    let bitrate_str = options.bitrate.to_string();
-    let access_str = accessibility.to_string();
-    let limit_str = options.viewer_limit.to_string();
-    let audio_str = if options.audio { "1" } else { "0" };
+    let request = CommandRequest::new(StreamCommandName::SetupStream.as_str())
+        .param("name", options.name.as_str())
+        .param("type", source)
+        .param("bitrate", options.bitrate)
+        .param("accessibility", accessibility)
+        .param("mode", 1u32)
+        .param("viewer_limit", options.viewer_limit)
+        .param("audio", options.audio);
 
-    encode_checked_command(
-        "setupstream",
-        &[
-            ("name", options.name.as_str()),
-            ("type", source_str.as_str()),
-            ("bitrate", bitrate_str.as_str()),
-            ("accessibility", access_str.as_str()),
-            ("mode", "1"),
-            ("viewer_limit", limit_str.as_str()),
-            ("audio", audio_str),
-        ],
-    )
+    Ok(with_voice_response(
+        request,
+        ResponseSpec::correlated(
+            &[StreamNotificationName::StreamStarted.as_str()],
+            "return_code",
+            None,
+            false,
+        ),
+    ))
 }
 
 /// Build `joinstreamrequest` (`remove=false` joins, `remove=true` leaves or withdraws).
-pub(crate) fn build_join_command(
-    id: &str,
-    streamer: i32,
-    message: &str,
-    remove: bool,
-) -> Result<String, StreamError> {
-    let clid_str = streamer.to_string();
-    let remove_str = if remove { "1" } else { "0" };
-    encode_checked_command(
-        "joinstreamrequest",
-        &[
-            ("id", id),
-            ("clid", clid_str.as_str()),
-            ("msg", message),
-            ("is_remove", remove_str),
-        ],
-    )
+pub(crate) fn join_request(id: &str, streamer: i32, message: &str, remove: bool) -> CommandRequest {
+    CommandRequest::new(StreamCommandName::JoinStreamRequest.as_str())
+        .param("id", id)
+        .param("clid", streamer)
+        .param("msg", message)
+        .param("is_remove", remove)
 }
 
 /// Build `respondjoinstreamrequest` (an empty `offer` is required when denying).
-pub(crate) fn build_respond_command(
+pub(crate) fn respond_request(
     id: &str,
     viewer: i32,
     message: &str,
     offer: &str,
     accept: bool,
-) -> Result<String, StreamError> {
-    let clid_str = viewer.to_string();
-    let decision_str = if accept { "1" } else { "0" };
-    encode_checked_command(
-        "respondjoinstreamrequest",
-        &[
-            ("id", id),
-            ("clid", clid_str.as_str()),
-            ("msg", message),
-            ("offer", offer),
-            ("decision", decision_str),
-        ],
-    )
+) -> CommandRequest {
+    CommandRequest::new(StreamCommandName::RespondJoinStreamRequest.as_str())
+        .param("id", id)
+        .param("clid", viewer)
+        .param("msg", message)
+        .param("offer", offer)
+        .param("decision", accept)
 }
 
 /// Build `streamsignaling` (pass-through JSON signaling string).
-pub(crate) fn build_signal_command(id: &str, peer: i32, json: &str) -> Result<String, StreamError> {
-    let clid_str = peer.to_string();
-    encode_checked_command(
-        "streamsignaling",
-        &[("id", id), ("clid", clid_str.as_str()), ("json", json)],
-    )
+pub(crate) fn signal_request(id: &str, peer: i32, json: &str) -> CommandRequest {
+    CommandRequest::new(StreamCommandName::StreamSignaling.as_str())
+        .param("id", id)
+        .param("clid", peer)
+        .param("json", json)
 }
 
 /// Build `stopstream`.
-pub(crate) fn build_stop_command(id: &str, reason: u32) -> Result<String, StreamError> {
-    let reason_str = reason.to_string();
-    encode_checked_command("stopstream", &[("id", id), ("reason", reason_str.as_str())])
-}
-
-/// Build `removeclientfromstream` (remove a viewer from the stream).
-pub(crate) fn build_remove_client_command(
-    id: &str,
-    viewer: i32,
-    reason: u16,
-) -> Result<String, StreamError> {
-    let clid_str = viewer.to_string();
-    let reason_str = reason.to_string();
-    encode_checked_command(
-        "removeclientfromstream",
-        &[
-            ("id", id),
-            ("clid", clid_str.as_str()),
-            ("reason", reason_str.as_str()),
-        ],
-    )
+pub(crate) fn stop_request(id: &str, reason: u32) -> CommandRequest {
+    CommandRequest::new(StreamCommandName::StopStream.as_str())
+        .param("id", id)
+        .param("reason", reason)
 }
 
 /// Build `requeststreaminfo`.
-pub(crate) fn build_info_command(clid: i32) -> Result<String, StreamError> {
-    let clid_str = clid.to_string();
-    encode_checked_command("requeststreaminfo", &[("clid", clid_str.as_str())])
+pub(crate) fn info_request(clid: i32) -> CommandRequest {
+    CommandRequest::new(StreamCommandName::RequestStreamInfo.as_str()).param("clid", clid)
 }
 
 // ---- Signalling JSON --------------------------------------------------------
@@ -507,8 +470,19 @@ mod tests {
     }
 
     #[test]
-    fn setup_command_includes_all_seven_parameters_in_p2p_mode() {
-        let cmd = build_setup_command(&PublishOptions::new("Screen Demo")).expect("build setup");
+    fn setup_command_includes_all_seven_parameters_in_p2p_mode_and_voice_response() {
+        let req = setup_request(&PublishOptions::new("Screen Demo")).expect("build setup");
+        let spec = crate::core::command::get_voice_response(&req).expect("voice response spec");
+        assert_eq!(
+            spec,
+            &ResponseSpec::correlated(
+                &[StreamNotificationName::StreamStarted.as_str()],
+                "return_code",
+                None,
+                false,
+            )
+        );
+        let cmd = encode_checked_request(&req).expect("encode setup");
         assert_eq!(
             cmd,
             "setupstream name=Screen\\sDemo type=2 bitrate=1500000 accessibility=1 mode=1 viewer_limit=0 audio=0"
@@ -517,40 +491,50 @@ mod tests {
 
     #[test]
     fn join_respond_signal_stop_and_info_commands_match_wire_format() {
+        let join_req = join_request("stream-1", 42, "hello world", false);
+        assert!(crate::core::command::get_voice_response(&join_req).is_none());
         assert_eq!(
-            build_join_command("stream-1", 42, "hello world", false).unwrap(),
+            encode_checked_request(&join_req).unwrap(),
             "joinstreamrequest id=stream-1 clid=42 msg=hello\\sworld is_remove=0"
         );
         assert_eq!(
-            build_join_command("stream-1", 42, "", true).unwrap(),
+            encode_checked_request(&join_request("stream-1", 42, "", true)).unwrap(),
             "joinstreamrequest id=stream-1 clid=42 msg= is_remove=1"
         );
+        let deny_req = respond_request("stream-1", 9, "no", "", false);
+        assert!(crate::core::command::get_voice_response(&deny_req).is_none());
         assert_eq!(
-            build_respond_command("stream-1", 9, "no", "", false).unwrap(),
+            encode_checked_request(&deny_req).unwrap(),
             "respondjoinstreamrequest id=stream-1 clid=9 msg=no offer= decision=0"
         );
+        let sig_req = signal_request("stream-1", 9, r#"{"cmd":"answer"}"#);
+        assert!(crate::core::command::get_voice_response(&sig_req).is_none());
         assert_eq!(
-            build_signal_command("stream-1", 9, r#"{"cmd":"answer"}"#).unwrap(),
+            encode_checked_request(&sig_req).unwrap(),
             r#"streamsignaling id=stream-1 clid=9 json={"cmd":"answer"}"#
         );
+        let stop_req = stop_request("stream-1", 7);
+        assert!(crate::core::command::get_voice_response(&stop_req).is_none());
         assert_eq!(
-            build_stop_command("stream-1", 7).unwrap(),
+            encode_checked_request(&stop_req).unwrap(),
             "stopstream id=stream-1 reason=7"
         );
+        let info_req = info_request(12);
+        assert!(crate::core::command::get_voice_response(&info_req).is_none());
         assert_eq!(
-            build_remove_client_command("stream-1", 9, 4).unwrap(),
-            "removeclientfromstream id=stream-1 clid=9 reason=4"
+            encode_checked_request(&info_req).unwrap(),
+            "requeststreaminfo clid=12"
         );
-        assert_eq!(build_info_command(12).unwrap(), "requeststreaminfo clid=12");
     }
 
     #[test]
     fn command_line_limit_counts_escaped_utf8_bytes() {
         let ok_offer = "a".repeat(4_000);
-        assert!(build_respond_command("id", 2, "", &ok_offer, true).is_ok());
+        assert!(encode_checked_request(&respond_request("id", 2, "", &ok_offer, true)).is_ok());
 
         let too_many_spaces = " ".repeat(5_000);
-        let err = build_respond_command("id", 2, "", &too_many_spaces, true).unwrap_err();
+        let err = encode_checked_request(&respond_request("id", 2, "", &too_many_spaces, true))
+            .unwrap_err();
         match err {
             StreamError::PayloadTooLarge(e) => {
                 assert_eq!(e.command, "respondjoinstreamrequest");
@@ -562,7 +546,7 @@ mod tests {
 
         let utf8 = "日".repeat(3_100);
         assert!(matches!(
-            build_respond_command("id", 2, "", &utf8, true),
+            encode_checked_request(&respond_request("id", 2, "", &utf8, true)),
             Err(StreamError::PayloadTooLarge(_))
         ));
     }

@@ -205,7 +205,6 @@ pub enum ErrorCode {
     ProvisioningNoPermission = 0x111a,
     APIKeyOutOfScope = 0x1400,
     APIKeyInvalid = 0x1402,
-    APIKeyInvalidID = 0x1403,
     APIKeyMissing = 0x1404,
     StreamNotFound = 0x1603,
     StreamNotParticipating = 0x1604,
@@ -214,10 +213,6 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    /// Compatibility alias for [`ErrorCode::FileInvalidTransferID`].
-    #[allow(non_upper_case_globals)]
-    pub const FileInvalidTransferId: Self = Self::FileInvalidTransferID;
-
     /// Return the numeric server error code.
     pub const fn code(self) -> u32 {
         self as u32
@@ -424,7 +419,6 @@ impl ErrorCode {
             0x111a => Some(Self::ProvisioningNoPermission),
             0x1400 => Some(Self::APIKeyOutOfScope),
             0x1402 => Some(Self::APIKeyInvalid),
-            0x1403 => Some(Self::APIKeyInvalidID),
             0x1404 => Some(Self::APIKeyMissing),
             0x1603 => Some(Self::StreamNotFound),
             0x1604 => Some(Self::StreamNotParticipating),
@@ -434,9 +428,9 @@ impl ErrorCode {
         }
     }
 
-    /// Parse a decimal `id` string from a server `error` packet.
+    /// Parse a strict decimal `id` string from a server `error` packet.
     pub fn from_id(id: &str) -> Option<Self> {
-        let code = id.trim().parse::<u32>().ok()?;
+        let code = crate::core::errors::parse_uint32_strict(Some(id))?;
         Self::from_code(code)
     }
 }
@@ -444,5 +438,45 @@ impl ErrorCode {
 impl fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "0x{:04x}", self.code())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_teamspeak_js_error_codes_1_to_1() {
+        assert_eq!(ErrorCode::OK.code(), 0x0000);
+        assert_eq!(ErrorCode::Undefined.code(), 0x0001);
+        assert_eq!(ErrorCode::FileInvalidTransferID.code(), 0x0805);
+        assert_eq!(ErrorCode::APIKeyOutOfScope.code(), 0x1400);
+        assert_eq!(ErrorCode::APIKeyInvalid.code(), 0x1402);
+        assert_eq!(ErrorCode::APIKeyMissing.code(), 0x1404);
+        assert_eq!(ErrorCode::StreamNotFound.code(), 0x1603);
+        assert_eq!(ErrorCode::StreamNotParticipating.code(), 0x1604);
+        assert_eq!(ErrorCode::StreamAlreadyJoined.code(), 0x1606);
+        assert_eq!(ErrorCode::StreamJoinRequestRedacted.code(), 0x1607);
+
+        // 0x1403 is intentionally absent from teamspeak-js ErrorCode.
+        assert_eq!(ErrorCode::from_code(0x1403), None);
+        assert_eq!(ErrorCode::from_id("5123"), None);
+
+        // Strict unsigned decimal parsing rejects whitespace, signs, and trailing garbage.
+        for bad in ["", " 256", "256 ", "+256", "-1", "0x100", "256abc"] {
+            assert_eq!(ErrorCode::from_id(bad), None, "bad id={bad:?}");
+        }
+        assert_eq!(ErrorCode::from_id("256"), Some(ErrorCode::CommandNotFound));
+
+        assert_eq!(ErrorCode::from_code(0x0000), Some(ErrorCode::OK));
+        assert_eq!(
+            ErrorCode::from_code(0x0805),
+            Some(ErrorCode::FileInvalidTransferID)
+        );
+        assert_eq!(ErrorCode::from_code(0x1402), Some(ErrorCode::APIKeyInvalid));
+        assert_eq!(ErrorCode::from_code(0xffff), None);
+
+        assert_eq!(ErrorCode::OK.to_string(), "0x0000");
+        assert_eq!(ErrorCode::StreamNotFound.to_string(), "0x1603");
     }
 }

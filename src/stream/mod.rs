@@ -8,12 +8,11 @@ mod peer;
 mod published;
 mod streams;
 mod types;
-mod wire;
+pub(crate) mod wire;
 
-pub use emitter::StreamSubscription;
 pub use errors::{
-    MAX_COMMAND_LINE_BYTES, StreamEndedError, StreamError, StreamJoinDeniedError,
-    StreamPayloadTooLargeError, StreamTransportUnsupportedError, StreamsUnsupportedError,
+    StreamEndedError, StreamError, StreamJoinDeniedError, StreamPayloadTooLargeError,
+    StreamTransportUnsupportedError, StreamsUnsupportedError,
 };
 pub use peer::{StreamView, ViewerPeer};
 pub use published::{JoinRequest, PublishedStream, PublishedStreamEvent};
@@ -27,9 +26,7 @@ pub use types::{
     StreamsClient, StreamsEvent, StreamsEventName, StreamsOptions, ViewerIdentity, WatchOptions,
     WatchTarget,
 };
-pub use wire::{
-    ParsedSignal, StreamCommandName, StreamNotificationName, has_audio_section, parse_signal,
-};
+pub use wire::{StreamCommandName, StreamNotificationName};
 
 #[cfg(test)]
 mod tests;

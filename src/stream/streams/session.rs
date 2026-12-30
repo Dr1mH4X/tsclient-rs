@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use crate::client::ClientStatus;
-use crate::core::command::CommandOptions;
+use crate::core::command::{CommandOptions, CommandRequest};
 
 use super::super::errors::{StreamEndedError, StreamError, StreamTransportUnsupportedError};
 use super::super::peer::StreamView;
@@ -16,7 +16,7 @@ use super::super::types::{
     PeerCloseCause, PeerClosed, PublishOptions, StreamEndCause, StreamInfo, StreamTransport,
     WatchOptions, WatchTarget,
 };
-use super::super::wire::{build_join_command, build_setup_command, stream_info_from};
+use super::super::wire::{encode_checked_request, join_request, setup_request, stream_info_from};
 use super::{
     ANNOUNCE_WINDOW_MS, DEFAULT_PUBLISH_TIMEOUT_MS, DEFAULT_WATCH_TIMEOUT_MS, PublishAttempt,
     StreamsInner, WatchEntry, translate_stream_error,
@@ -73,13 +73,12 @@ impl StreamsInner {
         options: PublishOptions,
     ) -> Result<PublishedStream, StreamError> {
         self.assert_usable()?;
-        let cmd = build_setup_command(&options)?;
-        if options
-            .abort
-            .as_ref()
-            .is_some_and(crate::AbortSignal::is_aborted)
+        let request = setup_request(&options)?;
+        let cmd = encode_checked_request(&request)?;
+        if let Some(sig) = options.abort.as_ref()
+            && sig.is_aborted()
         {
-            return Err(StreamError::Aborted);
+            return Err(StreamError::Aborted(sig.reason()));
         }
         self.assert_usable()?;
 
@@ -106,7 +105,7 @@ impl StreamsInner {
         let setup_timeout = timeout_ms.saturating_add(ANNOUNCE_WINDOW_MS);
         tokio::spawn(async move {
             streams
-                .run_setup(attempt_id, setup_attempt, &cmd, setup_timeout)
+                .run_setup(attempt_id, setup_attempt, request, &cmd, setup_timeout)
                 .await;
         });
 
@@ -136,16 +135,13 @@ impl StreamsInner {
         self: Arc<Self>,
         attempt_id: u64,
         attempt: Arc<PublishAttempt>,
+        request: CommandRequest,
         cmd: &str,
         timeout_ms: u64,
     ) {
-        let Some(handle) = self.client.upgrade() else {
-            self.state.lock().publishing.remove(&attempt_id);
-            attempt.resolve(Err(StreamError::NotConnected));
-            return;
-        };
-        let rows = match handle
-            .exec_command_for_stream(cmd, timeout_ms, None, None)
+        let rows = match self
+            .client
+            .exec_command(request, cmd, timeout_ms, None, None)
             .await
         {
             Ok(rows) => rows,
@@ -177,7 +173,7 @@ impl StreamsInner {
             let mut attempt_state = attempt.state.lock();
             if attempt_state.reset {
                 if let Some(info) = found
-                    && handle.status() == ClientStatus::Connected
+                    && self.client.status() == ClientStatus::Connected
                 {
                     reset_stop_id = Some(info.id);
                 }
@@ -231,6 +227,8 @@ impl StreamsInner {
         target: WatchTarget<'_>,
         options: WatchOptions,
     ) -> Result<StreamView, StreamError> {
+        // Exact validation order matching JS `streams.ts:397-412, 471`:
+        // assert_usable -> known -> transport -> watching -> abort -> payload size.
         self.assert_usable()?;
         let (id, known) = match target {
             WatchTarget::Id(id) => (id.to_string(), self.state.lock().infos.get(id).cloned()),
@@ -250,16 +248,20 @@ impl StreamsInner {
             }
             .into());
         }
-        if options
-            .abort
-            .as_ref()
-            .is_some_and(crate::AbortSignal::is_aborted)
+        if self.state.lock().watching.contains_key(&id) {
+            return Err(StreamError::Client(crate::Error::Teamspeak(format!(
+                "already watching stream {id}"
+            ))));
+        }
+        if let Some(sig) = options.abort.as_ref()
+            && sig.is_aborted()
         {
-            return Err(StreamError::Aborted);
+            return Err(StreamError::Aborted(sig.reason()));
         }
 
         let streamer = known.client_id;
-        let cmd = build_join_command(&id, streamer, &options.message, false)?;
+        let request = join_request(&id, streamer, &options.message, false);
+        let cmd = encode_checked_request(&request)?;
         let (tx, mut rx) = oneshot::channel();
         let token = {
             let mut state = self.state.lock();
@@ -303,7 +305,8 @@ impl StreamsInner {
             ..Default::default()
         });
         let send_outcome = self
-            .send_checked_command(
+            .send_checked_request(
+                request,
                 &cmd,
                 Some(&id),
                 crate::core::api::CMD_TIMEOUT_MS,
@@ -314,6 +317,7 @@ impl StreamsInner {
 
         let final_outcome = match send_outcome {
             Ok(()) => {
+                sent_flag.store(true, Ordering::Release);
                 let wait_timeout_ms = options.timeout_ms.unwrap_or(DEFAULT_WATCH_TIMEOUT_MS);
                 let wait_deadline =
                     tokio::time::Instant::now() + Duration::from_millis(wait_timeout_ms);
@@ -462,14 +466,16 @@ async fn run_with_timeout_and_abort<F, T>(
 where
     F: std::future::Future<Output = Result<T, StreamError>>,
 {
-    if abort.is_some_and(crate::AbortSignal::is_aborted) {
-        return Err(StreamError::Aborted);
+    if let Some(sig) = abort
+        && sig.is_aborted()
+    {
+        return Err(StreamError::Aborted(sig.reason()));
     }
     match abort {
         Some(signal) => {
             tokio::select! {
                 biased;
-                _ = signal.wait_for_abort() => Err(StreamError::Aborted),
+                _ = signal.wait_for_abort() => Err(StreamError::Aborted(signal.reason())),
                 res = fut => res,
                 _ = tokio::time::sleep_until(deadline) => Err(StreamError::Client(crate::Error::CommandTimeout {
                     command: command.to_string(),

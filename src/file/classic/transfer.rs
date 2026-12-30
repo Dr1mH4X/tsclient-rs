@@ -1,9 +1,9 @@
-//! File transfer — mirrors `teamspeak-js/src/client/transfer.ts`
+//! Classic TeamSpeak TCP file transfer data plane — mirrors `teamspeak-js/src/file/classic/transfer.ts`.
 //!
-//! TeamSpeak file transfer sends the TCP key and file bytes in plaintext; there is no transport encryption.
-//! Callers should move sensitive files over a trusted network or a custom connector (encrypted tunnel/proxy).
+//! TeamSpeak classic file transfer sends the transfer key and file bytes in plaintext;
+//! there is no transport encryption. Callers should route sensitive transfers over a
+//! trusted network or a custom [`TransferConnector`] (encrypted tunnel/proxy).
 
-use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -11,20 +11,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::oneshot;
 
 use crate::client::hooks::{TraceHook, call_hook};
-use crate::core::command::{build_command_ordered, build_command_rows};
-use crate::core::types::*;
+use crate::core::errors::FileTransferError;
+use crate::core::types::{AbortSignal, FileDownloadInfo, FileUploadInfo};
+use crate::file::classic::commands::FileClient;
 
 /// Default idle timeout for file transfer socket reads/writes (30 seconds).
-pub const DEFAULT_TRANSFER_IDLE_TIMEOUT_MS: u64 = 30_000;
+pub(crate) const DEFAULT_TRANSFER_IDLE_TIMEOUT_MS: u64 = 30_000;
 
 /// Default dial timeout when opening a file transfer TCP socket and writing `ftkey` (10 seconds).
-pub const DEFAULT_TRANSFER_DIAL_TIMEOUT_MS: u64 = 10_000;
+pub(crate) const DEFAULT_TRANSFER_DIAL_TIMEOUT_MS: u64 = 10_000;
 
 /// Default maximum in-memory download size (256 MiB), matching `teamspeak-js`.
-pub const DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_MEMORY_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 
 /// Chunk size used for TCP file streaming (64 KiB, matching `teamspeak-js`).
 const TRANSFER_CHUNK_SIZE: usize = 64 * 1024;
@@ -142,22 +142,21 @@ pub type BoxedTransferStream = Box<dyn TransferStream>;
 pub type TransferConnectorFuture =
     Pin<Box<dyn Future<Output = Result<BoxedTransferStream, crate::Error>> + Send>>;
 
-/// Custom TCP stream connector hook `(host, port) -> stream` for proxies, tunnels, or testing.
-pub type TransferConnector = Arc<dyn Fn(String, u16) -> TransferConnectorFuture + Send + Sync>;
+/// Custom TCP stream connector hook `(host, port, signal) -> stream` for proxies, tunnels, or testing.
+///
+/// Mirrors `teamspeak-js` `FileTransferDialer`.
+pub type TransferConnector =
+    Arc<dyn Fn(String, u16, Option<&AbortSignal>) -> TransferConnectorFuture + Send + Sync>;
 
-/// Progress callback invoked after each chunk is moved.
-pub type TransferProgressCallback = Arc<dyn Fn(FileTransferProgress) + Send + Sync>;
-
-/// Options governing a TCP file transfer (idle timeout, abort signal, progress callback, trace, custom connector).
+/// Options governing a TCP file transfer's data phase (mirrors JS `FileTransferOptions`).
 #[derive(Clone, Default)]
 pub struct FileTransferOptions {
-    /// Idle timeout in milliseconds for chunk I/O (`0` disables idle timeout, while dialing still enforces 10s).
+    /// Idle timeout in milliseconds for I/O including key write (`0` disables idle timeout;
+    /// dialing and key write still enforce the 10-second dial limit).
     /// Defaults to [`DEFAULT_TRANSFER_IDLE_TIMEOUT_MS`] (`30_000` ms) when `None`.
     pub idle_timeout_ms: Option<u64>,
     /// Optional cancellation signal that aborts dialing or in-progress streaming.
     pub signal: Option<AbortSignal>,
-    /// Optional progress callback notified with `(transferred_bytes, total_bytes)`.
-    pub on_progress: Option<TransferProgressCallback>,
     /// Optional lifecycle trace hooks (mirrors JS `FileTransferTrace`).
     pub trace: Option<FileTransferTrace>,
     /// Optional custom stream connector hook replacing direct `TcpStream::connect`.
@@ -169,112 +168,55 @@ impl fmt::Debug for FileTransferOptions {
         f.debug_struct("FileTransferOptions")
             .field("idle_timeout_ms", &self.idle_timeout_ms)
             .field("signal", &self.signal.as_ref().map(|_| "<AbortSignal>"))
-            .field("on_progress", &self.on_progress.as_ref().map(|_| "<fn>"))
             .field("trace", &self.trace)
             .field("connector", &self.connector.as_ref().map(|_| "<connector>"))
             .finish()
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum FtNotification {
-    Upload(FileUploadInfo),
-    Download(FileDownloadInfo),
-    Status(FileTransferStatusInfo),
-}
-
-pub struct FileTransferTracker {
-    pending: HashMap<i32, oneshot::Sender<FtNotification>>,
-    next_id: i32,
-}
-
-impl FileTransferTracker {
-    pub fn new() -> Self {
-        Self {
-            pending: HashMap::new(),
-            next_id: 0,
-        }
-    }
-
-    pub fn register(&mut self) -> (i32, oneshot::Receiver<FtNotification>) {
-        self.next_id += 1;
-        if self.next_id > 65535 {
-            self.next_id = 1;
-        }
-        let cftid = self.next_id;
-        let (tx, rx) = oneshot::channel();
-        self.pending.insert(cftid, tx);
-        (cftid, rx)
-    }
-
-    pub fn unregister(&mut self, cftid: i32) {
-        self.pending.remove(&cftid);
-    }
-
-    pub fn notify(&mut self, cftid: i32, value: FtNotification) {
-        if let Some(sender) = self.pending.remove(&cftid) {
-            let _ = sender.send(value);
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.pending.clear();
-        // Keep `next_id` monotonic across reconnects (matching JS `lastClientFileTransferID`).
-    }
-}
-
-/// Normalize a file transfer host candidate, ignoring empty strings and wildcard bind addresses (`0.0.0.0`, `::`).
-pub(crate) fn normalize_transfer_host(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
-    let unbracketed = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    if unbracketed.is_empty() || unbracketed == "0.0.0.0" || unbracketed == "::" {
-        None
+/// Normalize a channel file path so it always starts with `/`.
+pub(crate) fn as_ts_path(path: &str) -> String {
+    if path.starts_with('/') {
+        path.to_string()
     } else {
-        Some(unbracketed.to_string())
+        format!("/{path}")
     }
 }
 
-/// Resolve the target file transfer host:
-/// 1. Caller-supplied explicit host (if non-empty and non-wildcard)
-/// 2. Server-advertised `ip` from `notifystartupload`/`notifystartdownload` (if non-empty and non-wildcard)
-/// 3. Active connection host from [`crate::Client::remote_host`]
-pub(crate) fn resolve_transfer_host(
-    client: &crate::Client,
+/// Resolve the file transfer host strictly from `options.host ?? client.remote_host()`.
+///
+/// Mirrors `teamspeak-js/src/file/classic/high-level.ts` `resolveHost`: never reads
+/// server-advertised `ip` from transfer notifications.
+pub(crate) fn resolve_transfer_host<C: FileClient + ?Sized>(
+    client: &C,
     explicit_host: Option<&str>,
-    server_ip: Option<&str>,
 ) -> Result<String, crate::Error> {
-    if let Some(host) = normalize_transfer_host(explicit_host) {
-        return Ok(host);
+    let resolved = match explicit_host {
+        Some(host) => host.to_string(),
+        None => client.remote_host().unwrap_or_default(),
+    };
+    if resolved.is_empty() {
+        return Err(crate::Error::FileTransfer(FileTransferError::new(
+            "the file transfer port is on a host this connection does not name: pass it as options.host",
+        )));
     }
-    if let Some(host) = normalize_transfer_host(server_ip) {
-        return Ok(host);
-    }
-    let fallback = client.remote_host();
-    if let Some(host) = normalize_transfer_host(fallback.as_deref()) {
-        return Ok(host);
-    }
-    Err(crate::Error::FileTransfer(
-        "the file transfer port is on a host this connection does not name: pass it as options.host"
-            .into(),
-    ))
+    Ok(resolved)
 }
 
 /// Compute remaining byte count (`size - seek_position`), rejecting an offset past `size`.
 pub(crate) fn bytes_to_move(size: u64, seek_position: u64) -> Result<u64, crate::Error> {
     size.checked_sub(seek_position).ok_or_else(|| {
-        crate::Error::FileTransfer(format!(
-            "seek position {seek_position} exceeds file size {size}"
-        ))
+        crate::Error::FileTransfer(FileTransferError::new(format!(
+            "the transfer starts at {seek_position}, outside a file of {size} bytes"
+        )))
     })
 }
 
 /// Internal transfer failure classification so high-level callers know whether
-/// `ftstop` cleanup is safe (strictly during `Dial` stage before TCP connect, and never on abort,
-/// preventing TeamSpeak 6 crashes on expired/already-connected `ftstop`).
+/// `ftstop` cleanup is safe (strictly during `Dial` stage before TCP connect, and never on abort
+/// or pre-dial validation failures, preventing TeamSpeak 6 crashes on expired/already-connected `ftstop`).
 pub(crate) enum TransferFailure {
+    PreValidation(crate::Error),
     BeforeConnect(crate::Error),
     DuringTransfer(crate::Error),
 }
@@ -282,7 +224,7 @@ pub(crate) enum TransferFailure {
 impl TransferFailure {
     pub(crate) fn into_error(self) -> crate::Error {
         match self {
-            Self::BeforeConnect(err) | Self::DuringTransfer(err) => err,
+            Self::PreValidation(err) | Self::BeforeConnect(err) | Self::DuringTransfer(err) => err,
         }
     }
 
@@ -292,11 +234,11 @@ impl TransferFailure {
 }
 
 fn abort_error(signal: Option<&AbortSignal>) -> crate::Error {
-    crate::Error::FileTransfer(
+    crate::Error::FileTransfer(FileTransferError::new(
         signal
             .and_then(AbortSignal::reason)
-            .unwrap_or_else(|| "file transfer aborted".to_string()),
-    )
+            .unwrap_or_else(|| "This operation was aborted".to_string()),
+    ))
 }
 
 pub(crate) fn check_aborted(signal: Option<&AbortSignal>) -> Result<(), crate::Error> {
@@ -306,8 +248,35 @@ pub(crate) fn check_aborted(signal: Option<&AbortSignal>) -> Result<(), crate::E
     Ok(())
 }
 
-/// Effective dial/key-write timeout: always bounded by [`DEFAULT_TRANSFER_DIAL_TIMEOUT_MS`] (10s),
-/// even when `idle_timeout_ms == Some(0)` disables the transfer idle timer.
+fn idle_limit_ms(options: &FileTransferOptions) -> u64 {
+    options
+        .idle_timeout_ms
+        .unwrap_or(DEFAULT_TRANSFER_IDLE_TIMEOUT_MS)
+}
+
+fn idle_stalled_error(limit_ms: u64) -> crate::Error {
+    crate::Error::FileTransfer(FileTransferError::with_cause(
+        format!("file transfer stalled: no data moved for {limit_ms} ms"),
+        format!("TimeoutError: no data moved for {limit_ms} ms"),
+    ))
+}
+
+fn dial_timeout_error() -> crate::Error {
+    crate::Error::FileTransfer(FileTransferError::new("file transfer connection timed out"))
+}
+
+/// Choose the tighter active timeout between `dial_remaining_ms` and `idle_ms` (0 disables idle).
+fn effective_dial_step_timeout(dial_remaining_ms: u64, idle_ms: u64) -> (u64, crate::Error) {
+    if idle_ms > 0 && idle_ms < dial_remaining_ms {
+        (idle_ms, idle_stalled_error(idle_ms))
+    } else {
+        (dial_remaining_ms, dial_timeout_error())
+    }
+}
+
+/// Effective dial/key-write timeout in milliseconds: always bounded by
+/// [`DEFAULT_TRANSFER_DIAL_TIMEOUT_MS`] (10s), even when `idle_timeout_ms == Some(0)`.
+#[cfg(test)]
 fn effective_dial_timeout_ms(idle_timeout_ms: Option<u64>) -> u64 {
     match idle_timeout_ms {
         None | Some(0) => DEFAULT_TRANSFER_DIAL_TIMEOUT_MS,
@@ -315,15 +284,26 @@ fn effective_dial_timeout_ms(idle_timeout_ms: Option<u64>) -> u64 {
     }
 }
 
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 fn format_transfer_addr(host: &str, port: u16) -> String {
-    crate::client::discovery::resolver::join_host_port(host, port)
+    let bare = strip_ipv6_brackets(host);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
 }
 
 async fn run_with_timeout_and_abort<T, F>(
     fut: F,
     timeout_ms: u64,
     signal: Option<&AbortSignal>,
-    timeout_msg: &str,
+    on_timeout: impl FnOnce() -> crate::Error,
 ) -> Result<T, crate::Error>
 where
     F: Future<Output = Result<T, crate::Error>>,
@@ -342,69 +322,50 @@ where
         }
         (ms, None) => tokio::time::timeout(Duration::from_millis(ms), fut)
             .await
-            .map_err(|_| crate::Error::FileTransfer(timeout_msg.to_string()))?,
+            .map_err(|_| on_timeout())?,
         (ms, Some(sig)) => {
             tokio::select! {
                 biased;
                 _ = sig.wait_for_abort() => Err(abort_error(Some(sig))),
                 res = tokio::time::timeout(Duration::from_millis(ms), fut) => {
-                    res.map_err(|_| crate::Error::FileTransfer(timeout_msg.to_string()))?
+                    res.map_err(|_| on_timeout())?
                 }
             }
         }
     }
 }
 
-/// Open the file transfer TCP connection; this low-level entry point does not send the transfer key.
-pub async fn dial_file_transfer(
-    host: &str,
-    port: u16,
-) -> Result<tokio::net::TcpStream, crate::Error> {
-    if port == 0 {
-        return Err(crate::Error::FileTransfer(
-            "invalid file transfer port: 0".into(),
-        ));
-    }
-    tokio::time::timeout(
-        Duration::from_millis(DEFAULT_TRANSFER_DIAL_TIMEOUT_MS),
-        tokio::net::TcpStream::connect((host, port)),
-    )
-    .await
-    .map_err(|_| crate::Error::FileTransfer("connection timeout".into()))?
-    .map_err(|e| crate::Error::FileTransfer(format!("failed to connect: {e}")))
-}
-
-/// Open a file transfer stream honoring [`FileTransferOptions`] (custom connector, 10s dial timeout, abort signal).
-/// Does not send the transfer key.
-pub async fn dial_file_transfer_with_options(
-    host: &str,
-    port: u16,
-    options: &FileTransferOptions,
-) -> Result<BoxedTransferStream, crate::Error> {
-    let (stream, _) = open_raw_stream(host, port, options).await?;
-    Ok(stream)
-}
-
 async fn open_raw_stream(
     host: &str,
     port: u16,
     options: &FileTransferOptions,
+    timeout_ms: u64,
+    timeout_err: crate::Error,
 ) -> Result<(BoxedTransferStream, String), crate::Error> {
-    if port == 0 {
-        return Err(crate::Error::FileTransfer(
-            "invalid file transfer port: 0".into(),
-        ));
-    }
     check_aborted(options.signal.as_ref())?;
-    let dial_timeout_ms = effective_dial_timeout_ms(options.idle_timeout_ms);
+    let dial_signal = AbortSignal::new();
     let fut = async {
         if let Some(ref connector) = options.connector {
-            let stream = connector(host.to_string(), port).await?;
+            let stream = connector(host.to_string(), port, Some(&dial_signal))
+                .await
+                .map_err(|err| match err {
+                    crate::Error::FileTransfer(_) => err,
+                    other => crate::Error::FileTransfer(FileTransferError::with_cause(
+                        format!("file transfer connection failed: {other}"),
+                        other.to_string(),
+                    )),
+                })?;
             Ok((stream, String::new()))
         } else {
-            let stream = tokio::net::TcpStream::connect((host, port))
+            let bare = strip_ipv6_brackets(host);
+            let stream = tokio::net::TcpStream::connect((bare, port))
                 .await
-                .map_err(|e| crate::Error::FileTransfer(format!("failed to connect: {e}")))?;
+                .map_err(|e| {
+                    crate::Error::FileTransfer(FileTransferError::with_cause(
+                        format!("file transfer connection failed: {e}"),
+                        e.to_string(),
+                    ))
+                })?;
             let local_addr = stream
                 .local_addr()
                 .map(|sa| format_transfer_addr(&sa.ip().to_string(), sa.port()))
@@ -412,29 +373,124 @@ async fn open_raw_stream(
             Ok((Box::new(stream) as BoxedTransferStream, local_addr))
         }
     };
-    run_with_timeout_and_abort(
-        fut,
-        dial_timeout_ms,
-        options.signal.as_ref(),
-        "file transfer connection timed out",
-    )
-    .await
+
+    match options.signal.as_ref() {
+        None => tokio::time::timeout(Duration::from_millis(timeout_ms), fut)
+            .await
+            .map_err(|_| {
+                dial_signal.abort_with_reason(timeout_err.to_string());
+                timeout_err
+            })?,
+        Some(sig) => {
+            tokio::select! {
+                biased;
+                _ = sig.wait_for_abort() => {
+                    let err = abort_error(Some(sig));
+                    dial_signal.abort_with_reason(err.to_string());
+                    Err(err)
+                }
+                res = tokio::time::timeout(Duration::from_millis(timeout_ms), fut) => {
+                    match res {
+                        Ok(inner) => inner,
+                        Err(_) => {
+                            dial_signal.abort_with_reason(timeout_err.to_string());
+                            Err(timeout_err)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
-/// Open a file transfer connection and write `key` (`ftkey`), firing `dial_start`,
-/// `dial_done`, or `failed` hooks (mirrors JS `dialFileTransfer(host, port, key, options)`).
-pub async fn dial_file_transfer_with_key(
+async fn open_transfer_traced(
+    host: &str,
+    port: u16,
+    key: &str,
+    options: &FileTransferOptions,
+    started: Instant,
+) -> Result<BoxedTransferStream, TransferFailure> {
+    if port == 0 {
+        return Err(TransferFailure::BeforeConnect(crate::Error::FileTransfer(
+            FileTransferError::new("the file transfer port is 0, not 1 to 65535"),
+        )));
+    }
+    let addr = format_transfer_addr(host, port);
+    call_hook(
+        options.trace.as_ref().and_then(|t| t.dial_start.as_ref()),
+        || FileTransferDialStartInfo { addr: addr.clone() },
+    );
+
+    let idle_ms = idle_limit_ms(options);
+    let dial_started = Instant::now();
+    let (connect_ms, connect_timeout_err) =
+        effective_dial_step_timeout(DEFAULT_TRANSFER_DIAL_TIMEOUT_MS, idle_ms);
+
+    let (mut stream, local_addr) =
+        open_raw_stream(host, port, options, connect_ms, connect_timeout_err)
+            .await
+            .map_err(TransferFailure::BeforeConnect)?;
+
+    let elapsed_ms = dial_started.elapsed().as_millis() as u64;
+    if elapsed_ms >= DEFAULT_TRANSFER_DIAL_TIMEOUT_MS {
+        return Err(TransferFailure::DuringTransfer(dial_timeout_error()));
+    }
+    let dial_remaining_ms = DEFAULT_TRANSFER_DIAL_TIMEOUT_MS - elapsed_ms;
+    let (key_ms, key_timeout_err) = effective_dial_step_timeout(dial_remaining_ms, idle_ms);
+    let key_bytes = key.as_bytes();
+    run_with_timeout_and_abort(
+        async {
+            stream.write_all(key_bytes).await.map_err(|e| {
+                crate::Error::FileTransfer(FileTransferError::with_cause(
+                    format!("failed to send transfer key: {e}"),
+                    e.to_string(),
+                ))
+            })?;
+            stream.flush().await.map_err(|e| {
+                crate::Error::FileTransfer(FileTransferError::with_cause(
+                    format!("failed to send transfer key: {e}"),
+                    e.to_string(),
+                ))
+            })
+        },
+        key_ms,
+        options.signal.as_ref(),
+        move || key_timeout_err,
+    )
+    .await
+    .map_err(TransferFailure::DuringTransfer)?;
+
+    call_hook(
+        options.trace.as_ref().and_then(|t| t.dial_done.as_ref()),
+        || FileTransferDialDoneInfo {
+            addr,
+            local_addr,
+            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+        },
+    );
+
+    Ok(stream)
+}
+
+/// Open a connection to the file transfer port and send the transfer key,
+/// firing `dial_start` and either `dial_done` or `failed` trace hooks.
+///
+/// Mirrors `teamspeak-js/src/file/classic/transfer.ts` `dialFileTransfer`.
+pub async fn dial_file_transfer(
     host: &str,
     port: u16,
     key: &str,
     options: &FileTransferOptions,
 ) -> Result<BoxedTransferStream, crate::Error> {
+    let options = options.clone();
     let started = Instant::now();
-    open_transfer_traced(host, i32::from(port), key, options, started)
+    open_transfer_traced(host, port, key, &options, started)
         .await
         .map_err(|failure| {
             let stage = match &failure {
-                TransferFailure::BeforeConnect(_) => FileTransferStage::Dial,
+                TransferFailure::PreValidation(_) | TransferFailure::BeforeConnect(_) => {
+                    FileTransferStage::Dial
+                }
                 TransferFailure::DuringTransfer(_) => FileTransferStage::Transfer,
             };
             let err = failure.into_error();
@@ -452,68 +508,6 @@ pub async fn dial_file_transfer_with_key(
         })
 }
 
-async fn open_transfer_traced(
-    host: &str,
-    port: i32,
-    key: &str,
-    options: &FileTransferOptions,
-    started: Instant,
-) -> Result<BoxedTransferStream, TransferFailure> {
-    let port_u16 = u16::try_from(port).map_err(|_| {
-        TransferFailure::BeforeConnect(crate::Error::FileTransfer(format!(
-            "invalid file transfer port: {port}"
-        )))
-    })?;
-    if port_u16 == 0 {
-        return Err(TransferFailure::BeforeConnect(crate::Error::FileTransfer(
-            "invalid file transfer port: 0".into(),
-        )));
-    }
-    let addr = format_transfer_addr(host, port_u16);
-    call_hook(
-        options.trace.as_ref().and_then(|t| t.dial_start.as_ref()),
-        || FileTransferDialStartInfo { addr: addr.clone() },
-    );
-    // Share ONE dial timeout budget across TCP connect + ftkey write (matching JS 10s budget).
-    let total_dial_ms = effective_dial_timeout_ms(options.idle_timeout_ms);
-    let dial_started = Instant::now();
-    let (mut stream, local_addr) = open_raw_stream(host, port_u16, options)
-        .await
-        .map_err(TransferFailure::BeforeConnect)?;
-
-    let elapsed_ms = dial_started.elapsed().as_millis() as u64;
-    if elapsed_ms >= total_dial_ms {
-        return Err(TransferFailure::DuringTransfer(crate::Error::FileTransfer(
-            "file transfer connection timed out".into(),
-        )));
-    }
-    let remaining_key_ms = total_dial_ms - elapsed_ms;
-    let key_bytes = key.as_bytes();
-    run_with_timeout_and_abort(
-        async {
-            stream.write_all(key_bytes).await.map_err(|e| {
-                crate::Error::FileTransfer(format!("failed to send transfer key: {e}"))
-            })
-        },
-        remaining_key_ms,
-        options.signal.as_ref(),
-        "file transfer connection timed out",
-    )
-    .await
-    .map_err(TransferFailure::DuringTransfer)?;
-
-    call_hook(
-        options.trace.as_ref().and_then(|t| t.dial_done.as_ref()),
-        || FileTransferDialDoneInfo {
-            addr,
-            local_addr,
-            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-        },
-    );
-
-    Ok(stream)
-}
-
 pub(crate) async fn upload_file_data_internal<R: AsyncRead + Unpin>(
     host: &str,
     info: &FileUploadInfo,
@@ -525,7 +519,7 @@ pub(crate) async fn upload_file_data_internal<R: AsyncRead + Unpin>(
 
 /// Internal upload helper that optionally skips `skip_leading_bytes` from `data` AFTER dialing
 /// and sending `ftkey`, under `idle_timeout_ms` and `signal` (matching JS `skipByteSource` inside
-/// `runUploadFileData`, so seek failures never trigger `ftstop` against an expired TS6 slot).
+/// `runUploadFileData`, so seek failures stay in the Transfer stage and never trigger `ftstop`).
 pub(crate) async fn upload_file_data_internal_with_skip<R: AsyncRead + Unpin>(
     host: &str,
     info: &FileUploadInfo,
@@ -533,58 +527,42 @@ pub(crate) async fn upload_file_data_internal_with_skip<R: AsyncRead + Unpin>(
     skip_leading_bytes: u64,
     options: &FileTransferOptions,
 ) -> Result<(), TransferFailure> {
+    let expected =
+        bytes_to_move(info.size, info.seek_position).map_err(TransferFailure::PreValidation)?;
+    let options = options.clone();
     let started = Instant::now();
-    let expected = match bytes_to_move(info.size, info.seek_position) {
-        Ok(n) => n,
-        Err(err) => {
-            let err_c = err.clone();
-            call_hook(
-                options.trace.as_ref().and_then(|t| t.failed.as_ref()),
-                || FileTransferFailedInfo {
-                    error: err_c,
-                    bytes: 0,
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    stage: FileTransferStage::Dial,
-                },
-            );
-            return Err(TransferFailure::BeforeConnect(err));
-        }
-    };
 
-    let mut stream = match open_transfer_traced(
-        host,
-        info.port,
-        &info.file_transfer_key,
-        options,
-        started,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(failure) => {
-            let stage = match &failure {
-                TransferFailure::BeforeConnect(_) => FileTransferStage::Dial,
-                TransferFailure::DuringTransfer(_) => FileTransferStage::Transfer,
-            };
-            let err_c = match &failure {
-                TransferFailure::BeforeConnect(e) | TransferFailure::DuringTransfer(e) => e.clone(),
-            };
-            call_hook(
-                options.trace.as_ref().and_then(|t| t.failed.as_ref()),
-                || FileTransferFailedInfo {
-                    error: err_c,
-                    bytes: 0,
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    stage,
-                },
-            );
-            return Err(failure);
-        }
-    };
+    let mut stream =
+        match open_transfer_traced(host, info.port, &info.file_transfer_key, &options, started)
+            .await
+        {
+            Ok(s) => s,
+            Err(failure) => {
+                let stage = match &failure {
+                    TransferFailure::PreValidation(_) | TransferFailure::BeforeConnect(_) => {
+                        FileTransferStage::Dial
+                    }
+                    TransferFailure::DuringTransfer(_) => FileTransferStage::Transfer,
+                };
+                let err_c = match &failure {
+                    TransferFailure::PreValidation(e)
+                    | TransferFailure::BeforeConnect(e)
+                    | TransferFailure::DuringTransfer(e) => e.clone(),
+                };
+                call_hook(
+                    options.trace.as_ref().and_then(|t| t.failed.as_ref()),
+                    || FileTransferFailedInfo {
+                        error: err_c,
+                        bytes: 0,
+                        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        stage,
+                    },
+                );
+                return Err(failure);
+            }
+        };
 
-    let io_timeout_ms = options
-        .idle_timeout_ms
-        .unwrap_or(DEFAULT_TRANSFER_IDLE_TIMEOUT_MS);
+    let io_timeout_ms = idle_limit_ms(&options);
 
     let mut buffer = vec![0u8; TRANSFER_CHUNK_SIZE];
     let mut transferred: u64 = 0;
@@ -599,19 +577,19 @@ pub(crate) async fn upload_file_data_internal_with_skip<R: AsyncRead + Unpin>(
             let chunk_limit = to_skip.min(buffer.len() as u64) as usize;
             let read_len = run_with_timeout_and_abort(
                 async {
-                    data.read(&mut buffer[..chunk_limit]).await.map_err(|e| {
-                        crate::Error::FileTransfer(format!("read failed while seeking: {e}"))
-                    })
+                    data.read(&mut buffer[..chunk_limit])
+                        .await
+                        .map_err(Into::into)
                 },
                 io_timeout_ms,
                 options.signal.as_ref(),
-                "upload seek read timeout",
+                || idle_stalled_error(io_timeout_ms),
             )
             .await?;
             if read_len == 0 {
-                return Err(crate::Error::FileTransfer(format!(
-                    "upload stream ended before resume offset {skip_leading_bytes}"
-                )));
+                return Err(crate::Error::FileTransfer(FileTransferError::new(format!(
+                    "file transfer ended after 0 of the declared {expected} bytes"
+                ))));
             }
             to_skip -= read_len as u64;
         }
@@ -619,45 +597,55 @@ pub(crate) async fn upload_file_data_internal_with_skip<R: AsyncRead + Unpin>(
         loop {
             check_aborted(options.signal.as_ref())?;
             let read_len = run_with_timeout_and_abort(
-                async {
-                    data.read(&mut buffer)
-                        .await
-                        .map_err(|e| crate::Error::FileTransfer(format!("read failed: {e}")))
-                },
+                async { data.read(&mut buffer).await.map_err(Into::into) },
                 io_timeout_ms,
                 options.signal.as_ref(),
-                "upload read timeout",
+                || idle_stalled_error(io_timeout_ms),
             )
             .await?;
             if read_len == 0 {
                 break;
             }
-            let next_total = transferred.saturating_add(read_len as u64);
-            if next_total > expected {
-                return Err(crate::Error::FileTransfer(format!(
-                    "upload data exceeds declared size {expected}"
-                )));
+            let room = expected.saturating_sub(transferred);
+            if (read_len as u64) > room {
+                if room > 0 {
+                    let prefix = &buffer[..(room as usize)];
+                    run_with_timeout_and_abort(
+                        async {
+                            stream.write_all(prefix).await.map_err(|e| {
+                                crate::Error::FileTransfer(FileTransferError::with_cause(
+                                    format!("file transfer connection failed: {e}"),
+                                    e.to_string(),
+                                ))
+                            })
+                        },
+                        io_timeout_ms,
+                        options.signal.as_ref(),
+                        || idle_stalled_error(io_timeout_ms),
+                    )
+                    .await?;
+                    transferred = expected;
+                }
+                return Err(crate::Error::FileTransfer(FileTransferError::new(format!(
+                    "file transfer sent more than the declared {expected} bytes"
+                ))));
             }
             let chunk = &buffer[..read_len];
             run_with_timeout_and_abort(
                 async {
-                    stream
-                        .write_all(chunk)
-                        .await
-                        .map_err(|e| crate::Error::FileTransfer(format!("write failed: {e}")))
+                    stream.write_all(chunk).await.map_err(|e| {
+                        crate::Error::FileTransfer(FileTransferError::with_cause(
+                            format!("file transfer connection failed: {e}"),
+                            e.to_string(),
+                        ))
+                    })
                 },
                 io_timeout_ms,
                 options.signal.as_ref(),
-                "upload write timeout",
+                || idle_stalled_error(io_timeout_ms),
             )
             .await?;
-            transferred = next_total;
-            if let Some(ref cb) = options.on_progress {
-                cb(FileTransferProgress {
-                    transferred_bytes: transferred,
-                    total_bytes: expected,
-                });
-            }
+            transferred += read_len as u64;
             if transferred.saturating_sub(last_trace_progress) >= PROGRESS_STEP_BYTES {
                 last_trace_progress = transferred;
                 call_hook(
@@ -670,25 +658,43 @@ pub(crate) async fn upload_file_data_internal_with_skip<R: AsyncRead + Unpin>(
             }
         }
 
-        if transferred < expected {
-            return Err(crate::Error::FileTransfer(format!(
-                "upload ended after {transferred} of {expected} declared bytes"
-            )));
+        if transferred != expected {
+            return Err(crate::Error::FileTransfer(FileTransferError::new(format!(
+                "file transfer ended after {transferred} of the declared {expected} bytes"
+            ))));
         }
 
-        // The server decides when an upload ends: it closes the connection after the declared bytes.
-        // A client half-close first makes some servers store the file as 0 bytes.
+        // Flush without shutting down the write half: the server decides when an upload
+        // ends and closes the connection on its own (a client TCP FIN can yield a 0-byte file).
+        run_with_timeout_and_abort(
+            async {
+                stream.flush().await.map_err(|e| {
+                    crate::Error::FileTransfer(FileTransferError::with_cause(
+                        format!("file transfer connection failed: {e}"),
+                        e.to_string(),
+                    ))
+                })
+            },
+            io_timeout_ms,
+            options.signal.as_ref(),
+            || idle_stalled_error(io_timeout_ms),
+        )
+        .await?;
+
         let mut sink = [0u8; 1];
         loop {
             let len = run_with_timeout_and_abort(
                 async {
                     stream.read(&mut sink).await.map_err(|e| {
-                        crate::Error::FileTransfer(format!("upload close failed: {e}"))
+                        crate::Error::FileTransfer(FileTransferError::with_cause(
+                            format!("file transfer connection failed: {e}"),
+                            e.to_string(),
+                        ))
                     })
                 },
                 io_timeout_ms,
                 options.signal.as_ref(),
-                "upload close timeout",
+                || idle_stalled_error(io_timeout_ms),
             )
             .await?;
             if len == 0 {
@@ -698,6 +704,8 @@ pub(crate) async fn upload_file_data_internal_with_skip<R: AsyncRead + Unpin>(
         Ok(())
     }
     .await;
+
+    drop(stream);
 
     match transfer_res {
         Ok(()) => {
@@ -738,58 +746,42 @@ pub(crate) async fn download_file_data_internal<W: AsyncWrite + Unpin>(
     mut dest: W,
     options: &FileTransferOptions,
 ) -> Result<(), TransferFailure> {
+    let expected =
+        bytes_to_move(info.size, info.seek_position).map_err(TransferFailure::PreValidation)?;
+    let options = options.clone();
     let started = Instant::now();
-    let expected = match bytes_to_move(info.size, info.seek_position) {
-        Ok(n) => n,
-        Err(err) => {
-            let err_c = err.clone();
-            call_hook(
-                options.trace.as_ref().and_then(|t| t.failed.as_ref()),
-                || FileTransferFailedInfo {
-                    error: err_c,
-                    bytes: 0,
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    stage: FileTransferStage::Dial,
-                },
-            );
-            return Err(TransferFailure::BeforeConnect(err));
-        }
-    };
 
-    let mut stream = match open_transfer_traced(
-        host,
-        info.port,
-        &info.file_transfer_key,
-        options,
-        started,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(failure) => {
-            let stage = match &failure {
-                TransferFailure::BeforeConnect(_) => FileTransferStage::Dial,
-                TransferFailure::DuringTransfer(_) => FileTransferStage::Transfer,
-            };
-            let err_c = match &failure {
-                TransferFailure::BeforeConnect(e) | TransferFailure::DuringTransfer(e) => e.clone(),
-            };
-            call_hook(
-                options.trace.as_ref().and_then(|t| t.failed.as_ref()),
-                || FileTransferFailedInfo {
-                    error: err_c,
-                    bytes: 0,
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    stage,
-                },
-            );
-            return Err(failure);
-        }
-    };
+    let mut stream =
+        match open_transfer_traced(host, info.port, &info.file_transfer_key, &options, started)
+            .await
+        {
+            Ok(s) => s,
+            Err(failure) => {
+                let stage = match &failure {
+                    TransferFailure::PreValidation(_) | TransferFailure::BeforeConnect(_) => {
+                        FileTransferStage::Dial
+                    }
+                    TransferFailure::DuringTransfer(_) => FileTransferStage::Transfer,
+                };
+                let err_c = match &failure {
+                    TransferFailure::PreValidation(e)
+                    | TransferFailure::BeforeConnect(e)
+                    | TransferFailure::DuringTransfer(e) => e.clone(),
+                };
+                call_hook(
+                    options.trace.as_ref().and_then(|t| t.failed.as_ref()),
+                    || FileTransferFailedInfo {
+                        error: err_c,
+                        bytes: 0,
+                        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        stage,
+                    },
+                );
+                return Err(failure);
+            }
+        };
 
-    let io_timeout_ms = options
-        .idle_timeout_ms
-        .unwrap_or(DEFAULT_TRANSFER_IDLE_TIMEOUT_MS);
+    let io_timeout_ms = idle_limit_ms(&options);
 
     let mut remaining = expected;
     let mut transferred: u64 = 0;
@@ -798,54 +790,58 @@ pub(crate) async fn download_file_data_internal<W: AsyncWrite + Unpin>(
 
     let transfer_res: Result<(), crate::Error> = async {
         loop {
-            // Read at most one byte past the declared length; if there is extra, do not hand it to the caller.
+            // Read at most one byte past the remaining expected length to detect excess data.
             let limit = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
             let read_len = run_with_timeout_and_abort(
                 async {
-                    stream
-                        .read(&mut buffer[..limit])
-                        .await
-                        .map_err(|e| crate::Error::FileTransfer(format!("read failed: {e}")))
+                    stream.read(&mut buffer[..limit]).await.map_err(|e| {
+                        crate::Error::FileTransfer(FileTransferError::with_cause(
+                            format!("file transfer connection failed: {e}"),
+                            e.to_string(),
+                        ))
+                    })
                 },
                 io_timeout_ms,
                 options.signal.as_ref(),
-                "download read timeout",
+                || idle_stalled_error(io_timeout_ms),
             )
             .await?;
 
             if read_len == 0 {
                 if remaining != 0 {
-                    return Err(crate::Error::FileTransfer(format!(
-                        "download ended with {remaining} bytes missing"
-                    )));
+                    return Err(crate::Error::FileTransfer(FileTransferError::new(format!(
+                        "file transfer ended after {transferred} of the announced {expected} bytes"
+                    ))));
                 }
                 break;
             }
-            if read_len as u64 > remaining {
-                return Err(crate::Error::FileTransfer(
-                    "download exceeds announced size".into(),
-                ));
+            if (read_len as u64) > remaining {
+                if remaining > 0 {
+                    let partial = &buffer[..(remaining as usize)];
+                    run_with_timeout_and_abort(
+                        async { dest.write_all(partial).await.map_err(Into::into) },
+                        io_timeout_ms,
+                        options.signal.as_ref(),
+                        || idle_stalled_error(io_timeout_ms),
+                    )
+                    .await?;
+                    transferred = expected;
+                    remaining = 0;
+                }
+                return Err(crate::Error::FileTransfer(FileTransferError::new(format!(
+                    "file transfer sent more than the announced {expected} bytes"
+                ))));
             }
             let chunk = &buffer[..read_len];
             run_with_timeout_and_abort(
-                async {
-                    dest.write_all(chunk)
-                        .await
-                        .map_err(|e| crate::Error::FileTransfer(format!("write failed: {e}")))
-                },
+                async { dest.write_all(chunk).await.map_err(Into::into) },
                 io_timeout_ms,
                 options.signal.as_ref(),
-                "download write timeout",
+                || idle_stalled_error(io_timeout_ms),
             )
             .await?;
             remaining -= read_len as u64;
             transferred += read_len as u64;
-            if let Some(ref cb) = options.on_progress {
-                cb(FileTransferProgress {
-                    transferred_bytes: transferred,
-                    total_bytes: expected,
-                });
-            }
             if transferred.saturating_sub(last_trace_progress) >= PROGRESS_STEP_BYTES {
                 last_trace_progress = transferred;
                 call_hook(
@@ -858,19 +854,19 @@ pub(crate) async fn download_file_data_internal<W: AsyncWrite + Unpin>(
             }
         }
 
+        // Flush without shutting down `dest`: the caller owns the sink and may reuse it
+        // across multiple sequential downloads.
         run_with_timeout_and_abort(
-            async {
-                dest.flush()
-                    .await
-                    .map_err(|e| crate::Error::FileTransfer(format!("flush failed: {e}")))
-            },
+            async { dest.flush().await.map_err(Into::into) },
             io_timeout_ms,
             options.signal.as_ref(),
-            "download flush timeout",
+            || idle_stalled_error(io_timeout_ms),
         )
         .await
     }
     .await;
+
+    drop(stream);
 
     match transfer_res {
         Ok(()) => {
@@ -905,17 +901,11 @@ pub(crate) async fn download_file_data_internal<W: AsyncWrite + Unpin>(
     }
 }
 
-/// Send ftkey and raw file bytes over plaintext TCP, matching the JS/Go reference (default transfer options).
+/// Upload `data` over a negotiated classic file transfer (mirrors JS `uploadFileData`).
+///
+/// Accepts any [`AsyncRead`] source, including [`crate::core::ByteSource`], byte slices,
+/// and async readers. `data` must supply the exact `info.size - info.seek_position` bytes.
 pub async fn upload_file_data<R: AsyncRead + Unpin>(
-    host: &str,
-    info: &FileUploadInfo,
-    data: R,
-) -> Result<(), crate::Error> {
-    upload_file_data_with_options(host, info, data, &FileTransferOptions::default()).await
-}
-
-/// Send ftkey and raw file bytes over plaintext TCP; supports progress callbacks, a custom connector, an idle timeout, and a cancellation signal.
-pub async fn upload_file_data_with_options<R: AsyncRead + Unpin>(
     host: &str,
     info: &FileUploadInfo,
     data: R,
@@ -926,17 +916,12 @@ pub async fn upload_file_data_with_options<R: AsyncRead + Unpin>(
         .map_err(TransferFailure::into_error)
 }
 
-/// Send ftkey over plaintext TCP, receive exactly the declared byte count, and wait for the server to close (default transfer options).
+/// Download a negotiated classic file transfer into `dest` (mirrors JS `downloadFileData`).
+///
+/// Accepts any [`AsyncWrite`] destination, including `&mut ByteSink` and `&mut Vec<u8>`.
+/// Flushes `dest` without shutting it down so the caller may pass the same sink to
+/// multiple sequential downloads.
 pub async fn download_file_data<W: AsyncWrite + Unpin>(
-    host: &str,
-    info: &FileDownloadInfo,
-    dest: W,
-) -> Result<(), crate::Error> {
-    download_file_data_with_options(host, info, dest, &FileTransferOptions::default()).await
-}
-
-/// Send ftkey over plaintext TCP and receive the declared byte count (with `seek_position` resume offset); supports progress callbacks, a custom connector, an idle timeout, and a cancellation signal.
-pub async fn download_file_data_with_options<W: AsyncWrite + Unpin>(
     host: &str,
     info: &FileDownloadInfo,
     dest: W,
@@ -947,120 +932,18 @@ pub async fn download_file_data_with_options<W: AsyncWrite + Unpin>(
         .map_err(TransferFailure::into_error)
 }
 
-/// Normalize a channel file path so it always starts with `/`.
-pub(crate) fn as_ts_path(path: &str) -> String {
-    if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{path}")
-    }
-}
-
-/// Build `ftdeletefile` for one or more paths with an empty channel password.
-#[cfg(test)]
-pub fn build_ft_delete_file(channel_id: u64, paths: &[String]) -> Option<String> {
-    build_ft_delete_file_with_password(channel_id, paths, "")
-}
-
-/// Build `ftdeletefile` for one or more paths with an optional cleartext channel password (hashed via `hash_password`).
-///
-/// TeamSpeak multi-path delete is line-encoded: `cid` and `cpw` appear only on the first line,
-/// every following line carries one `name=`, and lines are separated by a literal `|`.
-pub fn build_ft_delete_file_with_password(
-    channel_id: u64,
-    paths: &[String],
-    password: &str,
-) -> Option<String> {
-    if paths.is_empty() {
-        return None;
-    }
-    let common = vec![
-        ("cid".to_string(), channel_id.to_string()),
-        (
-            "cpw".to_string(),
-            crate::core::helpers::hash_password(password),
-        ),
-    ];
-    let rows: Vec<Vec<(String, String)>> = paths
-        .iter()
-        .map(|path| vec![("name".to_string(), as_ts_path(path))])
-        .collect();
-    build_command_rows("ftdeletefile", &common, &rows)
-}
-
-#[cfg(test)]
-pub fn build_ft_init_upload(
-    channel_id: u64,
-    path: &str,
-    password: &str,
-    size: u64,
-    cftid: i32,
-    overwrite: bool,
-) -> String {
-    build_ft_init_upload_with_options(channel_id, path, password, size, cftid, overwrite, false)
-}
-
-pub fn build_ft_init_upload_with_options(
-    channel_id: u64,
-    path: &str,
-    password: &str,
-    size: u64,
-    cftid: i32,
-    overwrite: bool,
-    resume: bool,
-) -> String {
-    let target_path = as_ts_path(path);
-    let cid = channel_id.to_string();
-    let cpw = crate::core::helpers::hash_password(password);
-    let size_str = size.to_string();
-    let cftid_str = cftid.to_string();
-    let overwrite_str = if overwrite { "1" } else { "0" };
-    let resume_str = if resume { "1" } else { "0" };
-    build_command_ordered(
-        "ftinitupload",
-        &[
-            ("clientftfid", cftid_str.as_str()),
-            ("name", target_path.as_str()),
-            ("cid", cid.as_str()),
-            ("cpw", cpw.as_str()),
-            ("size", size_str.as_str()),
-            ("overwrite", overwrite_str),
-            ("resume", resume_str),
-            ("proto", "0"),
-        ],
-    )
-}
-
-pub fn build_ft_init_download_with_options(
-    channel_id: u64,
-    path: &str,
-    password: &str,
-    cftid: i32,
-    seek_position: u64,
-) -> String {
-    let target_path = as_ts_path(path);
-    let cid = channel_id.to_string();
-    let cpw = crate::core::helpers::hash_password(password);
-    let cftid_str = cftid.to_string();
-    let seek_str = seek_position.to_string();
-    build_command_ordered(
-        "ftinitdownload",
-        &[
-            ("clientftfid", cftid_str.as_str()),
-            ("name", target_path.as_str()),
-            ("cid", cid.as_str()),
-            ("cpw", cpw.as_str()),
-            ("seekpos", seek_str.as_str()),
-            ("proto", "0"),
-        ],
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::sync::Mutex;
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
     use tokio::net::TcpListener;
+
+    use crate::core::bytes::{ByteSink, ByteSource};
+
+    use super::*;
 
     fn download_info(port: u16, size: u64) -> FileDownloadInfo {
         FileDownloadInfo {
@@ -1069,8 +952,7 @@ mod tests {
             seek_position: 0,
             client_file_transfer_id: 1,
             server_file_transfer_id: 2,
-            port: i32::from(port),
-            ip: None,
+            port,
         }
     }
 
@@ -1081,376 +963,650 @@ mod tests {
             seek_position,
             client_file_transfer_id: 1,
             server_file_transfer_id: 2,
-            port: i32::from(port),
-            ip: None,
+            port,
+        }
+    }
+
+    struct FailingWriteStream {
+        closed: Arc<AtomicBool>,
+        err_msg: &'static str,
+    }
+
+    impl Drop for FailingWriteStream {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AsyncRead for FailingWriteStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for FailingWriteStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, self.err_msg)))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct StuckWriteStream {
+        closed: Arc<AtomicBool>,
+    }
+
+    impl Drop for StuckWriteStream {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AsyncRead for StuckWriteStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for StuckWriteStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct FailingSink(&'static str);
+
+    impl AsyncWrite for FailingSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::other(self.0)))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
     }
 
     #[tokio::test]
-    async fn download_sends_raw_key_and_preserves_non_block_sized_icon_bytes() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let data = b"GIF89a-icon-data-tail";
-        assert_ne!(data.len() % 16, 0);
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut key = [0u8; 8];
-            socket.read_exact(&mut key).await.unwrap();
-            assert_eq!(&key, b"test-key");
-            socket.write_all(data).await.unwrap();
-        });
-        let mut output = Vec::new();
-        download_file_data(
-            "127.0.0.1",
-            &download_info(port, data.len() as u64),
-            &mut output,
+    async fn dial_file_transfer_writes_key_passes_signal_and_fires_trace() {
+        let (client_end, mut server_end) = tokio::io::duplex(256);
+        let calls = Arc::new(Mutex::new(Vec::<(String, u16, bool)>::new()));
+        let calls_ref = Arc::clone(&calls);
+        let slot = Arc::new(Mutex::new(Some(client_end)));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ev_start = Arc::clone(&events);
+        let ev_done = Arc::clone(&events);
+
+        let opts = FileTransferOptions {
+            connector: Some(Arc::new(move |host, port, signal| {
+                calls_ref
+                    .lock()
+                    .expect("lock")
+                    .push((host, port, signal.is_some()));
+                let s = slot.lock().expect("lock").take().expect("stream");
+                Box::pin(async move { Ok(Box::new(s) as BoxedTransferStream) })
+            })),
+            trace: Some(FileTransferTrace {
+                dial_start: Some(Arc::new(move |info| {
+                    ev_start
+                        .lock()
+                        .expect("lock")
+                        .push(format!("dial_start:{}", info.addr));
+                })),
+                dial_done: Some(Arc::new(move |info| {
+                    ev_done
+                        .lock()
+                        .expect("lock")
+                        .push(format!("dial_done:{}:{}", info.addr, info.local_addr));
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut stream = dial_file_transfer("transfer.example", 30033, "the-key", &opts)
+            .await
+            .expect("dial");
+        let mut got = [0u8; 7];
+        server_end.read_exact(&mut got).await.expect("read key");
+        assert_eq!(&got, b"the-key");
+        drop(stream.flush().await);
+
+        assert_eq!(
+            *calls.lock().expect("lock"),
+            vec![("transfer.example".to_string(), 30033, true)]
+        );
+        assert_eq!(
+            *events.lock().expect("lock"),
+            vec![
+                "dial_start:transfer.example:30033",
+                "dial_done:transfer.example:30033:",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_file_transfer_closes_stream_on_key_write_failure_and_wraps_connector_error() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_ref = Arc::clone(&closed);
+        let stage_seen = Arc::new(Mutex::new(None));
+        let stage_ref = Arc::clone(&stage_seen);
+
+        let err = dial_file_transfer(
+            "h",
+            1,
+            "k",
+            &FileTransferOptions {
+                connector: Some(Arc::new(move |_, _, _| {
+                    let s = FailingWriteStream {
+                        closed: Arc::clone(&closed_ref),
+                        err_msg: "broken pipe",
+                    };
+                    Box::pin(async move { Ok(Box::new(s) as BoxedTransferStream) })
+                })),
+                trace: Some(FileTransferTrace {
+                    failed: Some(Arc::new(move |info| {
+                        *stage_ref.lock().expect("lock") = Some(info.stage);
+                    })),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
         )
         .await
-        .unwrap();
-        assert_eq!(output, data);
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn download_rejects_truncated_or_oversized_content() {
-        for (data, size) in [(b"short".as_slice(), 6), (b"too-long".as_slice(), 4)] {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut key = [0u8; 8];
-                socket.read_exact(&mut key).await.unwrap();
-                socket.write_all(data).await.unwrap();
-            });
-            let mut output = Vec::new();
-            assert!(
-                download_file_data("127.0.0.1", &download_info(port, size), &mut output)
-                    .await
-                    .is_err()
-            );
-            assert!(output.len() as u64 <= size);
-            server.await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn download_with_seek_position_reads_remaining_tail_and_reports_progress() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let tail = b"world!";
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut key = [0u8; 8];
-            socket.read_exact(&mut key).await.unwrap();
-            assert_eq!(&key, b"test-key");
-            socket.write_all(tail).await.unwrap();
-        });
-
-        let progress = Arc::new(Mutex::new(Vec::new()));
-        let progress_cb = Arc::clone(&progress);
-        let opts = FileTransferOptions {
-            on_progress: Some(Arc::new(move |p| {
-                progress_cb.lock().unwrap().push(p);
-            })),
-            ..Default::default()
-        };
-        let mut info = download_info(port, 11);
-        info.seek_position = 5;
-        let mut output = Vec::new();
-        download_file_data_with_options("127.0.0.1", &info, &mut output, &opts)
-            .await
-            .unwrap();
-        assert_eq!(output, tail);
-        {
-            let recorded = progress.lock().unwrap();
-            assert_eq!(
-                recorded.last().copied(),
-                Some(FileTransferProgress {
-                    transferred_bytes: 6,
-                    total_bytes: 6,
-                })
-            );
-        }
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn upload_sends_key_and_the_complete_unencrypted_payload() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut data = [0u8; 22];
-            socket.read_exact(&mut data).await.unwrap();
-            data.to_vec()
-        });
-        let info = upload_info(port, 14, 0);
-        upload_file_data("127.0.0.1", &info, b"unaligned-file".as_slice())
-            .await
-            .unwrap();
-        assert_eq!(server.await.unwrap(), b"test-keyunaligned-file");
-    }
-
-    #[tokio::test]
-    async fn upload_enforces_exact_declared_size_and_supports_custom_connector_and_resume() {
-        // Custom connector using in-memory duplex stream (no real socket needed).
-        let (client_end, mut server_end) = tokio::io::duplex(4096);
-        let connector_calls = Arc::new(Mutex::new(Vec::new()));
-        let calls_ref = Arc::clone(&connector_calls);
-        let stream_slot = Arc::new(Mutex::new(Some(client_end)));
-        let connector: TransferConnector = Arc::new(move |host, port| {
-            calls_ref.lock().unwrap().push((host, port));
-            let s = stream_slot.lock().unwrap().take().unwrap();
-            Box::pin(async move { Ok(Box::new(s) as BoxedTransferStream) })
-        });
-        let progress = Arc::new(Mutex::new(Vec::new()));
-        let progress_ref = Arc::clone(&progress);
-        let opts = FileTransferOptions {
-            connector: Some(connector),
-            on_progress: Some(Arc::new(move |p| {
-                progress_ref.lock().unwrap().push(p);
-            })),
-            ..Default::default()
-        };
-
-        let server = tokio::spawn(async move {
-            let mut buf = [0u8; 13]; // "test-key" (8) + "56789" (5)
-            server_end.read_exact(&mut buf).await.unwrap();
-            // Server closes connection after receiving declared bytes.
-            drop(server_end);
-            buf.to_vec()
-        });
-
-        let info = upload_info(30033, 10, 5);
-        upload_file_data_with_options("proxy.local", &info, b"56789".as_slice(), &opts)
-            .await
-            .unwrap();
-        assert_eq!(server.await.unwrap(), b"test-key56789");
+        .err()
+        .expect("key write must fail");
+        assert!(matches!(
+            err,
+            crate::Error::FileTransfer(ref e) if e.message.contains("failed to send transfer key")
+        ));
+        assert!(closed.load(Ordering::SeqCst));
         assert_eq!(
-            *connector_calls.lock().unwrap(),
-            vec![("proxy.local".to_string(), 30033)]
-        );
-        assert_eq!(
-            progress.lock().unwrap().last().copied(),
-            Some(FileTransferProgress {
-                transferred_bytes: 5,
-                total_bytes: 5,
-            })
+            *stage_seen.lock().expect("lock"),
+            Some(FileTransferStage::Transfer)
         );
 
-        // Short stream and oversized stream are both rejected.
-        for (payload, expected_size) in [(b"123".as_slice(), 5u64), (b"123456".as_slice(), 5u64)] {
-            let (client_end, mut server_end) = tokio::io::duplex(4096);
-            let slot = Arc::new(Mutex::new(Some(client_end)));
-            let opts = FileTransferOptions {
-                connector: Some(Arc::new(move |_, _| {
-                    let s = slot.lock().unwrap().take().unwrap();
+        // Non-FileTransferError from connector is wrapped as FileTransferError with cause.
+        let wrapped = dial_file_transfer(
+            "h",
+            1,
+            "k",
+            &FileTransferOptions {
+                connector: Some(Arc::new(|_, _, _| {
+                    Box::pin(async { Err(crate::Error::Teamspeak("proxy down".into())) })
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("connector failure");
+        assert!(matches!(
+            wrapped,
+            crate::Error::FileTransfer(ref e)
+                if e.message.contains("file transfer connection failed")
+                && e.cause.as_deref() == Some("proxy down")
+        ));
+    }
+
+    #[tokio::test]
+    async fn dial_file_transfer_rejects_port_zero_before_calling_connector() {
+        let called = Arc::new(AtomicBool::new(false));
+        let called_ref = Arc::clone(&called);
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ev_start = Arc::clone(&events);
+        let ev_fail = Arc::clone(&events);
+
+        let err = dial_file_transfer(
+            "h",
+            0,
+            "k",
+            &FileTransferOptions {
+                connector: Some(Arc::new(move |_, _, _| {
+                    called_ref.store(true, Ordering::SeqCst);
+                    Box::pin(async { Err(crate::Error::Teamspeak("unreachable".into())) })
+                })),
+                trace: Some(FileTransferTrace {
+                    dial_start: Some(Arc::new(move |_| {
+                        ev_start.lock().expect("lock").push("dial_start".into());
+                    })),
+                    failed: Some(Arc::new(move |info| {
+                        ev_fail
+                            .lock()
+                            .expect("lock")
+                            .push(format!("failed:{}", info.stage));
+                    })),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("port 0 must fail");
+
+        assert!(matches!(err, crate::Error::FileTransfer(_)));
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(*events.lock().expect("lock"), vec!["failed:dial"]);
+    }
+
+    #[tokio::test]
+    async fn dial_file_transfer_applies_idle_timeout_and_abort_to_stuck_key_write() {
+        let closed_idle = Arc::new(AtomicBool::new(false));
+        let closed_idle_ref = Arc::clone(&closed_idle);
+        let idle_err = dial_file_transfer(
+            "h",
+            1,
+            "k",
+            &FileTransferOptions {
+                idle_timeout_ms: Some(30),
+                connector: Some(Arc::new(move |_, _, _| {
+                    let s = StuckWriteStream {
+                        closed: Arc::clone(&closed_idle_ref),
+                    };
                     Box::pin(async move { Ok(Box::new(s) as BoxedTransferStream) })
                 })),
                 ..Default::default()
-            };
-            let drain = tokio::spawn(async move {
-                let mut sink = Vec::new();
-                let _ = server_end.read_to_end(&mut sink).await;
-            });
-            let err = upload_file_data_with_options(
-                "127.0.0.1",
-                &upload_info(30033, expected_size, 0),
-                payload,
-                &opts,
-            )
-            .await
-            .expect_err("mismatched upload size must fail");
-            assert!(matches!(err, crate::Error::FileTransfer(_)));
-            let _ = drain.await;
-        }
+            },
+        )
+        .await
+        .err()
+        .expect("stuck key write must time out");
+        assert!(matches!(
+            idle_err,
+            crate::Error::FileTransfer(ref e)
+                if e.message.contains("stalled")
+                && e.cause.as_deref().is_some_and(|c| c.contains("TimeoutError"))
+        ));
+        assert!(closed_idle.load(Ordering::SeqCst));
+
+        let closed_abort = Arc::new(AtomicBool::new(false));
+        let closed_abort_ref = Arc::clone(&closed_abort);
+        let sig = AbortSignal::new();
+        let trigger = sig.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            trigger.abort_with_reason("enough");
+        });
+        let abort_err = dial_file_transfer(
+            "h",
+            1,
+            "k",
+            &FileTransferOptions {
+                idle_timeout_ms: Some(0),
+                signal: Some(sig),
+                connector: Some(Arc::new(move |_, _, _| {
+                    let s = StuckWriteStream {
+                        closed: Arc::clone(&closed_abort_ref),
+                    };
+                    Box::pin(async move { Ok(Box::new(s) as BoxedTransferStream) })
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("aborted key write must fail");
+        assert!(matches!(
+            abort_err,
+            crate::Error::FileTransfer(ref e) if e.message == "enough"
+        ));
+        assert!(closed_abort.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
-    async fn transfer_respects_idle_timeout_and_abort_signal() {
-        // 1. Pre-aborted signal fails before connecting.
+    async fn dial_file_transfer_aborts_connector_signal_on_caller_abort() {
         let sig = AbortSignal::new();
-        sig.abort();
-        let opts = FileTransferOptions {
-            signal: Some(sig),
-            ..Default::default()
-        };
-        let err = dial_file_transfer_with_options("127.0.0.1", 30033, &opts)
-            .await
-            .err()
-            .expect("aborted dial must fail");
-        assert!(matches!(err, crate::Error::FileTransfer(ref m) if m.contains("aborted")));
+        let dial_signal_seen = Arc::new(Mutex::new(None::<AbortSignal>));
+        let dial_slot = Arc::clone(&dial_signal_seen);
+        let trigger = sig.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            trigger.abort_with_reason("stop-dial");
+        });
 
-        // 2. Idle timeout triggers when server stalls mid-download.
+        let err = dial_file_transfer(
+            "127.0.0.1",
+            30033,
+            "k",
+            &FileTransferOptions {
+                signal: Some(sig),
+                connector: Some(Arc::new(move |_, _, dial_sig| {
+                    *dial_slot.lock().expect("lock") = dial_sig.cloned();
+                    Box::pin(std::future::pending())
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("aborted dial");
+        assert!(matches!(
+            err,
+            crate::Error::FileTransfer(ref e) if e.message == "stop-dial"
+        ));
+        let captured = dial_signal_seen
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("connector received dial signal");
+        assert!(captured.is_aborted());
+    }
+
+    #[tokio::test]
+    async fn upload_writes_in_bounds_prefix_before_rejecting_oversized_chunk() {
         let (client_end, mut server_end) = tokio::io::duplex(4096);
         let slot = Arc::new(Mutex::new(Some(client_end)));
+        let failed_bytes = Arc::new(Mutex::new(None));
+        let failed_bytes_ref = Arc::clone(&failed_bytes);
+
         let opts = FileTransferOptions {
-            idle_timeout_ms: Some(40),
-            connector: Some(Arc::new(move |_, _| {
-                let s = slot.lock().unwrap().take().unwrap();
+            connector: Some(Arc::new(move |_, _, _| {
+                let s = slot.lock().expect("lock").take().expect("stream");
                 Box::pin(async move { Ok(Box::new(s) as BoxedTransferStream) })
             })),
+            trace: Some(FileTransferTrace {
+                failed: Some(Arc::new(move |info| {
+                    *failed_bytes_ref.lock().expect("lock") = Some((info.stage, info.bytes));
+                })),
+                ..Default::default()
+            }),
             ..Default::default()
         };
+
         let server = tokio::spawn(async move {
-            let mut key = [0u8; 8];
-            let _ = server_end.read_exact(&mut key).await;
-            // Hold open without sending body.
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut got = Vec::new();
+            let _ = server_end.read_to_end(&mut got).await;
+            got
         });
-        let mut out = Vec::new();
-        let err = download_file_data_with_options(
+
+        let err = upload_file_data(
             "127.0.0.1",
-            &download_info(30033, 10),
-            &mut out,
+            &upload_info(30033, 5, 0),
+            b"hello-and-more".as_slice(),
             &opts,
         )
         .await
-        .expect_err("stalled download must time out");
-        assert!(matches!(err, crate::Error::FileTransfer(ref m) if m.contains("timeout")));
-        server.abort();
+        .expect_err("oversized upload must reject");
+
+        assert!(matches!(
+            err,
+            crate::Error::FileTransfer(ref e)
+                if e.message.contains("more than the declared 5 bytes")
+        ));
+        assert_eq!(server.await.expect("server"), b"test-keyhello");
+        assert_eq!(
+            *failed_bytes.lock().expect("lock"),
+            Some((FileTransferStage::Transfer, 5))
+        );
     }
 
-    #[test]
-    fn delete_file_encodes_one_name_row_per_path_and_hashes_password() {
-        let single = build_ft_delete_file(0, &["/a".to_string()]).expect("single path");
-        assert_eq!(single, "ftdeletefile cid=0 cpw= name=\\/a");
+    #[tokio::test]
+    async fn download_writes_in_bounds_prefix_before_rejecting_oversized_chunk() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut key = [0u8; 8];
+            socket.read_exact(&mut key).await.expect("read key");
+            socket.write_all(b"hello-and-more").await.expect("write");
+        });
 
-        let multiple = build_ft_delete_file(
-            3,
-            &["a".to_string(), "/b c".to_string(), "/d|e".to_string()],
+        let failed_bytes = Arc::new(Mutex::new(None));
+        let failed_bytes_ref = Arc::clone(&failed_bytes);
+        let opts = FileTransferOptions {
+            trace: Some(FileTransferTrace {
+                failed: Some(Arc::new(move |info| {
+                    *failed_bytes_ref.lock().expect("lock") = Some((info.stage, info.bytes));
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut output = Vec::new();
+        let err = download_file_data("127.0.0.1", &download_info(port, 5), &mut output, &opts)
+            .await
+            .expect_err("oversized download must reject");
+
+        assert!(matches!(
+            err,
+            crate::Error::FileTransfer(ref e)
+                if e.message.contains("more than the announced 5 bytes")
+        ));
+        assert_eq!(output, b"hello");
+        assert_eq!(
+            *failed_bytes.lock().expect("lock"),
+            Some((FileTransferStage::Transfer, 5))
+        );
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn download_rejects_short_response_and_preserves_received_prefix() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut key = [0u8; 8];
+            socket.read_exact(&mut key).await.expect("read key");
+            socket.write_all(b"hel").await.expect("write");
+        });
+
+        let mut output = Vec::new();
+        let err = download_file_data(
+            "127.0.0.1",
+            &download_info(port, 5),
+            &mut output,
+            &FileTransferOptions::default(),
         )
-        .expect("multiple paths");
-        assert_eq!(
-            multiple,
-            "ftdeletefile cid=3 cpw= name=\\/a|name=\\/b\\sc|name=\\/d\\pe"
-        );
+        .await
+        .expect_err("short download must reject");
 
-        let with_pw = build_ft_delete_file_with_password(3, &["/a".to_string()], "secret").unwrap();
-        let expected_hash = crate::core::helpers::hash_password("secret");
-        assert_eq!(
-            crate::core::command::parse_command(&with_pw)
-                .unwrap()
-                .params
-                .get("cpw")
-                .map(String::as_str),
-            Some(expected_hash.as_str())
-        );
-        assert!(build_ft_delete_file(0, &[]).is_none());
-    }
-
-    #[test]
-    fn negotiation_commands_encode_proto_overwrite_resume_and_seekpos() {
-        let upload = build_ft_init_upload(0, "/avatar_test", "", 3, 1, true);
-        assert!(upload.starts_with("ftinitupload "));
-        assert!(upload.contains("proto=0"));
-        assert!(upload.contains("overwrite=1"));
-        assert!(upload.contains("resume=0"));
-
-        let resumed =
-            build_ft_init_upload_with_options(2, "doc.txt", "secret", 100, 7, false, true);
-        let parsed_up = crate::core::command::parse_command(&resumed).unwrap();
-        assert_eq!(
-            parsed_up.params.get("resume").map(String::as_str),
-            Some("1")
-        );
-        assert_eq!(
-            parsed_up.params.get("overwrite").map(String::as_str),
-            Some("0")
-        );
-        assert_eq!(
-            parsed_up.params.get("name").map(String::as_str),
-            Some("/doc.txt")
-        );
-        assert_eq!(
-            parsed_up.params.get("cpw").map(String::as_str),
-            Some("5en6G6MezRroT3XKqkdPOmY/BfQ=")
-        );
-
-        let download = build_ft_init_download_with_options(2, "doc.txt", "secret", 4, 4096);
-        let parsed_dn = crate::core::command::parse_command(&download).unwrap();
-        assert_eq!(
-            parsed_dn.params.get("seekpos").map(String::as_str),
-            Some("4096")
-        );
-        assert_eq!(
-            parsed_dn.params.get("cpw").map(String::as_str),
-            Some("5en6G6MezRroT3XKqkdPOmY/BfQ=")
-        );
-        assert_eq!(parsed_dn.params.get("proto").map(String::as_str), Some("0"));
-    }
-
-    #[test]
-    fn transfer_host_normalization_filters_wildcards_and_unbrackets_ipv6() {
-        assert_eq!(normalize_transfer_host(None), None);
-        assert_eq!(normalize_transfer_host(Some("")), None);
-        assert_eq!(normalize_transfer_host(Some("   ")), None);
-        assert_eq!(normalize_transfer_host(Some("0.0.0.0")), None);
-        assert_eq!(normalize_transfer_host(Some("::")), None);
-        assert_eq!(normalize_transfer_host(Some("[::]")), None);
-        assert_eq!(
-            normalize_transfer_host(Some("[2001:db8::1]")),
-            Some("2001:db8::1".to_string())
-        );
-        assert_eq!(
-            normalize_transfer_host(Some(" 10.0.0.5 ")),
-            Some("10.0.0.5".to_string())
-        );
+        assert!(matches!(
+            err,
+            crate::Error::FileTransfer(ref e)
+                if e.message.contains("ended after 3 of the announced 5 bytes")
+        ));
+        assert_eq!(output, b"hel");
+        server.await.expect("server");
     }
 
     #[tokio::test]
-    async fn transfer_ports_are_validated_without_wrapping() {
-        for port in [-1, 0, 65536] {
-            let info = FileDownloadInfo {
-                port,
-                ..download_info(1, 1)
-            };
-            assert!(
-                download_file_data("127.0.0.1", &info, &mut Vec::new())
-                    .await
-                    .is_err()
-            );
-        }
+    async fn download_leaves_byte_sink_open_across_sequential_downloads_and_propagates_sink_error()
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut key = [0u8; 8];
+                socket.read_exact(&mut key).await.expect("read key");
+                socket.write_all(b"hello").await.expect("write");
+            }
+        });
+
+        let mut sink = ByteSink::buffer();
+        download_file_data(
+            "127.0.0.1",
+            &download_info(port, 5),
+            &mut sink,
+            &FileTransferOptions::default(),
+        )
+        .await
+        .expect("first download");
+        download_file_data(
+            "127.0.0.1",
+            &download_info(port, 5),
+            &mut sink,
+            &FileTransferOptions::default(),
+        )
+        .await
+        .expect("second download");
+        assert_eq!(sink.as_bytes(), Some(b"hellohello".as_slice()));
+
+        // Destination sink error propagates without being wrapped as FileTransferError.
+        let mut bad_sink = ByteSink::from_writer(FailingSink("disk full"));
+        let err = download_file_data(
+            "127.0.0.1",
+            &download_info(port, 5),
+            &mut bad_sink,
+            &FileTransferOptions::default(),
+        )
+        .await
+        .expect_err("sink error must propagate");
+        assert!(matches!(err, crate::Error::Teamspeak(ref msg) if msg == "disk full"));
+        server.await.expect("server");
     }
 
     #[tokio::test]
-    async fn file_transfer_trace_fires_lifecycle_hooks_including_zero_byte_and_failure_stages() {
+    async fn upload_supports_byte_source_and_waits_for_server_close() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut data = [0u8; 13];
+            socket.read_exact(&mut data).await.expect("read");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            data.to_vec()
+        });
+
+        let started = Instant::now();
+        upload_file_data(
+            "127.0.0.1",
+            &upload_info(port, 5, 0),
+            ByteSource::from_slice(b"hello"),
+            &FileTransferOptions::default(),
+        )
+        .await
+        .expect("upload");
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert_eq!(server.await.expect("server"), b"test-keyhello");
+    }
+
+    #[tokio::test]
+    async fn upload_and_download_reject_seek_past_size_without_dialing_or_tracing() {
+        let dialed = Arc::new(AtomicBool::new(false));
+        let traced = Arc::new(AtomicBool::new(false));
+        let dialed_ref = Arc::clone(&dialed);
+        let traced_ref = Arc::clone(&traced);
+
+        let opts = FileTransferOptions {
+            connector: Some(Arc::new(move |_, _, _| {
+                dialed_ref.store(true, Ordering::SeqCst);
+                Box::pin(async { Err(crate::Error::Teamspeak("unreachable".into())) })
+            })),
+            trace: Some(FileTransferTrace {
+                failed: Some(Arc::new(move |_| {
+                    traced_ref.store(true, Ordering::SeqCst);
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let up_err = upload_file_data(
+            "127.0.0.1",
+            &upload_info(30033, 10, 11),
+            [].as_slice(),
+            &opts,
+        )
+        .await
+        .expect_err("seek > size must reject");
+        assert!(matches!(up_err, crate::Error::FileTransfer(_)));
+
+        let mut dn_info = download_info(30033, 10);
+        dn_info.seek_position = 11;
+        let dn_err = download_file_data("127.0.0.1", &dn_info, &mut Vec::new(), &opts)
+            .await
+            .expect_err("seek > size must reject");
+        assert!(matches!(dn_err, crate::Error::FileTransfer(_)));
+
+        assert!(!dialed.load(Ordering::SeqCst));
+        assert!(!traced.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn transfer_trace_coalesces_progress_never_leaks_key_and_handles_zero_bytes() {
+        let key = "SECRET-KEY-123";
         let events = Arc::new(Mutex::new(Vec::<String>::new()));
         let make_trace = |log: &Arc<Mutex<Vec<String>>>| FileTransferTrace {
             dial_start: Some({
                 let log = Arc::clone(log);
-                Arc::new(move |info: &FileTransferDialStartInfo| {
+                Arc::new(move |info| {
                     log.lock()
-                        .unwrap()
+                        .expect("lock")
                         .push(format!("dial_start:{}", info.addr));
                 })
             }),
             dial_done: Some({
                 let log = Arc::clone(log);
-                Arc::new(move |info: &FileTransferDialDoneInfo| {
-                    log.lock().unwrap().push(format!("dial_done:{}", info.addr));
+                Arc::new(move |info| {
+                    log.lock()
+                        .expect("lock")
+                        .push(format!("dial_done:{}", info.addr));
                 })
             }),
             progress: Some({
                 let log = Arc::clone(log);
-                Arc::new(move |info: &FileTransferProgressInfo| {
+                Arc::new(move |info| {
                     log.lock()
-                        .unwrap()
+                        .expect("lock")
                         .push(format!("progress:{}/{}", info.bytes, info.total));
                 })
             }),
             done: Some({
                 let log = Arc::clone(log);
-                Arc::new(move |info: &FileTransferDoneInfo| {
-                    log.lock().unwrap().push(format!("done:{}", info.bytes));
+                Arc::new(move |info| {
+                    log.lock()
+                        .expect("lock")
+                        .push(format!("done:{}", info.bytes));
                 })
             }),
             failed: Some({
                 let log = Arc::clone(log);
-                Arc::new(move |info: &FileTransferFailedInfo| {
-                    log.lock()
-                        .unwrap()
-                        .push(format!("failed:{:?}:{}", info.stage, info.bytes));
+                Arc::new(move |info| {
+                    log.lock().expect("lock").push(format!(
+                        "failed:{}:{}:{}",
+                        info.stage, info.bytes, info.error
+                    ));
                 })
             }),
         };
@@ -1459,94 +1615,80 @@ mod tests {
         let (client_end, mut server_end) = tokio::io::duplex(256);
         let slot = Arc::new(Mutex::new(Some(client_end)));
         let opts = FileTransferOptions {
-            connector: Some(Arc::new(move |_, _| {
-                let s = slot.lock().unwrap().take().unwrap();
+            connector: Some(Arc::new(move |_, _, _| {
+                let s = slot.lock().expect("lock").take().expect("stream");
                 Box::pin(async move { Ok(Box::new(s) as BoxedTransferStream) })
             })),
             trace: Some(make_trace(&events)),
             ..Default::default()
         };
+        let mut info = upload_info(30033, 0, 0);
+        info.file_transfer_key = key.into();
         let srv = tokio::spawn(async move {
-            let mut key = [0u8; 8];
-            server_end.read_exact(&mut key).await.unwrap();
+            let mut k = vec![0u8; key.len()];
+            server_end.read_exact(&mut k).await.expect("read key");
             drop(server_end);
         });
-        upload_file_data_with_options("127.0.0.1", &upload_info(30033, 0, 0), [].as_slice(), &opts)
+        upload_file_data("files.example", &info, [].as_slice(), &opts)
             .await
-            .unwrap();
-        srv.await.unwrap();
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                "dial_start:127.0.0.1:30033",
-                "dial_done:127.0.0.1:30033",
-                "progress:0/0",
-                "done:0",
-            ]
-        );
+            .expect("zero-byte upload");
+        srv.await.expect("server");
+        {
+            let recorded = events.lock().expect("lock");
+            assert_eq!(
+                *recorded,
+                vec![
+                    "dial_start:files.example:30033",
+                    "dial_done:files.example:30033",
+                    "progress:0/0",
+                    "done:0",
+                ]
+            );
+            for line in recorded.iter() {
+                assert!(!line.contains(key), "trace leaked key: {line}");
+            }
+        }
 
-        // 2. Dial failure reports FileTransferStage::Dial.
-        events.lock().unwrap().clear();
-        let fail_dial_opts = FileTransferOptions {
-            connector: Some(Arc::new(|_, _| {
-                Box::pin(async { Err(crate::Error::FileTransfer("refused".into())) })
-            })),
-            trace: Some(make_trace(&events)),
-            ..Default::default()
-        };
-        assert!(
-            dial_file_transfer_with_key("127.0.0.1", 30033, "test-key", &fail_dial_opts)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec!["dial_start:127.0.0.1:30033", "failed:Dial:0"]
-        );
-
-        // 3. Mid-transfer failure reports FileTransferStage::Transfer.
-        events.lock().unwrap().clear();
-        let (client_end, mut server_end) = tokio::io::duplex(256);
+        // 2. Large upload emits 64 KiB-coalesced progress and final count.
+        events.lock().expect("lock").clear();
+        let size = 200 * 1024usize;
+        let payload = vec![1u8; size];
+        let (client_end, mut server_end) = tokio::io::duplex(256 * 1024);
         let slot = Arc::new(Mutex::new(Some(client_end)));
-        let fail_xfer_opts = FileTransferOptions {
-            connector: Some(Arc::new(move |_, _| {
-                let s = slot.lock().unwrap().take().unwrap();
+        let opts = FileTransferOptions {
+            connector: Some(Arc::new(move |_, _, _| {
+                let s = slot.lock().expect("lock").take().expect("stream");
                 Box::pin(async move { Ok(Box::new(s) as BoxedTransferStream) })
             })),
             trace: Some(make_trace(&events)),
             ..Default::default()
         };
+        let mut big_info = upload_info(30033, size as u64, 0);
+        big_info.file_transfer_key = key.into();
         let srv = tokio::spawn(async move {
-            let mut key = [0u8; 8];
-            server_end.read_exact(&mut key).await.unwrap();
-            server_end.write_all(b"hi").await.unwrap();
-            // Truncate early (expected 10 bytes).
+            let mut buf = vec![0u8; key.len() + size];
+            server_end.read_exact(&mut buf).await.expect("read payload");
+            drop(server_end);
         });
-        let mut out = Vec::new();
-        assert!(
-            download_file_data_with_options(
-                "127.0.0.1",
-                &download_info(30033, 10),
-                &mut out,
-                &fail_xfer_opts,
-            )
+        upload_file_data("files.example", &big_info, payload.as_slice(), &opts)
             .await
-            .is_err()
-        );
-        srv.await.unwrap();
+            .expect("large upload");
+        srv.await.expect("server");
+        let recorded = events.lock().expect("lock");
         assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                "dial_start:127.0.0.1:30033",
-                "dial_done:127.0.0.1:30033",
-                "failed:Transfer:2",
-            ]
+            recorded.first().map(String::as_str),
+            Some("dial_start:files.example:30033")
         );
+        assert_eq!(recorded.last().map(String::as_str), Some("done:204800"));
+        let progress_count = recorded
+            .iter()
+            .filter(|e| e.starts_with("progress:"))
+            .count();
+        assert!(progress_count >= 3 && progress_count <= 5);
     }
 
     #[tokio::test]
-    async fn dial_with_key_enforces_dial_timeout_and_ftstop_cleanup_contract() {
-        // Dedicated 10s dial timeout stays active even when idle_timeout_ms is 0.
+    async fn idle_timeout_and_ftstop_cleanup_contract() {
         assert_eq!(
             effective_dial_timeout_ms(Some(0)),
             DEFAULT_TRANSFER_DIAL_TIMEOUT_MS
@@ -1557,36 +1699,59 @@ mod tests {
             DEFAULT_TRANSFER_DIAL_TIMEOUT_MS
         );
 
-        // TS6 crash prevention: ftstop is ONLY sent for BeforeConnect when NOT aborted.
-        let before = TransferFailure::BeforeConnect(crate::Error::FileTransfer("dial".into()));
-        let during = TransferFailure::DuringTransfer(crate::Error::FileTransfer("xfer".into()));
-        let live_sig = AbortSignal::new();
-        let aborted_sig = AbortSignal::new();
-        aborted_sig.abort_with_reason("cancelled");
-        assert!(before.should_stop_on_server(None));
-        assert!(before.should_stop_on_server(Some(&live_sig)));
-        assert!(!before.should_stop_on_server(Some(&aborted_sig)));
-        assert!(!during.should_stop_on_server(None));
-        assert!(!during.should_stop_on_server(Some(&live_sig)));
-        assert!(!during.should_stop_on_server(Some(&aborted_sig)));
+        let pre = TransferFailure::PreValidation(crate::Error::FileTransfer(
+            FileTransferError::new("seek"),
+        ));
+        let before = TransferFailure::BeforeConnect(crate::Error::FileTransfer(
+            FileTransferError::new("dial"),
+        ));
+        let during = TransferFailure::DuringTransfer(crate::Error::FileTransfer(
+            FileTransferError::new("io"),
+        ));
+        let active = AbortSignal::new();
+        let aborted = AbortSignal::new();
+        aborted.abort();
 
-        // dial_file_transfer_with_key connects and transmits the key over loopback TCP.
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
+        assert!(!pre.should_stop_on_server(None));
+        assert!(before.should_stop_on_server(None));
+        assert!(before.should_stop_on_server(Some(&active)));
+        assert!(!before.should_stop_on_server(Some(&aborted)));
+        assert!(!during.should_stop_on_server(None));
+        assert!(!during.should_stop_on_server(Some(&active)));
+
+        // Idle timeout triggers when server stalls mid-download.
+        let (client_end, mut server_end) = tokio::io::duplex(4096);
+        let slot = Arc::new(Mutex::new(Some(client_end)));
+        let opts = FileTransferOptions {
+            idle_timeout_ms: Some(40),
+            connector: Some(Arc::new(move |_, _, _| {
+                let s = slot.lock().expect("lock").take().expect("stream");
+                Box::pin(async move { Ok(Box::new(s) as BoxedTransferStream) })
+            })),
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
             let mut key = [0u8; 8];
-            sock.read_exact(&mut key).await.unwrap();
-            key
+            let _ = server_end.read_exact(&mut key).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
         });
-        let _stream = dial_file_transfer_with_key(
-            "127.0.0.1",
-            port,
-            "my-ftkey",
-            &FileTransferOptions::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(&srv.await.unwrap(), b"my-ftkey");
+        let mut out = Vec::new();
+        let err = download_file_data("127.0.0.1", &download_info(30033, 10), &mut out, &opts)
+            .await
+            .expect_err("stalled download must time out");
+        assert!(matches!(
+            err,
+            crate::Error::FileTransfer(ref e)
+                if e.message.contains("stalled")
+                && e.cause.as_deref().is_some_and(|c| c.contains("TimeoutError"))
+        ));
+        server.abort();
+    }
+
+    #[test]
+    fn format_transfer_addr_brackets_ipv6() {
+        assert_eq!(format_transfer_addr("127.0.0.1", 30033), "127.0.0.1:30033");
+        assert_eq!(format_transfer_addr("::1", 30033), "[::1]:30033");
+        assert_eq!(format_transfer_addr("[::1]", 30033), "[::1]:30033");
     }
 }

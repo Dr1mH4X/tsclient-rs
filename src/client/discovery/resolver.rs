@@ -21,8 +21,9 @@ use crate::core::errors::InvalidAddressError;
 use crate::core::helpers::split_host_port as split_host_port_str;
 use crate::core::types::{AbortSignal, AddrResolver, ResolveSource, ResolvedAddr};
 
-const TS_DEFAULT_PORT: u16 = 9987;
+const TS_DEFAULT_PORT_STR: &str = "9987";
 const TS_DNS_DEFAULT_PORT: u16 = 41144;
+const TS_DNS_DEFAULT_PORT_STR: &str = "41144";
 const PORT_PLACEHOLDER: &str = ":$PORT";
 const NICKNAME_LOOKUP_URL: &str = "https://named.myteamspeak.com/lookup";
 const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -30,13 +31,16 @@ const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const MACOS_RESOLV_CONF_PATH: &str = "/etc/resolv.conf";
 
 /// Total resolution budget before falling back to `Direct` (10 seconds, matching JS `RESOLVE_BUDGET_MS`).
-pub const RESOLVE_BUDGET_MS: u64 = 10_000;
+pub(crate) const RESOLVE_BUDGET_MS: u64 = 10_000;
 
-/// Single TSDNS server timeout (3 seconds, matching JS `TSDNS_TIMEOUT_MS`).
+/// Single TSDNS server total timeout (3 seconds, matching JS `TSDNS_TIMEOUT_MS`).
 const TSDNS_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Single TSDNS socket idle timeout (2 seconds, matching JS `createConnection(..., { timeout: 2_000 })`).
+const TSDNS_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Maximum bytes read from a TSDNS server or nickname service (8 KiB, matching JS `MAX_DISCOVERY_RESPONSE`).
-pub const MAX_DISCOVERY_RESPONSE: usize = 8 * 1024;
+pub(crate) const MAX_DISCOVERY_RESPONSE: usize = 8 * 1024;
 
 /// An SRV record, mirroring `teamspeak-js` `SrvRecord`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,13 +96,22 @@ pub(crate) fn is_ip_address(host: &str) -> bool {
     bare.parse::<IpAddr>().is_ok()
 }
 
-pub(crate) fn split_host_port(addr: &str) -> (&str, u16) {
-    let (host, port_str) = split_host_port_str(addr, "9987");
-    let port = port_str.parse::<u16>().unwrap_or(TS_DEFAULT_PORT);
-    (host, port)
+pub(crate) fn split_host_port(addr: &str) -> Result<(&str, u16), Error> {
+    let (host, port_str) = split_host_port_str(addr, TS_DEFAULT_PORT_STR);
+    let port = port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p >= 1)
+        .ok_or_else(|| {
+            Error::InvalidAddress(InvalidAddressError::new(
+                addr,
+                format!("port {port_str} is not from 1 to 65535"),
+            ))
+        })?;
+    Ok((host, port))
 }
 
-pub(crate) fn join_host_port(host: &str, port: u16) -> String {
+fn join_host_port_str(host: &str, port: &str) -> String {
     let bare = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -108,6 +121,10 @@ pub(crate) fn join_host_port(host: &str, port: u16) -> String {
     } else {
         format!("{bare}:{port}")
     }
+}
+
+pub(crate) fn join_host_port(host: &str, port: u16) -> String {
+    join_host_port_str(host, &port.to_string())
 }
 
 fn get_domain_list(host: &str) -> Vec<String> {
@@ -121,16 +138,17 @@ fn get_domain_list(host: &str) -> Vec<String> {
 }
 
 /// Normalize TSDNS target entries: replace `:$PORT` with `port` and default bare hosts to `:9987`.
-pub fn normalize_tsdns_entries(entries: &[String], port: u16) -> Vec<String> {
+pub(crate) fn normalize_tsdns_entries(entries: &[String], port: u16) -> Vec<String> {
+    let port_str = port.to_string();
     entries
         .iter()
         .map(|entry| {
             if let Some(prefix) = entry.strip_suffix(PORT_PLACEHOLDER) {
-                let (host, _) = split_host_port_str(prefix, "9987");
-                join_host_port(host, port)
+                let (host, _) = split_host_port_str(prefix, TS_DEFAULT_PORT_STR);
+                join_host_port_str(host, &port_str)
             } else {
-                let (host, p) = split_host_port(entry);
-                join_host_port(host, p)
+                let (host, p) = split_host_port_str(entry, TS_DEFAULT_PORT_STR);
+                join_host_port_str(host, p)
             }
         })
         .collect()
@@ -138,7 +156,7 @@ pub fn normalize_tsdns_entries(entries: &[String], port: u16) -> Vec<String> {
 
 /// Order SRV records per RFC 2782: ascending priority, then weighted random selection
 /// within each priority (weight 0 records follow weighted records in original order).
-pub fn order_srv_records<F>(records: &[SrvRecord], mut random: F) -> Vec<SrvRecord>
+pub(crate) fn order_srv_records<F>(records: &[SrvRecord], mut random: F) -> Vec<SrvRecord>
 where
     F: FnMut() -> f64,
 {
@@ -365,7 +383,6 @@ impl Resolver {
         let http_client = match options.http_client {
             Some(c) => c,
             None => reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
                 .build()
                 .map_err(|e| Error::Teamspeak(e.to_string()))?,
         };
@@ -413,7 +430,7 @@ impl Resolver {
             .map(|r| ResolvedAddr {
                 addr: r.addr,
                 source: r.source,
-                expiry: expires_at,
+                expiry: Some(expires_at),
             })
             .collect();
         self.cache.lock().insert(
@@ -485,14 +502,13 @@ impl Resolver {
     ) -> Option<Vec<ResolvedAddr>> {
         let lookup_name = format!("_ts3._udp.{host}");
         let ordered = self.lookup_srv_records(&lookup_name, signal).await?;
-        let expiry = Instant::now() + CACHE_TTL;
         Some(
             ordered
                 .into_iter()
                 .map(|srv| ResolvedAddr {
                     addr: join_host_port(srv.name.trim_end_matches('.'), srv.port),
-                    source: ResolveSource::SRV.as_str().to_string(),
-                    expiry,
+                    source: Some(ResolveSource::SRV.as_str().to_string()),
+                    expiry: None,
                 })
                 .collect(),
         )
@@ -519,7 +535,7 @@ impl Resolver {
                 }
                 let tsdns_addr = join_host_port(srv.name.trim_end_matches('.'), srv.port);
                 let dial_addr = self.resolve_tsdns_target(&tsdns_addr);
-                if let Ok(entries) = lookup_tsdns_all(&dial_addr, query_host, signal).await {
+                if let Ok(entries) = lookup_tsdns(&dial_addr, query_host, signal).await {
                     let normalized = normalize_tsdns_entries(&entries, port);
                     if !normalized.is_empty() {
                         return normalized;
@@ -547,7 +563,7 @@ impl Resolver {
             let qhost = query_host.to_string();
             let sig = signal.cloned();
             handles.push(tokio::spawn(async move {
-                match lookup_tsdns_all(&dial_addr, &qhost, sig.as_ref()).await {
+                match lookup_tsdns(&dial_addr, &qhost, sig.as_ref()).await {
                     Ok(entries) => normalize_tsdns_entries(&entries, port),
                     Err(_) => Vec::new(),
                 }
@@ -580,13 +596,13 @@ impl Resolver {
                 return Ok(cached);
             }
 
-            let (host, port) = split_host_port(addr);
+            let (host, port) = split_host_port(addr)?;
 
             if is_ip_address(host) {
                 return Ok(vec![ResolvedAddr {
                     addr: join_host_port(host, port),
-                    source: ResolveSource::Direct.as_str().to_string(),
-                    expiry: Instant::now(),
+                    source: Some(ResolveSource::Direct.as_str().to_string()),
+                    expiry: None,
                 }]);
             }
 
@@ -612,15 +628,14 @@ impl Resolver {
                 .await;
             check_aborted(signal)?;
             if !tsdns_srv.is_empty() {
-                let now = Instant::now();
                 return Ok(self.set_cache(
                     addr.to_string(),
                     tsdns_srv
                         .into_iter()
                         .map(|a| ResolvedAddr {
                             addr: a,
-                            source: ResolveSource::TSDNSSRV.as_str().to_string(),
-                            expiry: now,
+                            source: Some(ResolveSource::TSDNSSRV.as_str().to_string()),
+                            expiry: None,
                         })
                         .collect(),
                 ));
@@ -631,15 +646,14 @@ impl Resolver {
                 .await;
             check_aborted(signal)?;
             if !tsdns_direct.is_empty() {
-                let now = Instant::now();
                 return Ok(self.set_cache(
                     addr.to_string(),
                     tsdns_direct
                         .into_iter()
                         .map(|a| ResolvedAddr {
                             addr: a,
-                            source: ResolveSource::TSDNSDirect.as_str().to_string(),
-                            expiry: now,
+                            source: Some(ResolveSource::TSDNSDirect.as_str().to_string()),
+                            expiry: None,
                         })
                         .collect(),
                 ));
@@ -648,8 +662,8 @@ impl Resolver {
             check_aborted(signal)?;
             let fallback = vec![ResolvedAddr {
                 addr: join_host_port(host, port),
-                source: ResolveSource::Direct.as_str().to_string(),
-                expiry: Instant::now(),
+                source: Some(ResolveSource::Direct.as_str().to_string()),
+                expiry: None,
             }];
             Ok(self.set_cache(addr.to_string(), fallback))
         })
@@ -677,35 +691,76 @@ fn parse_tsdns_answer(bytes: &[u8]) -> Vec<String> {
 }
 
 /// Query a TSDNS server for `query_host` and return all reported targets (`Vec<String>`),
-/// matching `teamspeak-js` `lookupTSDNS` (3s timeout, 8 KiB response cap, IPv4+IPv6, EOF `404` check).
-pub async fn lookup_tsdns_all(
+/// matching `teamspeak-js` `lookupTSDNS` (3s total timeout, 2s socket idle timeout,
+/// 8 KiB response cap, IPv4+IPv6, EOF / `404` / `errors` handling).
+pub async fn lookup_tsdns(
     tsdns_addr: &str,
     query_host: &str,
     signal: Option<&AbortSignal>,
 ) -> Result<Vec<String>, Error> {
+    lookup_tsdns_with_timeouts(
+        tsdns_addr,
+        query_host,
+        signal,
+        TSDNS_TIMEOUT,
+        TSDNS_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+pub(super) async fn lookup_tsdns_with_timeouts(
+    tsdns_addr: &str,
+    query_host: &str,
+    signal: Option<&AbortSignal>,
+    total_timeout: Duration,
+    idle_timeout: Duration,
+) -> Result<Vec<String>, Error> {
     check_aborted(signal)?;
-    let (host, port_str) = split_host_port_str(tsdns_addr, "41144");
-    let port = port_str.parse::<u16>().unwrap_or(TS_DNS_DEFAULT_PORT);
+    let (host, port_str) = split_host_port_str(tsdns_addr, TS_DNS_DEFAULT_PORT_STR);
+    let port = port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p >= 1)
+        .ok_or_else(|| {
+            Error::InvalidAddress(InvalidAddressError::new(
+                tsdns_addr,
+                format!("port {port_str} is not from 1 to 65535"),
+            ))
+        })?;
     let host_owned = host.to_string();
     let qhost = query_host.to_string();
     let server_label = tsdns_addr.to_string();
+    let timeout_label = tsdns_addr.to_string();
 
     let work = async move {
-        let mut stream = tokio::net::TcpStream::connect((host_owned.as_str(), port))
-            .await
-            .map_err(|e| Error::Teamspeak(e.to_string()))?;
+        let timed_out = || {
+            Error::Teamspeak(format!(
+                "the TSDNS server {timeout_label} did not answer in time"
+            ))
+        };
 
-        stream
-            .write_all(format!("{qhost}\n").as_bytes())
-            .await
-            .map_err(|e| Error::Teamspeak(e.to_string()))?;
+        let mut stream = tokio::time::timeout(
+            idle_timeout,
+            tokio::net::TcpStream::connect((host_owned.as_str(), port)),
+        )
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|e| Error::Teamspeak(e.to_string()))?;
+
+        tokio::time::timeout(
+            idle_timeout,
+            stream.write_all(format!("{qhost}\n").as_bytes()),
+        )
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|e| Error::Teamspeak(e.to_string()))?;
 
         let mut buf: Vec<u8> = Vec::new();
         let mut read_buf = [0u8; 1024];
         loop {
-            let n = stream
-                .read(&mut read_buf)
+            let n = tokio::time::timeout(idle_timeout, stream.read(&mut read_buf))
                 .await
+                .map_err(|_| timed_out())?
                 .map_err(|e| Error::Teamspeak(e.to_string()))?;
             if n == 0 {
                 return Ok(parse_tsdns_answer(&buf));
@@ -724,7 +779,7 @@ pub async fn lookup_tsdns_all(
         }
     };
 
-    let timed = tokio::time::timeout(TSDNS_TIMEOUT, work);
+    let timed = tokio::time::timeout(total_timeout, work);
     let res = match signal {
         Some(sig) => {
             tokio::select! {
@@ -744,18 +799,6 @@ pub async fn lookup_tsdns_all(
             "the TSDNS server {tsdns_addr} did not answer in time"
         ))),
     }
-}
-
-/// Legacy single-entry TSDNS helper returning the first target if present.
-pub async fn lookup_tsdns(
-    tsdns_addr: &str,
-    query_host: &str,
-    signal: Option<&AbortSignal>,
-) -> Option<String> {
-    lookup_tsdns_all(tsdns_addr, query_host, signal)
-        .await
-        .ok()
-        .and_then(|v| v.into_iter().next())
 }
 
 #[async_trait::async_trait]
@@ -814,11 +857,11 @@ impl Resolver {
             Err(_) => {
                 budget_signal.abort_with_reason("address resolution took too long");
                 check_aborted(signal)?;
-                let (host, port) = split_host_port(addr);
+                let (host, port) = split_host_port(addr)?;
                 Ok(vec![ResolvedAddr {
                     addr: join_host_port(host, port),
-                    source: ResolveSource::Direct.as_str().to_string(),
-                    expiry: Instant::now(),
+                    source: Some(ResolveSource::Direct.as_str().to_string()),
+                    expiry: None,
                 }])
             }
         }

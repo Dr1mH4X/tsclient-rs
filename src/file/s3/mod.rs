@@ -14,7 +14,6 @@ pub use protocol::{S3CommandName, S3NotificationName};
 pub use transfer::{
     DownloadS3FileOptions, S3Defaults, S3DownloadDataOptions, S3Files, S3TransferOptions,
     UploadS3FileOptions, complete_s3_file_upload, delete_s3_file, download_s3_file,
-    download_s3_file_data, download_s3_file_to_writer, init_s3_file_download, init_s3_file_upload,
-    list_s3_files, rename_s3_file, rename_s3_files, upload_s3_file, upload_s3_file_data,
-    upload_s3_file_data_stream, upload_s3_file_stream,
+    download_s3_file_data, init_s3_file_download, init_s3_file_upload, list_s3_files,
+    rename_s3_file, rename_s3_files, upload_s3_file, upload_s3_file_data,
 };

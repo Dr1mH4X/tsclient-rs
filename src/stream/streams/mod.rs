@@ -7,21 +7,24 @@ mod session;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
+use crate::client::capabilities::{ServerCapabilities, unknown_server_capabilities};
 use crate::client::{Client, ClientStatus, ClientWeak};
-use crate::{Event, EventName, Unsubscribe};
+use crate::core::command::{CommandOptions, CommandRequest, OnSentCallback};
+use crate::{ClientInfo, Event, EventName, Unsubscribe};
 
-use super::emitter::{EventHub, MAX_KEPT, StreamSubscription};
+use super::emitter::{EventHub, MAX_KEPT};
 use super::errors::{StreamEndedError, StreamError, is_not_connected_client_error};
 use super::peer::StreamView;
 use super::published::PublishedStream;
 use super::types::{
-    PublishOptions, StreamEndCause, StreamInfo, StreamsEvent, StreamsEventName, StreamsOptions,
-    WatchOptions, WatchTarget,
+    PublishOptions, StreamEndCause, StreamInfo, StreamsClient, StreamsEvent, StreamsEventName,
+    StreamsOptions, WatchOptions, WatchTarget,
 };
 
 const DEFAULT_PUBLISH_TIMEOUT_MS: u64 = 10_000;
@@ -30,10 +33,104 @@ const MAX_EARLY_SIGNALS: usize = MAX_KEPT;
 const MAX_DENIED: usize = 1024;
 const MAX_CLOSED_VIEWS: usize = 1024;
 pub(crate) const GONE_GRACE_MS: u64 = 2_000;
-pub(crate) const REFRESH_COOLDOWN_MS: u64 = 2_000;
 const ANNOUNCE_WINDOW_MS: u64 = 5_000;
 const MAX_ORPHANS: usize = 16;
 const MAX_STOPPED: usize = 256;
+
+#[derive(Clone)]
+pub(super) enum ClientBackend {
+    Voice(ClientWeak),
+    Custom(Arc<dyn StreamsClient>),
+}
+
+impl ClientBackend {
+    pub(super) fn status(&self) -> ClientStatus {
+        match self {
+            Self::Voice(weak) => weak
+                .upgrade()
+                .map_or(ClientStatus::Disconnected, |h| h.status()),
+            Self::Custom(client) => client.status(),
+        }
+    }
+
+    pub(super) fn client_id(&self) -> i32 {
+        match self {
+            Self::Voice(weak) => weak.upgrade().map_or(0, |h| h.client_id()),
+            Self::Custom(client) => i32::from(client.client_id()),
+        }
+    }
+
+    pub(super) fn server_capabilities(&self) -> ServerCapabilities {
+        match self {
+            Self::Voice(weak) => weak
+                .upgrade()
+                .map(|h| h.server_capabilities())
+                .unwrap_or_else(unknown_server_capabilities),
+            Self::Custom(client) => client.server_capabilities(),
+        }
+    }
+
+    pub(super) fn view_client(&self, clid: i32) -> Option<ClientInfo> {
+        match self {
+            Self::Voice(weak) => weak.upgrade().and_then(|h| h.client(clid)),
+            Self::Custom(client) => client.view().and_then(|v| v.client(clid)),
+        }
+    }
+
+    pub(super) async fn exec_command(
+        &self,
+        request: CommandRequest,
+        cmd: &str,
+        default_timeout_ms: u64,
+        sent_flag: Option<Arc<AtomicBool>>,
+        options: Option<&CommandOptions>,
+    ) -> Result<Vec<HashMap<String, String>>, crate::Error> {
+        match self {
+            Self::Voice(weak) => {
+                let Some(handle) = weak.upgrade() else {
+                    return Err(crate::Error::not_connected());
+                };
+                handle
+                    .exec_command_for_stream(
+                        cmd,
+                        default_timeout_ms,
+                        sent_flag,
+                        options,
+                        request.voice_response,
+                    )
+                    .await
+            }
+            Self::Custom(client) => {
+                let timeout_ms = options
+                    .and_then(|o| o.timeout_ms)
+                    .unwrap_or(default_timeout_ms);
+                let user_on_sent = options.and_then(|o| o.on_sent.clone());
+                let on_sent: Option<OnSentCallback> = match (sent_flag, user_on_sent) {
+                    (Some(flag), Some(cb)) => Some(Arc::new(move || {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                        cb();
+                    })),
+                    (Some(flag), None) => Some(Arc::new(move || {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    })),
+                    (None, Some(cb)) => Some(cb),
+                    (None, None) => None,
+                };
+                let signal = options.and_then(|o| o.signal.clone());
+                client
+                    .send(
+                        request,
+                        Some(CommandOptions {
+                            signal,
+                            timeout_ms: Some(timeout_ms),
+                            on_sent,
+                        }),
+                    )
+                    .await
+            }
+        }
+    }
+}
 
 struct BoundedSet<T> {
     max: usize,
@@ -140,8 +237,6 @@ struct StreamsState {
     infos: HashMap<String, StreamInfo>,
     info_order: Vec<String>,
     asked: HashSet<i32>,
-    discover_in_flight: HashMap<i32, usize>,
-    last_discover_at: HashMap<i32, tokio::time::Instant>,
     next_gone_token: u64,
     gone_timers: HashMap<i32, GoneTimerEntry>,
     published: HashMap<String, PublishedStream>,
@@ -164,8 +259,6 @@ impl StreamsState {
             infos: HashMap::new(),
             info_order: Vec::new(),
             asked: HashSet::new(),
-            discover_in_flight: HashMap::new(),
-            last_discover_at: HashMap::new(),
             next_gone_token: 0,
             gone_timers: HashMap::new(),
             published: HashMap::new(),
@@ -223,13 +316,13 @@ fn streams_event_bucket(event: &StreamsEvent) -> usize {
 fn server_error_of(err: &crate::Error) -> Option<crate::ServerError> {
     match err {
         crate::Error::ServerError {
-            id,
+            code,
             server_message,
             extra_message,
             failed_permission_id,
             failed_permission,
         } => Some(crate::ServerError {
-            id: id.clone(),
+            code: *code,
             server_message: server_message.clone(),
             extra_message: extra_message.clone(),
             failed_permission_id: *failed_permission_id,
@@ -257,11 +350,10 @@ fn translate_stream_error(err: crate::Error, stream_id: Option<&str>) -> StreamE
 }
 
 pub(crate) struct StreamsInner {
-    client: ClientWeak,
+    client: ClientBackend,
     state: Mutex<StreamsState>,
     hub: EventHub<StreamsEvent>,
     gone_grace: Duration,
-    refresh_cooldown: Duration,
 }
 
 impl Drop for StreamsInner {
@@ -293,14 +385,24 @@ impl std::fmt::Debug for Streams {
 impl Streams {
     /// Mount on a [`Client`] and register the auto-discovery and notification callbacks.
     ///
-    /// If the client is already connected and the view snapshot is ready, immediately scan members with
-    /// `is_streaming == true` and trigger `requeststreaminfo`.
+    /// If the client is already connected and exposes a view, immediately scan members with
+    /// `is_streaming == Some(true)` and trigger `requeststreaminfo`.
     pub fn new(client: &Client, options: StreamsOptions) -> Self {
         Self::build(
             client,
+            ClientBackend::Voice(client.weak_handle()),
             options,
             Duration::from_millis(GONE_GRACE_MS),
-            Duration::from_millis(REFRESH_COOLDOWN_MS),
+        )
+    }
+
+    /// Mount on any [`StreamsClient`] implementation (such as a test double with or without a view).
+    pub fn from_client(client: Arc<dyn StreamsClient>, options: StreamsOptions) -> Self {
+        Self::build(
+            client.as_ref(),
+            ClientBackend::Custom(Arc::clone(&client)),
+            options,
+            Duration::from_millis(GONE_GRACE_MS),
         )
     }
 
@@ -312,23 +414,9 @@ impl Streams {
     ) -> Self {
         Self::build(
             client,
+            ClientBackend::Voice(client.weak_handle()),
             options,
             gone_grace,
-            Duration::from_millis(REFRESH_COOLDOWN_MS),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_with_refresh_cooldown(
-        client: &Client,
-        options: StreamsOptions,
-        refresh_cooldown: Duration,
-    ) -> Self {
-        Self::build(
-            client,
-            options,
-            Duration::from_millis(GONE_GRACE_MS),
-            refresh_cooldown,
         )
     }
 
@@ -355,62 +443,38 @@ impl Streams {
     }
 
     fn build(
-        client: &Client,
+        client: &dyn StreamsClient,
+        backend: ClientBackend,
         options: StreamsOptions,
         gone_grace: Duration,
-        refresh_cooldown: Duration,
     ) -> Self {
         let inner = Arc::new(StreamsInner {
-            client: client.weak_handle(),
+            client: backend,
             state: Mutex::new(StreamsState::new(options.remember_denied)),
             hub: EventHub::new(7, 2, streams_event_bucket),
             gone_grace,
-            refresh_cooldown,
         });
         Self::register_client_hooks(client, &inner);
-        if client.status() == ClientStatus::Connected {
-            inner.scan_view_clients(false);
+        if client.status() == ClientStatus::Connected
+            && let Some(view) = client.view()
+        {
+            inner.scan_initial_view(&view);
         }
         Self { inner }
     }
 
-    fn register_client_hooks(client: &Client, inner: &Arc<StreamsInner>) {
-        let mut subs = Vec::with_capacity(9);
+    fn register_client_hooks(client: &dyn StreamsClient, inner: &Arc<StreamsInner>) {
+        let mut subs = Vec::with_capacity(5);
 
         let weak = Arc::downgrade(inner);
         subs.push(client.on(
-            EventName::Connected,
-            Arc::new(move |_| {
-                if let Some(streams) = weak.upgrade()
-                    && !streams.state.lock().disposed
-                {
-                    streams.scan_view_clients(false);
-                }
-            }),
-        ));
-
-        let weak = Arc::downgrade(inner);
-        subs.push(client.on(
-            EventName::ViewReady,
+            EventName::Notification,
             Arc::new(move |event| {
-                if let Some(streams) = weak.upgrade()
-                    && !streams.state.lock().disposed
-                    && matches!(event, Event::ViewReady(_))
-                {
-                    streams.scan_view_clients(false);
-                }
-            }),
-        ));
-
-        let weak = Arc::downgrade(inner);
-        subs.push(client.on(
-            EventName::ViewChanged,
-            Arc::new(move |event| {
-                if let Some(streams) = weak.upgrade()
-                    && !streams.state.lock().disposed
-                    && matches!(event, Event::ViewChanged(_))
-                {
-                    streams.scan_view_clients(false);
+                let Some(streams) = weak.upgrade() else {
+                    return;
+                };
+                if let Event::Notification(ev) = event {
+                    streams.on_notification(&ev.name, &ev.params);
                 }
             }),
         ));
@@ -476,7 +540,6 @@ impl Streams {
                             return;
                         }
                         state.asked.remove(&leave.id);
-                        state.last_discover_at.remove(&leave.id);
                         state.published.values().cloned().collect()
                     };
                     for stream in published {
@@ -485,30 +548,6 @@ impl Streams {
                 }
             }),
         ));
-
-        let weak = Arc::downgrade(inner);
-        subs.push(client.on(
-            EventName::Notification,
-            Arc::new(move |event| {
-                let Some(streams) = weak.upgrade() else {
-                    return;
-                };
-                if let Event::Notification(ev) = event {
-                    streams.on_notification(&ev.name, &ev.params);
-                }
-            }),
-        ));
-
-        let weak = Arc::downgrade(inner);
-        subs.push(client.on_raw_notification_unsub(Arc::new(move |event| {
-            let Some(streams) = weak.upgrade() else {
-                return;
-            };
-            if !streams.state.lock().disposed && matches!(event, Event::NotificationOverflow { .. })
-            {
-                streams.scan_view_clients(true);
-            }
-        })));
 
         let weak = Arc::downgrade(inner);
         subs.push(client.on(
@@ -540,28 +579,13 @@ impl Streams {
         self.inner.state.lock().infos.get(id).cloned()
     }
 
-    /// Actively query a client's stream info (`requeststreaminfo` with in-flight de-duplication and cooldown).
-    pub fn refresh_client(&self, client_id: u16) {
-        self.inner.refresh_client(i32::from(client_id));
-    }
-
-    /// Subscribe to [`StreamsEvent`] (`Error` and `Warning` keep up to 256 entries before the first subscriber).
-    pub fn subscribe(&self) -> StreamSubscription<StreamsEvent> {
-        self.inner.hub.subscribe()
-    }
-
-    /// Subscribe to a single [`StreamsEventName`] bucket without draining other buffered buckets.
-    pub fn subscribe_event(&self, event: StreamsEventName) -> StreamSubscription<StreamsEvent> {
-        self.inner.hub.subscribe_bucket(event.bucket())
-    }
-
     /// Register a callback for a single [`StreamsEventName`] bucket (replaying buffered events for that bucket only).
     pub fn on(
         &self,
         event: StreamsEventName,
         listener: impl Fn(StreamsEvent) + Send + Sync + 'static,
     ) -> Unsubscribe {
-        self.inner.hub.on_bucket(event.bucket(), Arc::new(listener))
+        self.inner.hub.on(event.bucket(), Arc::new(listener))
     }
 
     /// Start a new screen/window/camera stream.

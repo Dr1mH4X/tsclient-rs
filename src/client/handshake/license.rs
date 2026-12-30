@@ -253,7 +253,7 @@ fn derive_key_from_block(block: &LicenseBlock, parent: &[u8]) -> Result<Vec<u8>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::crypto::{Crypt, generate_identity, primitives};
+    use crate::client::crypto::{Crypt, generate_identity_sync, primitives};
     use crate::client::handshake::crypto_init2;
     use curve25519_dalek::edwards::CompressedEdwardsY;
 
@@ -448,28 +448,34 @@ mod tests {
         assert_eq!(chain.derive_key().unwrap().len(), 32);
 
         // Signed malformed licenses through full crypto_init2 must return HandshakeError, never panic.
-        let server_id = generate_identity(0);
-        let mut client_crypt = Crypt::new(generate_identity(0));
-        client_crypt.alpha_tmp = vec![1u8; 10];
+        let server_id = generate_identity_sync(0).expect("level 0 identity");
+        let mut client_crypt = Crypt::new(generate_identity_sync(0).expect("level 0 identity"));
+        client_crypt.new_alpha();
         let (_ephem_pub, ephem_priv) = primitives::generate_temporary_key();
-        let omega = b64(server_id.public_key_bytes());
+        let omega = server_id.public_key();
         let beta = b64(&[2u8; 54]);
 
         let truncated = wrap_chain(&[&make_block_raw(0, key, 1, 2, &[0, 0])]);
         let bad_edwards = wrap_chain(&[&make_block_raw(32, invalid_compressed_point(), 1, 2, &[])]);
 
         for malformed in [truncated, bad_edwards] {
-            let sig = primitives::sign(server_id.private_key_bytes(), &malformed);
-            let res = crypto_init2(
+            let sig = primitives::sign(server_id.private_key_bytes(), &malformed)
+                .expect("sign malformed license");
+            let err = crypto_init2(
                 &mut client_crypt,
                 &b64(&malformed),
-                &omega,
+                omega,
                 &b64(&sig),
                 &beta,
                 &ephem_priv,
+            )
+            .expect_err("malformed license must fail");
+            assert!(matches!(err, Error::Handshake(_)));
+            assert!(
+                err.to_string().contains("the server's license is invalid"),
+                "expected license validation failure, got: {err}"
             );
-            assert!(matches!(res, Err(Error::Handshake(_))));
-            assert!(!client_crypt.crypto_init_complete);
+            assert!(!client_crypt.crypto_init_complete());
         }
     }
 

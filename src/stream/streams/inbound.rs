@@ -243,7 +243,7 @@ impl StreamsInner {
         if clid == 0 {
             return;
         }
-        let self_clid = self.client.upgrade().map_or(0, |h| h.client_id());
+        let self_clid = self.client.client_id();
         let (published, view, info) = {
             let state = self.state.lock();
             let published = state.published.get(id).cloned();
@@ -345,10 +345,7 @@ impl StreamsInner {
     }
 
     pub(super) fn reset(self: &Arc<Self>, cause: StreamEndCause) {
-        let connected = self
-            .client
-            .upgrade()
-            .is_some_and(|handle| handle.status() == ClientStatus::Connected);
+        let connected = self.client.status() == ClientStatus::Connected;
 
         let (attempts, published, watching, gone_timers) = {
             let mut state = self.state.lock();
@@ -370,8 +367,6 @@ impl StreamsInner {
             state.infos.clear();
             state.info_order.clear();
             state.asked.clear();
-            state.discover_in_flight.clear();
-            state.last_discover_at.clear();
             (attempts, published, watching, gone_timers)
         };
 
