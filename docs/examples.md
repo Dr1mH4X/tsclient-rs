@@ -42,7 +42,6 @@ async fn main() -> Result<(), tsclient_rs::Error> {
     );
 
     client.connect().await?;
-    client.wait_connected(None).await?;
     let view = client.view();
     view.when_ready(None).await?;
     println!("Connected, CLID: {}", client.client_id());
@@ -110,7 +109,6 @@ async fn main() -> Result<(), tsclient_rs::Error> {
     );
 
     client.connect().await?;
-    client.wait_connected(None).await?;
 
     // Send voice data (Opus encoded; max 484 bytes per frame)
     let opus_frame: Vec<u8> = vec![/* Opus-encoded audio data */];
