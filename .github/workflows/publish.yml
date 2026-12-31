@@ -25,9 +25,74 @@ jobs:
       - name: Docs, language, link, and version checks
         run: python3 scripts/check_docs.py
 
+  # tests/live against both server generations. The images are pinned by
+  # digest to the ones teamspeak-js runs its live integration suite against.
+  live:
+    name: Live (${{ matrix.server.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        server:
+          - name: TS3
+            family: ts3
+            image: teamspeak:3.13.9@sha256:88335936d0969ffb7182c292f72319167db3722770a8db0c175b4e6fb8bc03ad
+          - name: TS6
+            family: ts6
+            image: teamspeaksystems/teamspeak6-server:latest@sha256:2014c2c6798e71c05ba8bcd500e39f337b7da851df1e411d67054bc198518064
+    services:
+      teamspeak:
+        image: ${{ matrix.server.image }}
+        env:
+          TS3SERVER_LICENSE: accept
+          TS3SERVER_SERVERADMIN_PASSWORD: ci-serveradmin-password
+          TSSERVER_LICENSE_ACCEPTED: accept
+          # TS6 has no raw ServerQuery; WebQuery is its readiness probe and the
+          # transport the fixture uses.
+          TSSERVER_QUERY_HTTP_ENABLED: "1"
+        ports:
+          - 9987:9987/udp
+          - 10011:10011
+          - 10080:10080
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Building first gives the server its start-up time.
+      - run: cargo test --all-features --test live --no-run
+      # Wait for ServerQuery to answer rather than for a fixed time: TS3 and
+      # TS6 take different times to start, and a slow runner longer.
+      - name: Wait for the server
+        run: |
+          for i in $(seq 1 60); do
+            if [ '${{ matrix.server.name }}' = TS3 ]; then
+              if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/10011 && head -c 3 <&3' 2>/dev/null | grep -q TS3; then
+                exit 0
+              fi
+            elif [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:10080/1/version || true)" != 000 ]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "${{ job.services.teamspeak.id }}"
+          echo "${{ matrix.server.name }} did not answer within 60s" >&2
+          exit 1
+      - name: Relax antiflood
+        env:
+          TS3_SERVERADMIN_PASSWORD: ci-serveradmin-password
+        run: scripts/live-fixture.sh ${{ matrix.server.family }} "${{ job.services.teamspeak.id }}"
+      - name: Run the live suite
+        env:
+          TEAMSPEAK_ADDR: 127.0.0.1:9987
+        run: cargo test --all-features --test live -- --ignored --test-threads=1
+      - name: Server log
+        if: failure()
+        run: docker logs "${{ job.services.teamspeak.id }}"
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: ci
+    needs: [ci, live]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -55,6 +55,16 @@ python3 scripts/check_docs.py
 
 CI runs the same sequence from [publish.yml](.github/workflows/publish.yml).
 
+### Live suite
+
+`tests/live/` ports the voice relay, end-of-speech, and lost-clientek cases of the `teamspeak-js` live integration suite. Its tests are ignored by default and run against a real server; set `TEAMSPEAK_SERVER_PASSWORD` when the server has one:
+
+```sh
+TEAMSPEAK_ADDR=127.0.0.1:9987 cargo test --all-features --test live -- --ignored --test-threads=1
+```
+
+CI runs it against TeamSpeak 3 and TeamSpeak 6 containers, and a tag publishes only after both pass. The suite opens a dozen connections from one IP within seconds, which a server's default antiflood answers with a temporary ban (error 3329); [live-fixture.sh](scripts/live-fixture.sh) relaxes that limit on a throwaway container.
+
 ## Related
 
 - [teamspeak-js](https://github.com/honeybbq/teamspeak-js) — TypeScript reference implementation
