@@ -34,7 +34,8 @@ case "$family" in
   ts6)
     key=$(docker logs "$container" 2>&1 | grep -o 'apikey= "[^"]*"' | head -1 | cut -d'"' -f2 || true)
     [ -n "$key" ] || { echo "no api key in the log of $container" >&2; exit 1; }
-    reply=$(curl -sS --max-time 10 -H "x-api-key: $key" "http://127.0.0.1:10080/1/serveredit?${antiflood// /&}")
+    query=$(printf '%s' "$antiflood" | tr ' ' '&')
+    reply=$(curl -sS --max-time 10 -H "x-api-key: $key" "http://127.0.0.1:10080/1/serveredit?$query")
     # WebQuery answers HTTP 200 either way; only the status code in the body
     # says whether the command worked.
     if ! printf '%s' "$reply" | python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["status"]["code"] != 0)'; then
