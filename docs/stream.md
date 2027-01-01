@@ -12,7 +12,7 @@ Types, defaults, and error definitions live in [`src/stream/types.rs`](../src/st
 
 ```toml
 [dependencies.tsclient-rs]
-version = "0.5.4"
+version = "0.6.0"
 features = ["stream"]
 ```
 

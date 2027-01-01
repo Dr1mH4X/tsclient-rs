@@ -108,7 +108,7 @@ Wire rules not captured by numeric constants:
 ## 5. Integration (`open-protocol` feature)
 
 ```toml
-tsclient-rs = { version = "0.5.4", features = ["open-protocol"] }
+tsclient-rs = { version = "0.6.0", features = ["open-protocol"] }
 ```
 
 - Managed async layer: `OpenProtocolHandle::attach(&client, config)` — configure panels via `OpenProtocolConfig::with_web_panel(...)` or update dynamically with `handle.set_web_panel(...)`, fetch on demand via `handle.fetch_web_panel(clid, peer_uid)`, read cached panels with `handle.peer_web_panel(uid)` / `handle.all_peer_web_panels()`, and listen for `OpenProtocolEvent::PeerWebPanelUpdated`. See runnable [`examples/open_protocol_bot.rs`](../examples/open_protocol_bot.rs) (`cargo run --example open_protocol_bot --features open-protocol`).
