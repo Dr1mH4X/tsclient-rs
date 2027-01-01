@@ -12,6 +12,8 @@ Enforces the rules that used to live as prose in AGENTS.md and
    docs page links back to it.
 4. Cargo.toml stays at the CI-managed placeholder version.
 5. Agent docs do not hardcode test counts (CI reports the real number).
+6. Dependency version snippets in README.md and docs match the latest
+   docs/release/vX.Y.Z.md.
 
 Run from the repository root:
 
@@ -259,6 +261,42 @@ def check_publish_version_anchors() -> None:
             failures.append(f"{rel}: publish.yml version pattern {pattern!r} matched nothing")
 
 
+def check_doc_dependency_versions() -> None:
+    """Dependency snippets must agree with each other and the latest release notes."""
+    snippets = (
+        ("README.md", r'(?m)^tsclient-rs = "([^"]*)"'),
+        ("docs/stream.md", r'(?m)^version = "([^"]*)"'),
+        ("docs/open-protocol.md", r'tsclient-rs = \{ version = "([^"]*)"'),
+    )
+    found: dict[str, str] = {}
+    for rel, pattern in snippets:
+        path = ROOT / rel
+        if not path.exists():
+            failures.append(f"dependency version snippet missing: {rel}")
+            continue
+        match = re.search(pattern, path.read_text(encoding="utf-8"))
+        if not match:
+            failures.append(f"{rel}: dependency version snippet not found")
+            continue
+        found[rel] = match.group(1)
+    if not found:
+        return
+    releases = [
+        p.stem[1:]
+        for p in (ROOT / "docs" / "release").glob("v*.md")
+        if re.fullmatch(r"v\d+\.\d+\.\d+", p.stem)
+    ]
+    if not releases:
+        failures.append("docs/release: no vX.Y.Z.md release notes found")
+        return
+    latest = max(releases, key=lambda v: tuple(int(part) for part in v.split(".")))
+    for rel, version in sorted(found.items()):
+        if version != latest:
+            failures.append(
+                f"{rel}: dependency version {version!r}, latest release is {latest!r}"
+            )
+
+
 def check_version() -> None:
     cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     match = re.search(r'(?m)^version = "([^"]+)"', cargo)
@@ -283,6 +321,7 @@ def main() -> int:
     check_dead_code_allows()
     check_doc_references(load_error_codes(), load_client_methods())
     check_publish_version_anchors()
+    check_doc_dependency_versions()
     check_version()
 
     if failures:
